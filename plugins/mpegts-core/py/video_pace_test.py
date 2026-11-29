@@ -68,10 +68,13 @@ class Recorded(vp.VideoPace):
         self.sink.write(vp.line({"op": "step", "ns": ns}) + "\n")
         super().step(ns)
 
-    def on_frame(self, pts_ns, dur_ns, arrival_ns, discont, held=False):
-        self.sink.write(vp.line({"op": "frame", "pts": pts_ns, "dur": dur_ns, "arrival": arrival_ns,
-                                  "discont": int(discont), "held": int(held)}) + "\n")
-        release, drop = super().on_frame(pts_ns, dur_ns, arrival_ns, discont, held)
+    def on_frame(self, pts_ns, dur_ns, arrival_ns, discont, held=False, returned=None):
+        op = {"op": "frame", "pts": pts_ns, "dur": dur_ns, "arrival": arrival_ns,
+              "discont": int(discont), "held": int(held)}
+        if returned is not None:
+            op["returned"] = returned
+        self.sink.write(vp.line(op) + "\n")
+        release, drop = super().on_frame(pts_ns, dur_ns, arrival_ns, discont, held, returned)
         if self.outputs is not None:
             self.outputs.append(vp.frame_line(release, drop))
         return release, drop
@@ -195,7 +198,8 @@ def drive(pace, frames, display=None):
     """mrvideopace's streaming thread over `frames`, [(pts, dur, ready, discont, gap)]: a frame
     enters when it is ready (out of the decoder) and the previous push has returned, `held` when
     it waited for that push; a kept frame is pushed at its release, a dropped one frees the thread
-    at once. Returns [(pts, arrival, release, drop, shown)]: shown is the presentation, the push's
+    at once. A held frame is the sink's however late, so the return the element would pass with it
+    (B-260) changes nothing and none is passed: `held` stays the rule these cases pin. Returns [(pts, arrival, release, drop, shown)]: shown is the presentation, the push's
     return without a display (a fakesink), None for a dropped frame."""
     out = []
     free = None
@@ -234,7 +238,8 @@ def drive_rate(pace, rate, frames, display, prior=0):
     """drive with mrvideopace's display rate (p4-3c): at the first frame and then once a second of
     arrivals the rate takes the prior (refresh-mhz) and S12's refresh and the pace the rate's
     period; every kept push's return goes to the rate, pressed when the frame left at once on the
-    last push's return. Returns drive's records."""
+    last push's return, or left past its slot behind it and its own push blocked (B-260). Returns
+    drive's records."""
     out, returns = [], []
     free = update = None
     for pts, dur, ready, discont, gap in frames:
@@ -253,7 +258,8 @@ def drive_rate(pace, rate, frames, display, prior=0):
         else:
             free, shown = display.push(release)
             returns.append(free)
-            rate.on_push(free, held and release == arrival)
+            rate.on_push(free, (held and release == arrival)
+                         or (pace.last_sink_late and free - max(arrival, release) >= HELD_NS))
         out.append((pts, arrival, release, drop, shown))
     return out
 
@@ -792,6 +798,161 @@ def test_step():
           set(rel[10:]) == {LATENCY + 240 * MS} and s.late == 0 and s.rate_drops == 0 and s.released == 60)
 
 
+# --- 24: the thread's way back (B-260) -------------------------------------------------------
+
+HELD_NS = 2 * MS                                 # the element's `held`: entered this soon after the return
+
+
+class HalfRate(Wayland):
+    """Wayland on a compositor that, in blocks of `block` refreshes picked `share` % of the time,
+    shows a new frame on every other refresh only: Weston missing repaints on a loaded Pi 4 (the
+    field case of B-260). Integer hashing, so the C++ suite's model is the same one."""
+
+    def __init__(self, period, phase, share, block=30, seed=7):
+        super().__init__(period, phase)
+        self.share, self.block, self.seed = share, block, seed
+
+    def usable(self, n):
+        h = (((n // self.block) * 2654435761) ^ self.seed) * 40503 & 0xFFFFFFFF
+        return n % 2 == 0 or h * 100 >= self.share * (1 << 32)
+
+    def refresh_after(self, t):
+        n = (t - self.phase) // self.period + 1
+        while not self.usable(n):
+            n += 1
+        return self.phase + n * self.period
+
+
+def drive_back(pace, frames, display, back):
+    """drive as the element runs it (B-260): a frame ready before the previous push returned
+    enters back() ns after that return (the decoder's turnaround on the one streaming thread),
+    `held` only within the element's 2 ms of it. It carries that return only when it was ready
+    before it, as the element credits a return only while its backlog queue holds a buffer."""
+    out = []
+    free = None
+    for pts, dur, ready, discont, gap in frames:
+        if gap:
+            pace.on_gap()
+        waiting = free is not None and ready < free
+        arrival = free + back() if waiting else ready
+        held = free is not None and arrival - free <= HELD_NS
+        release, drop = pace.on_frame(pts, dur, arrival, discont, held, free if waiting else None)
+        if drop:
+            free, shown = arrival, None
+        else:
+            free, shown = display.push(release)
+        out.append((pts, arrival, release, drop, shown))
+    return out
+
+
+def _backs(seed, slow_pct, lo, hi, fast):
+    """The turnaround after each return: `slow_pct` % of them lo..hi ns, the rest `fast` ns."""
+    g = _lcg(seed)
+
+    def back():
+        if next(g) % 100 < slow_pct:
+            return lo + next(g) % (hi - lo)
+        return fast
+    return back
+
+
+def _mean_ms(values):
+    return sum(values) / len(values) / MS
+
+
+def test_sink_turnaround():
+    """24. B-260: on one streaming thread the decoder's turnaround after a push returns can pass
+    the element's 2 ms on a loaded box. Behind a compositor that misses repaints, each such frame
+    read as late raised the cadence by the sink's wait for good (the field: +0.7 s a minute). The
+    sink's wait now runs to a frame past the return: the drain holds, nothing is late; a stall the
+    sink did not cause still holds the cadence, less at most one frame."""
+    n = 30000                                                   # 10 min of 50p
+    for label, back in (("12 % of turnarounds 2.5-6 ms", _backs(24, 12, 2500 * US, 6000 * US, 300 * US)),
+                        ("a synchronous decoder, every turnaround 5-9 ms",
+                         _backs(25, 100, 5000 * US, 9000 * US, 0))):
+        for drain in (0, 5000000):
+            pace = new_pace("turnaround %s drain %d" % (label, drain))
+            pace.set_display(P60, "measured")
+            pace.set_drain(drain)
+            frames = [(k * P50, P50, (4 * SEC if k == 0 else k * P50) + LATENCY, False, False)
+                      for k in range(n)]                        # a 4 s backlog in vp_esq
+            rec = drive_back(pace, frames, HalfRate(P60, 3700 * US, 12), back)
+            s = pace.take()
+            late = release_lateness(rec)
+            first, last = _mean_ms(late[3000:4500]), _mean_ms(late[-1500:])
+            if drain:
+                want = (last - first) * MS <= -(rec[-750][0] - rec[3750][0]) * drain * 95 // 100 // SEC
+                check("24 %s, 60 Hz missing repaints 12 %% of the time, +0.5 %% drain: drains at its "
+                      "rate (%+.0f ms over 9 min), never late (%d), the display's misses dropped (%d)"
+                      % (label, last - first, s.late, s.rate_drops), want and s.late == 0 and s.rate_drops)
+            else:
+                check("24 %s, 60 Hz missing repaints 12 %% of the time, no drain: lateness flat within "
+                      "two frames (%+.1f ms over 9 min), never late (%d)" % (label, last - first, s.late),
+                      abs(last - first) * MS <= 2 * P50 and s.late == 0)
+    # A real input stall behind that slow sink: live frames, 300 ms late from 10 s.
+    pace = new_pace("turnaround stall")
+    pace.set_display(P60, "measured")
+    frames = live(cadence(1500, 50, 1), P50)
+    stall_end = frames[500][2] + 300 * MS
+    frames = [(p, d, max(r, stall_end) if 500 <= i < 520 else r, dc, g)
+              for i, (p, d, r, dc, g) in enumerate(frames)]
+    rec = drive_back(pace, frames, HalfRate(P60, 3700 * US, 12), _backs(26, 12, 2500 * US, 6000 * US, 300 * US))
+    s = pace.take()
+    rise = min(release_lateness(rec[700:])) - min(release_lateness(rec[:500]))
+    check("24 a 300 ms input stall behind that sink still holds the cadence, less at most a frame "
+          "(+%.1f ms), late once (%d)" % (rise / MS, s.late), 300 * MS - P50 <= rise <= 300 * MS and s.late == 1)
+    # The rule itself, frame by frame: e = max(slot, returned + one frame).
+    pace = new_pace("turnaround fields")
+    pace.set_display(P50, "measured")
+    pace.on_frame(0, P50, 100 * MS, False)                                  # slot 100 ms
+    r1, _ = pace.on_frame(P50, P50, 132 * MS, False, False, 115 * MS)       # slot 120, e 135: the sink's
+    a = (pace.last_sink_late, pace.last_late_by, pace.last_slack)
+    r2, _ = pace.on_frame(2 * P50, P50, 162 * MS, False, False, 137 * MS)   # slot 140, e 157: late by 5 ms
+    b = (pace.last_sink_late, pace.last_late_by, pace.last_slack)
+    r3, _ = pace.on_frame(3 * P50, P50, 100 * MS, False, False, 170 * MS)   # ready: the cadence moved by 5 ms
+    check("24 a frame 12 ms past its slot, 17 ms after the return: the sink's wait, out at once, not "
+          "late, no slack (%s)" % (a,), r1 == 132 * MS and a == (True, None, None))
+    check("24 a frame 22 ms past its slot, 25 ms after the return: late by the 5 ms past a frame, its "
+          "slack -5 ms (%s)" % (b,), r2 == 162 * MS and b == (False, 5 * MS, -5 * MS))
+    check("24 the next frame on the cadence moved by that remainder only: 165 ms, not 182 ms (%d ms)"
+          % (r3 // MS), r3 == 165 * MS and pace.take().late == 1)
+
+
+
+def test_live_input():
+    """25. B-260's return is credited only while video waits upstream as that push returns: live
+    input that nothing holds back keeps the pace of before. Behind a sink that blocks (Wayland
+    presenting 3.7 ms into a refresh, kmssink to its flip), arrivals creeping 40 ms later over 80 s
+    move the cadence with them, late and nothing dropped, where a return credited to every frame
+    read the creep as the sink's and dropped frames for it without end; and case 15's stamp jitter
+    on a matched display is held to the cadence again, not left at arrival."""
+    n = 30000
+    for name, mk in (("Wayland 60 Hz", lambda: Wayland(P60, 3700 * US)), ("kmssink 60 Hz", lambda: Kms(P60, 3700 * US))):
+        g = _lcg(27)
+        frames, t = [], LATENCY
+        for k in range(n):
+            frames.append((k * P50, P50, t + next(g) % (200 * US), False, False))
+            t += P50 + (10 * US if 3000 <= k < 7000 else 0)
+        pace = new_pace("live creep %s" % name)
+        pace.set_display(P60, "measured")
+        rec = drive_back(pace, frames, mk(), lambda: 0)
+        s = pace.take()
+        late = release_lateness(rec)
+        rise = _mean_ms(late[-1500:]) - _mean_ms(late[1000:2500])
+        check("25 live 50p creeping 40 ms later behind %s: nothing dropped (%d), the cadence follows it "
+              "(%+.1f ms), late as it creeps (%d)" % (name, s.rate_drops, rise, s.late),
+              s.rate_drops == 0 and abs(rise - 40) <= 1 and s.late > 0)
+    rnd = _lcg(15)
+    real = cadence(n, 50, 1)
+    frames = [(t + next(rnd) % (16 * MS + 1) - 8 * MS, P50, t + LATENCY, False, False) for t in real]
+    pace = new_pace("live stamp jitter")
+    pace.set_display(P50, "measured")
+    rec = drive(pace, frames, Wayland(P50, 1300 * US))
+    late = release_lateness(rec)
+    check("25 case 15's stamps on a matched display: held to the cadence after the first minute "
+          "(release lateness spread %.1f us)" % (spread(late[3000:]) / US), spread(late[3000:]) <= 10 * US)
+
+
 # --- the replay format (the reference's own) ------------------------------------------------
 
 def test_replay_format():
@@ -833,7 +994,7 @@ CASES = (test_50p_on_60hz, test_60p_on_50hz, test_60_on_5994, test_50p_on_slow_d
          test_60p_on_slow_50hz, test_foreign_clock_source, test_faster_display_banks_one_frame,
          test_stamp_jitter, test_slow_presenting_display, test_kms_every_other_refresh,
          test_display_rate, test_keeps_up_as_before, test_hiccup_window, test_drain,
-         test_replay_format, test_step)
+         test_replay_format, test_step, test_sink_turnaround, test_live_input)
 
 # (name, the case it must fail, video_pace.py text, its replacement). The first six are the
 # brief's (p4-3a), the next nine B-161's, then p4-3c's (B-175) with B-179's three among them.
@@ -864,8 +1025,8 @@ MUTANTS = (
     ("a whole frame by the frame's own delta", 15, "whole0 = nominal if nominal > 0 else delta0",
      "whole0 = delta0"),
     ("the credit kept across a collapse", 14, "0 if collapsed else -whole)", "-whole)"),
-    ("late counts a collapsed frame", 7, "if arrival_ns > slot and not collapsed and not sink_late:",
-     "if arrival_ns > slot and not sink_late:"),
+    ("late counts a collapsed frame", 7, "            if not collapsed:\n                if arrival_ns > excused:",
+     "            if True:\n                if arrival_ns > excused:"),
     ("a held PTS collapses", 8, "or d < 0 or d > threshold", "or d <= 0 or d > threshold"),
     ("the lag on release intervals", 2, LAG_LINE,
      "self.lag = max(self.lag - (release - self.prev_release), 0 if collapsed else -whole)"),
@@ -875,7 +1036,8 @@ MUTANTS = (
      '        if achieved:\n            return achieved, "measured"\n'),
     ("one hiccup window taken as the rate", 20, "        return _round_div(span, pushes)",
      "        return _round_div(*self.windows[-1])"),
-    ("the sink's wait moves the cadence", 17, "self.prev_release = slot if sink_late else release",
+    ("the sink's wait moves the cadence", 17,
+     "self.prev_release = slot if sink_late else slot + late_by if late_by else release",
      "self.prev_release = release"),
     ("no skip a display period behind", 17, "if sink_late and waited > grid + whole:",
      "if False:"),
@@ -891,7 +1053,14 @@ MUTANTS = (
     ("every push read as the sink's pace", 19,
      "if pressed and self.prev_return is not None and returned_ns > self.prev_return:",
      "if self.prev_return is not None and returned_ns > self.prev_return:"),
+    ("the turnaround read as lateness (B-260)", 24,
+     "excused = max(excused, returned + (nominal if nominal > 0 else RETURN_MIN_ALLOW_NS))", "pass"),
+    ("a late frame's whole lateness moves the cadence (B-260)", 24,
+     "slot + late_by if late_by else release", "release"),
     ("the step lost (fix B)", 23, "        self.prev_release += ns\n        self.prev_slot0 += ns\n", "        pass\n"),
+    ("a held frame no longer the sink's (B-175)", 16,
+     "            if held:\n                excused = max(excused, arrival_ns)",
+     "            if False:\n                excused = max(excused, arrival_ns)"),
 )
 
 

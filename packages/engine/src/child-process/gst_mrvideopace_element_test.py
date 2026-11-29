@@ -41,6 +41,9 @@ runners:
   drain-late  B-256: the same backlog at 60 Hz, and one decode stalled 60 ms while it drains (the
               frame after a stand-in for a slow decode reaches the pace late): one late release,
               counted `drain`, no raise, the margin at its 1-frame floor;
+  turnaround  B-260: 50p behind a 4 ms way back after each return (identity sleep-time, past
+              HELD_NS) into mrtestvideosink presenting 40 of 60 Hz: release lateness flat, the
+              deficit dropped, not stepped into the cadence;
   clock-rule  the runners' clock rule (base time 0, start time none; B-169): a flushing seek's
               flush and the PLAYING after it hold no frame, where a default pipeline re-bases its
               running time and holds the frames after it by the time played before the seek;
@@ -268,7 +271,8 @@ def live(n, num, den, start, latency=LATENCY, dur=None):
 def reference(rig, display=None, gap_threshold_ns=vp.GAP_THRESHOLD_NS):
     """video_pace.py's decisions for what mrvideopace took in: [(pts, release, drop)], take(),
     and how many frames arrived within 200 us of their slot: the probe reads the clock just
-    before mrvideopace does, so `late` may count those either way."""
+    before mrvideopace does, so `late` may count those either way. No caller names a backlog
+    queue, so the element credits no return (B-260) and neither does the reference."""
     pace = vp.VideoPace(gap_threshold_ns)
     if display:
         pace.set_display(*display)
@@ -1155,13 +1159,40 @@ def case_group_step():
           and abs(mid(after) - mid(stepped)) <= P50)
 
 
+def case_turnaround():
+    """B-260: 50p behind a 4 ms way back after each return (identity sleep-time=4000 between a queue and
+    the pace: the decoder's turnaround on one streaming thread of a loaded box, past HELD_NS) into a 60 Hz
+    display presenting at most 40 fps, the queue named as the backlog. While video waits in it as a push
+    returns, the sink's wait, to a frame past that return, is not lateness: the release lateness stays flat
+    and the display's deficit is dropped, where 2 ms alone read every wait as late and stepped the cadence
+    by it (+4.9 s, 835 late on a Pi 4). A live feed leaves the queue empty at some returns, and a frame
+    late there is the input's (B-260's gate): a few such, under 2 % of the frames on a loaded Pi 4."""
+    if not HAVE_SINKS:
+        skip("turnaround", f"{TESTVIDEO} not built (make native-test)")
+        return
+    rig = Rig(sink=f"mrtestvideosink name=out period-ns={P60} present-max-mhz=40000 async=false",
+              props="refresh-mhz=60000 backlog-queue=bq", pre=BQ + " ! identity sleep-time=4000").start()
+    seconds = 40
+    samples, st, _disp = shape(rig, seconds, 50)
+    t0 = samples[0][0]
+    early = flat_after(rig, t0 + 10 * S)[:250]                  # 10-15 s
+    late = flat_after(rig, t0 + (seconds - 5) * S)               # the last 5 s
+    rise = (sum(late) / len(late) - sum(early) / len(early)) if early and late else None
+    frames = st["released"] + st["rate-drops"]
+    check(f"turnaround: a 4 ms way back into a display presenting 40 of 60 Hz: release lateness flat "
+          f"within a frame from 10 s on ({rise / MS if rise is not None else 0:+.1f} ms), {st['late']} late (under 2 %), the "
+          f"deficit dropped ({st['rate-drops']} of {frames})",
+          rise is not None and abs(rise) <= P50 and st["late"] * 50 <= frames
+          and st["rate-drops"] * 10 >= frames, f"{st}")
+
+
 CASES = {"pacing": case_pacing, "base-time": case_base_time, "flush": case_flush,
          "ready": case_ready, "gap": case_gap, "dmabuf": case_dmabuf, "nominal": case_nominal,
          "measured": case_measured, "drift": case_drift, "kms": case_kms, "outage": case_outage,
          "capped": case_capped, "keeps-up": case_keeps_up, "kms-wait": case_kms_wait,
          "properties": case_properties, "clock-rule": case_clock_rule,
          "runners": case_runners, "drain": case_drain, "drain-late": case_drain_late,
-         "group-step": case_group_step}
+         "group-step": case_group_step, "turnaround": case_turnaround}
 
 
 if __name__ == "__main__":

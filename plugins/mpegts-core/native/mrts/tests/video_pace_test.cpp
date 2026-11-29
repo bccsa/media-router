@@ -118,9 +118,12 @@ struct KmsWait : Kms {
     }
 };
 
+constexpr int64_t HELD_NS = 2 * MS;   // the element's `held`: entered this soon after the return
+
 // mrvideopace's streaming thread over `frames`: a frame enters when it is ready and the previous
-// push has returned, held when it waited for that push; a kept frame is pushed at its release, a
-// dropped one frees the thread at once.
+// push has returned, held when it waited for that push; a kept frame is pushed at its release, a dropped one
+// frees the thread at once. A held frame is the sink's however late, so the return the element would pass
+// with it (B-260) changes nothing and none is passed: `held` stays the rule these cases pin.
 std::vector<Rec> drive(VideoPace& pace, const std::vector<Frame>& frames, Wayland* display = nullptr) {
     std::vector<Rec> out;
     out.reserve(frames.size());
@@ -165,7 +168,8 @@ int64_t s12_refresh(const Wayland& display, const std::vector<int64_t>& returns,
 
 // drive with mrvideopace's display rate: at the first frame and then once a second of arrivals the
 // rate takes the prior and S12's refresh and the pace the rate's period; every kept push's return
-// goes to the rate, pressed when the frame left at once on the last push's return.
+// goes to the rate, pressed when the frame left at once on the last push's return, or left past its slot
+// behind it and its own push blocked (B-260).
 std::vector<Rec> drive_rate(VideoPace& pace, DisplayRate& rate, const std::vector<Frame>& frames,
                             Wayland* display, int64_t prior = 0) {
     std::vector<Rec> out;
@@ -195,7 +199,8 @@ std::vector<Rec> drive_rate(VideoPace& pace, DisplayRate& rate, const std::vecto
             free_at = r.first;
             shown = r.second;
             returns.push_back(free_at);
-            rate.on_push(free_at, held && d.release_ns == arrival);
+            rate.on_push(free_at, (held && d.release_ns == arrival) ||
+                                      (d.sink_late && free_at - std::max(arrival, d.release_ns) >= HELD_NS));
         }
         have_free = true;
         out.push_back(Rec{f.pts, arrival, d.release_ns, d.rate_drop, shown});
@@ -878,6 +883,182 @@ void test_step() {
           after == std::set<int64_t>{LATENCY + 240 * MS} && s.late == 0 && s.rate_drops == 0 && s.released == 60);
 }
 
+// --- 24: the thread's way back (B-260) ----------------------------------------------------------
+
+// Wayland on a compositor that, in blocks of `block` refreshes picked `share` % of the time, shows a
+// new frame on every other refresh only (Weston missing repaints on a loaded Pi 4, B-260).
+struct HalfRate : Wayland {
+    int64_t share, block;
+    uint64_t seed;
+    HalfRate(int64_t p, int64_t ph, int64_t share_pct, int64_t blk = 30, uint64_t sd = 7)
+        : Wayland(p, ph), share(share_pct), block(blk), seed(sd) {}
+    bool usable(int64_t n) const {
+        const uint64_t h = (((uint64_t)floordiv(n, block) * 2654435761ULL) ^ seed) * 40503ULL & 0xFFFFFFFFULL;
+        return n % 2 == 0 || h * 100 >= (uint64_t)share << 32;
+    }
+    int64_t refresh_after(int64_t t) const override {
+        int64_t n = floordiv(t - phase, period) + 1;
+        while (!usable(n)) n++;
+        return phase + n * period;
+    }
+};
+
+// The turnaround after each return: slow_pct % of them lo..hi ns, the rest `fast` ns.
+struct Backs {
+    Lcg g;
+    int64_t slow_pct, lo, hi, fast;
+    Backs(uint64_t seed, int64_t pct, int64_t l, int64_t h, int64_t f) : g(seed), slow_pct(pct), lo(l), hi(h), fast(f) {}
+    int64_t operator()() {
+        if (g.next() % 100 < slow_pct) return lo + g.next() % (hi - lo);
+        return fast;
+    }
+};
+
+// drive as the element runs it (B-260): a frame ready before the previous push returned enters back()
+// ns after that return, held only within the element's 2 ms of it. It carries that return only when it was
+// ready before it, as the element credits a return only while its backlog queue holds a buffer.
+std::vector<Rec> drive_back(VideoPace& pace, const std::vector<Frame>& frames, Wayland* display, Backs& back) {
+    std::vector<Rec> out;
+    out.reserve(frames.size());
+    bool have_free = false;
+    int64_t free_at = 0;
+    for (const Frame& f : frames) {
+        if (f.gap) pace.on_gap();
+        const bool waiting = have_free && f.ready < free_at;
+        const int64_t arrival = waiting ? free_at + back() : f.ready;
+        const bool held = have_free && arrival - free_at <= HELD_NS;
+        const PaceDecision d =
+            pace.on_frame(f.pts, f.dur, arrival, f.discont, held, waiting ? free_at : VideoPace::NO_RETURN);
+        int64_t shown = 0;
+        if (d.rate_drop) {
+            free_at = arrival;
+        } else {
+            const std::pair<int64_t, int64_t> r = display->push(d.release_ns);
+            free_at = r.first;
+            shown = r.second;
+        }
+        have_free = true;
+        out.push_back(Rec{f.pts, arrival, d.release_ns, d.rate_drop, shown});
+    }
+    return out;
+}
+
+double mean_ms(const std::vector<int64_t>& v, size_t from, size_t to) {
+    double sum = 0;
+    for (size_t i = from; i < to; i++) sum += (double)v[i];
+    return sum / (double)(to - from) / (double)MS;
+}
+
+// 24. B-260: the decoder's turnaround after a return past the element's 2 ms, behind a compositor that
+// misses repaints, no longer raises the cadence for good; a stall the sink did not cause still holds it.
+void test_sink_turnaround() {
+    const int64_t n = 30000;   // 10 min of 50p
+    struct Variant {
+        const char* label;
+        Backs back;
+    } variants[] = {{"12 % of turnarounds 2.5-6 ms", Backs(24, 12, 2500 * US, 6000 * US, 300 * US)},
+                    {"a synchronous decoder, every turnaround 5-9 ms", Backs(25, 100, 5000 * US, 9000 * US, 0)}};
+    for (Variant& v : variants) {
+        for (int64_t drain : {(int64_t)0, (int64_t)5000000}) {
+            VideoPace pace;
+            pace.set_display(P60, MEASURED);
+            pace.set_drain(drain);
+            std::vector<Frame> frames;
+            for (int64_t k = 0; k < n; k++) frames.push_back(Frame{k * P50, P50, (k == 0 ? 4 * SEC : k * P50) + LATENCY, false, false});
+            HalfRate display(P60, 3700 * US, 12);
+            const std::vector<Rec> rec = drive_back(pace, frames, &display, v.back);
+            const PaceSummary s = pace.take();
+            const std::vector<int64_t> late = release_lateness(rec);
+            const double first = mean_ms(late, 3000, 4500), last = mean_ms(late, late.size() - 1500, late.size());
+            if (drain) {
+                const double want = (double)(rec[rec.size() - 750].pts - rec[3750].pts) * (double)drain * 0.95 / 1e9 / (double)MS;
+                CHECK(fmt("24 %s, 60 Hz missing repaints 12 %% of the time, +0.5 %% drain: drains at its rate "
+                          "(%+.0f ms over 9 min), never late (%llu), the display's misses dropped (%llu)",
+                          v.label, last - first, (unsigned long long)s.late, (unsigned long long)s.rate_drops).c_str(),
+                      last - first <= -want && s.late == 0 && s.rate_drops > 0);
+            } else {
+                CHECK(fmt("24 %s, 60 Hz missing repaints 12 %% of the time, no drain: lateness flat within two "
+                          "frames (%+.1f ms over 9 min), never late (%llu)",
+                          v.label, last - first, (unsigned long long)s.late).c_str(),
+                      std::fabs(last - first) * MS <= 2 * P50 && s.late == 0);
+            }
+        }
+    }
+    // A real input stall behind that slow sink: live frames, 300 ms late from 10 s.
+    {
+        VideoPace pace;
+        pace.set_display(P60, MEASURED);
+        std::vector<Frame> frames = live(cadence(1500, 50, 1), P50);
+        const int64_t stall_end = frames[500].ready + 300 * MS;
+        for (size_t i = 500; i < 520; i++) frames[i].ready = std::max(frames[i].ready, stall_end);
+        HalfRate display(P60, 3700 * US, 12);
+        Backs back(26, 12, 2500 * US, 6000 * US, 300 * US);
+        const std::vector<Rec> rec = drive_back(pace, frames, &display, back);
+        const PaceSummary s = pace.take();
+        const std::vector<int64_t> before = release_lateness(slice(rec, 0, 500)), after = release_lateness(slice(rec, 700, rec.size()));
+        const int64_t rise = *std::min_element(after.begin(), after.end()) - *std::min_element(before.begin(), before.end());
+        CHECK(fmt("24 a 300 ms input stall behind that sink still holds the cadence, less at most a frame "
+                  "(+%.1f ms), late once (%llu)", (double)rise / MS, (unsigned long long)s.late).c_str(),
+              300 * MS - P50 <= rise && rise <= 300 * MS && s.late == 1);
+    }
+    // The rule itself, frame by frame: e = max(slot, returned + one frame).
+    VideoPace pace;
+    pace.set_display(P50, MEASURED);
+    pace.on_frame(0, P50, 100 * MS, false);                                         // slot 100 ms
+    const PaceDecision a = pace.on_frame(P50, P50, 132 * MS, false, false, 115 * MS);       // slot 120, e 135
+    const PaceDecision b = pace.on_frame(2 * P50, P50, 162 * MS, false, false, 137 * MS);   // slot 140, e 157
+    const PaceDecision c = pace.on_frame(3 * P50, P50, 100 * MS, false, false, 170 * MS);   // ready
+    CHECK("24 a frame 12 ms past its slot, 17 ms after the return: the sink's wait, out at once, not late, no slack",
+          a.release_ns == 132 * MS && a.sink_late && !a.late && !a.has_slack);
+    CHECK("24 a frame 22 ms past its slot, 25 ms after the return: late by the 5 ms past a frame, its slack -5 ms",
+          b.release_ns == 162 * MS && !b.sink_late && b.late && b.late_by_ns == 5 * MS && b.has_slack && b.slack_ns == -5 * MS);
+    CHECK("24 the next frame on the cadence moved by that remainder only: 165 ms, not 182 ms",
+          c.release_ns == 165 * MS && pace.take().late == 1);
+}
+
+// 25. B-260's return is credited only while video waits upstream as that push returns: live input that
+// nothing holds back keeps the pace of before. Behind a sink that blocks, arrivals creeping 40 ms later over
+// 80 s move the cadence with them, late and nothing dropped; case 15's stamp jitter on a matched display is
+// held to the cadence again, not left at arrival.
+void test_live_input() {
+    const int64_t n = 30000;
+    Wayland wayland(P60, 3700 * US);
+    Kms kms(P60, 3700 * US);
+    const std::pair<Wayland*, const char*> sinks[] = {{&wayland, "Wayland 60 Hz"}, {&kms, "kmssink 60 Hz"}};
+    for (const auto& sink : sinks) {
+        Lcg g(27);
+        std::vector<Frame> frames;
+        int64_t t = LATENCY;
+        for (int64_t k = 0; k < n; k++) {
+            frames.push_back(Frame{k * P50, P50, t + g.next() % (200 * US), false, false});
+            t += P50 + (3000 <= k && k < 7000 ? 10 * US : 0);
+        }
+        VideoPace pace;
+        pace.set_display(P60, MEASURED);
+        Backs none(1, 0, 0, 1, 0);
+        const std::vector<Rec> rec = drive_back(pace, frames, sink.first, none);
+        const PaceSummary s = pace.take();
+        const std::vector<int64_t> late = release_lateness(rec);
+        const double rise = mean_ms(late, late.size() - 1500, late.size()) - mean_ms(late, 1000, 2500);
+        CHECK(fmt("25 live 50p creeping 40 ms later behind %s: nothing dropped (%lld), the cadence follows it "
+                  "(%+.1f ms), late as it creeps (%lld)",
+                  sink.second, (long long)s.rate_drops, rise, (long long)s.late).c_str(),
+              s.rate_drops == 0 && std::fabs(rise - 40) <= 1 && s.late > 0);
+    }
+    Lcg rnd(15);
+    const std::vector<int64_t> real = cadence(n, 50, 1);
+    std::vector<Frame> frames;
+    for (int64_t t : real) frames.push_back(Frame{t + rnd.next() % (16 * MS + 1) - 8 * MS, P50, t + LATENCY, false, false});
+    VideoPace pace;
+    pace.set_display(P50, MEASURED);
+    Wayland w(P50, 1300 * US);
+    const std::vector<int64_t> late = release_lateness(drive(pace, frames, &w));
+    const int64_t sp = spread(tail(late, 3000));
+    CHECK(fmt("25 case 15's stamps on a matched display: held to the cadence after the first minute "
+              "(release lateness spread %.1f us)", (double)sp / US).c_str(),
+          sp <= 10 * US);
+}
+
 void (*const CASES[])() = {test_50p_on_60hz,         test_60p_on_50hz,
                            test_60_on_5994,          test_50p_on_slow_display_measured,
                            test_50p_on_matched_display, test_slow_display_nominal,
@@ -888,7 +1069,8 @@ void (*const CASES[])() = {test_50p_on_60hz,         test_60p_on_50hz,
                            test_stamp_jitter,        test_slow_presenting_display,
                            test_kms_every_other_refresh, test_display_rate,
                            test_keeps_up_as_before,  test_hiccup_window,
-                           test_drain,               test_step};
+                           test_drain,               test_step,
+                           test_sink_turnaround,     test_live_input};
 
 }  // namespace
 

@@ -15,7 +15,7 @@ line, on
     rate restarted mid-run; in about 4 of 10 chunks a drain (B-179) of -0.6 to +0.6 %; with their feedback (output off, MSC still or reset) and returns
     (jitter, a prior right or off).
 
-Then each of the reference's 22 mutants (video_pace_test.MUTANTS) replays the same sequences, and
+Then each of the reference's mutants (video_pace_test.MUTANTS) replays the same sequences, and
 parity must tell every one from mrts_cli. Skips (exit 0) without the built mrts_cli (make native).
 
 Run:  python3 video_pace_parity_test.py

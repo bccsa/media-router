@@ -43,7 +43,12 @@ static const gint64 LONG_PUSH_NS = GST_SECOND / 2;
 static const size_t SAMPLES = 64;
 /* A blocking sink's returns: 60 s of frames at up to 68 fps. */
 static const size_t RETURNS = 4096;
-/* A frame that enters this soon after the last push returned waited for it: `held`. */
+/* A frame that enters this soon after the last push returned waited for it: `held`. While the backlog queue
+ * holds a buffer as a push returns, the pace also takes that return, so a slower way back (the decoder's
+ * turnaround on a loaded box) is still the sink's; with nothing in it a frame past its slot is the input's
+ * (B-260). Open: a decoder that buffers frames itself (v4l2h264dec, decodebin3) empties the queue once the
+ * drain has the output at its margin, and then this credit is not given. A push that blocked this long
+ * waited for the display. */
 static const gint64 HELD_NS = 2 * GST_MSECOND;
 /* The backlog queue's level, read at most this often (B-179). */
 static const gint64 QUEUE_READ_NS = 100 * GST_MSECOND;
@@ -138,6 +143,7 @@ struct _GstMrVideoPace {
     gint64 last_lateness;             // the last kept frame's release - its running time
     gboolean have_free;
     gint64 free_at;                   // when the last chain call that paced a frame returned
+    gboolean free_backlog;            // the backlog queue held a buffer then: video waited upstream (B-260)
     gboolean have_post;
     gint64 next_post;
     guint64 unpaced;
@@ -154,6 +160,7 @@ struct _GstMrVideoPace {
     gboolean have_offset;
     gchar* backlog_name;              // object lock
     GstElement* backlog;
+    gboolean backlog_buffers;         // it has a guint current-level-buffers: the credit can read it (B-260)
     gboolean have_queue_read, clear_pending, unstep_pending;
     gint64 queue_read_at;
     std::atomic<gint64> group_target;
@@ -564,7 +571,8 @@ static void vp_drain(GstMrVideoPace* self, const PaceDecision& d, gint64 running
     }
     if (d.has_slack) s.sample(now, d.slack_ns);
     // Late past a slot the sink's last push already held the thread beyond (a decode after its return):
-    // the sink's wait, as `held` is, not the input's; no raise from it (B-179, HELD_NS's limit).
+    // the sink's wait, as `held` is, not the input's; no raise from it (B-179, HELD_NS's limit). A return
+    // the pace was given (B-260) leaves no such lateness: it is late only past a frame after the return.
     // Late by under a quarter frame is the release's scheduling jitter: no underrun, no raise (B-179 fix 1).
     if (d.late && !(have_free && free_at >= now - d.late_by_ns) && 4 * d.late_by_ns >= tc) {
         GST_DEBUG_OBJECT(self, "late release by %" G_GINT64_FORMAT " us, the drain at %" G_GINT64_FORMAT " ppb",
@@ -632,6 +640,16 @@ static GstFlowReturn vp_push_unpaced(GstMrVideoPace* self, GstBuffer* buf, gint6
     return gst_pad_push(self->srcpad, buf);
 }
 
+/* Video waiting upstream: the backlog queue holds a buffer (B-260). Without a backlog queue nothing is known to
+ * wait, and a frame past its slot is the input's as before. It sees only the queue: frames a decoder holds
+ * itself do not count (the open item above). Streaming thread. */
+static gboolean vp_backlog_waiting(GstMrVideoPace* self) {
+    if (!self->backlog || !self->backlog_buffers) return FALSE;
+    guint buffers = 0;
+    g_object_get(self->backlog, "current-level-buffers", &buffers, NULL);
+    return buffers > 0;
+}
+
 static GstFlowReturn vp_chain(GstPad*, GstObject* parent, GstBuffer* buf) {
     GstMrVideoPace* self = GST_MRVIDEOPACE(parent);
     gint64 now = 0, base = 0;
@@ -656,8 +674,9 @@ static GstFlowReturn vp_chain(GstPad*, GstObject* parent, GstBuffer* buf) {
     const gint64 dur = timed ? (gint64)bdur : self->frame_dur;
     /* Entered as the last push returned: it waited for the sink, not for the input. */
     const bool held = self->have_free && now - self->free_at <= HELD_NS;
-    const PaceDecision d =
-        self->pace->on_frame((gint64)running, dur, now, GST_BUFFER_IS_DISCONT(buf), held);
+    const PaceDecision d = self->pace->on_frame((gint64)running, dur, now, GST_BUFFER_IS_DISCONT(buf), held,
+                                                self->have_free && self->free_backlog ? self->free_at
+                                                                                      : VideoPace::NO_RETURN);
     vp_drain(self, d, (gint64)running, now, GST_BUFFER_IS_DISCONT(buf), self->have_free, self->free_at);
     GST_LOG_OBJECT(self, "pts %" GST_TIME_FORMAT " arrival %" G_GINT64_FORMAT " release %"
                    G_GINT64_FORMAT "%s%s", GST_TIME_ARGS(pts), now, d.release_ns,
@@ -666,6 +685,7 @@ static GstFlowReturn vp_chain(GstPad*, GstObject* parent, GstBuffer* buf) {
         gst_buffer_unref(buf);
         self->have_free = TRUE;
         self->free_at = now;
+        self->free_backlog = vp_backlog_waiting(self);
         vp_publish(self, base);
         vp_report(self, now);
         return GST_FLOW_OK;
@@ -679,13 +699,19 @@ static GstFlowReturn vp_chain(GstPad*, GstObject* parent, GstBuffer* buf) {
     self->last_lateness = d.release_ns - (gint64)running;
     vp_publish(self, base);
     vp_report(self, now);
+    gint64 pushed = 0, base1 = 0;
+    const gboolean have_pushed = vp_now(self, &pushed, &base1);
     const GstFlowReturn ret = gst_pad_push(self->srcpad, buf);
     gint64 back = 0, base2 = 0;
     self->have_free = ret == GST_FLOW_OK && vp_now(self, &back, &base2);
     if (self->have_free) {
         self->free_at = back;
-        /* Left at once on the last push's return: the sink set this presentation's pace. */
-        self->rate->on_push(back, held && d.release_ns <= now);
+        self->free_backlog = vp_backlog_waiting(self);
+        /* Left at once on the last push's return: the sink set this presentation's pace; or past its slot
+         * behind that push, within a frame of its return, and this push itself blocked on the display
+         * (B-260; timed around gst_pad_push alone). */
+        const bool blocked = have_pushed && back - pushed >= HELD_NS;
+        self->rate->on_push(back, (held && d.release_ns <= now) || (d.sink_late && blocked));
         if (self->display->kind == Display::Kind::vsync) vp_note_return(self, back);
         if (back - std::max(now, d.release_ns) >= LONG_PUSH_NS) self->display->force = true;
     }
@@ -770,6 +796,7 @@ static void vp_start(GstMrVideoPace* self) {
     self->unstep_pending = TRUE;   // a new pace holds no start step (fix B)
     self->have_queue_read = FALSE;
     gst_clear_object(&self->backlog);
+    self->backlog_buffers = FALSE;
     GST_OBJECT_LOCK(self);
     gchar* name = g_strdup(self->backlog_name);
     GST_OBJECT_UNLOCK(self);
@@ -787,6 +814,13 @@ static void vp_start(GstMrVideoPace* self) {
         if (!ps) {
             GST_WARNING_OBJECT(self, "backlog-queue \"%s\": no queue of that name: its level is not read", name);
             gst_clear_object(&self->backlog);
+        } else {
+            GParamSpec* pb =
+                g_object_class_find_property(G_OBJECT_GET_CLASS(self->backlog), "current-level-buffers");
+            self->backlog_buffers = pb && G_PARAM_SPEC_VALUE_TYPE(pb) == G_TYPE_UINT;
+            if (!self->backlog_buffers)
+                GST_WARNING_OBJECT(self, "backlog-queue \"%s\": no current-level-buffers: no return is credited",
+                                   name);
         }
     }
     g_free(name);
@@ -965,7 +999,7 @@ static void gst_mrvideopace_init(GstMrVideoPace* self) {
     self->snap = new Snapshot();
     gst_segment_init(&self->segment, GST_FORMAT_UNDEFINED);
     self->frame_dur = 0;
-    self->have_kept = self->have_post = self->have_free = FALSE;
+    self->have_kept = self->have_post = self->have_free = self->free_backlog = FALSE;
     self->last_lateness = self->next_post = self->free_at = 0;
     self->unpaced = 0;
     self->drain = NULL;
@@ -973,6 +1007,7 @@ static void gst_mrvideopace_init(GstMrVideoPace* self) {
     self->have_offset = FALSE;
     self->backlog_name = NULL;
     self->backlog = NULL;
+    self->backlog_buffers = FALSE;
     self->have_queue_read = self->clear_pending = self->unstep_pending = FALSE;
     self->queue_read_at = 0;
     new (&self->group_target) std::atomic<gint64>(mrts::DrainServo::GROUP_ALONE_NS);
