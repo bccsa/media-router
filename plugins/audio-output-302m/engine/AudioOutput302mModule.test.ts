@@ -630,9 +630,25 @@ describe('AudioOutput302mModule.buildPipeline — plays as soon as it can (house
         }
     });
 
-    it('only volume and audioEnabled are live: nothing else reaches the sink (B-167)', () => {
+    it('only volume, audioEnabled and followVideo are live: nothing else reaches the sink (B-167, B-261)', () => {
         const { module } = makeModule({ sources: 1 });
-        expect(module.liveUpdatableParams).toEqual(['volume', 'audioEnabled']);
+        expect(module.liveUpdatableParams).toEqual(['volume', 'audioEnabled', 'followVideo']);
+    });
+
+    it('Follow Video (B-261): on by default; off live, the groups asked again at once, the sink untouched', async () => {
+        const { module, setElementProperty } = makeModule({ sources: 1 });
+        module.config = { device: 'alsa_output.usb-foo' };
+        module.buildPipeline(module.config);
+        expect(module.followsVideo()).toBe(true);
+        const drainChanged = vi.fn();
+        module.services = { ...module.services, drainChanged };
+        setElementProperty.mockClear();
+        await module.onLiveConfigUpdate({ followVideo: false });
+        expect(module.followsVideo()).toBe(false);
+        expect(drainChanged).toHaveBeenCalledTimes(1);
+        expect(setElementProperty).not.toHaveBeenCalled();
+        await module.onLiveConfigUpdate({ volume: 40 });
+        expect(drainChanged).toHaveBeenCalledTimes(1);
     });
 
     it('volume is still live, on the gst volume element', async () => {

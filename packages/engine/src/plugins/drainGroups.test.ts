@@ -40,6 +40,24 @@ describe('busOrigins', () => {
 });
 
 describe('drainGroups', () => {
+    it('an output whose Follow Video is off joins no group, nor is it of two programmes (B-261)', () => {
+        const edges = [
+            e('gate', 'vp'),
+            e('gate', 'atx'),
+            e('atx', 'out302', A302),
+            e('gate', 'dec'),
+        ];
+        const g = drainGroups(
+            [video('vp'), { id: 'out302', anchor: false, own: true }, audio('dec')],
+            edges,
+        );
+        expect(sorted(g.groups)).toEqual([['dec', 'vp']]);
+        expect(g.neither.size).toBe(0);
+        // A player marked own (none offers it) anchors nothing either.
+        const alone = drainGroups([{ id: 'vp', anchor: true, own: true }, audio('dec')], edges);
+        expect(alone.groups).toEqual([]);
+    });
+
     it("a translation station is one group: the gate's video, and its audio through a transcoder and a 302M mixer that also takes a mic", () => {
         const edges = [
             e('gate', 'vp'),
@@ -293,6 +311,46 @@ describe('DrainGroupLoop', () => {
         ]);
         expect(out.applied[0][0]).toBe(180e6);
         expect(solo.applied).toEqual([[DRAIN_GROUP_ALONE_NS, {}]]);
+    });
+
+    it('Follow Video off: alone and told so; on again it rejoins its group, off again alone (B-261)', () => {
+        const vp = member('vp', true, 180);
+        const out = member('out', false, 90);
+        const loop = new DrainGroupLoop({
+            members: () => [vp.m, out.m],
+            edges: () => edges,
+            log: vi.fn(),
+        });
+        out.m.own = true;
+        loop.tick();
+        expect(out.applied).toEqual([[DRAIN_GROUP_ALONE_NS, { own: true }]]);
+        expect(vp.applied).toEqual([[DRAIN_GROUP_ALONE_NS, {}]]);
+        loop.tick();
+        expect(out.applied).toHaveLength(1); // told once
+        out.m.own = false;
+        loop.tick();
+        expect(out.applied[1]).toEqual([180e6, { with: ['VP'] }]);
+        expect(vp.applied[1]).toEqual([180e6, { with: ['OUT'] }]);
+        out.m.own = true;
+        loop.tick();
+        expect(out.applied[2]).toEqual([DRAIN_GROUP_ALONE_NS, { own: true }]);
+        expect(vp.applied[2]).toEqual([DRAIN_GROUP_ALONE_NS, {}]);
+    });
+
+    it('a member alone for want of a group, then by its own choice, is told the second (B-261)', () => {
+        const solo = member('solo', false, 90);
+        const loop = new DrainGroupLoop({
+            members: () => [solo.m],
+            edges: () => edges,
+            log: vi.fn(),
+        });
+        loop.tick();
+        solo.m.own = true;
+        loop.tick();
+        expect(solo.applied).toEqual([
+            [DRAIN_GROUP_ALONE_NS, {}],
+            [DRAIN_GROUP_ALONE_NS, { own: true }],
+        ]);
     });
 
     it("early members (targets below 0, a network ingest's lead) are grouped at the max all the same (B-177)", () => {

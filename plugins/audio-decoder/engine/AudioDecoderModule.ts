@@ -40,7 +40,7 @@ const ES_QUEUE_MS = 5000;
  * resampler for both terms (OQ-23), and the sink never drops or repeats samples for drift.
  */
 export class AudioDecoderModule extends GstPluginBase {
-    protected liveUpdatableParams = ['volume', 'audioEnabled'];
+    protected liveUpdatableParams = ['volume', 'audioEnabled', 'followVideo'];
     /** Probed stream info — plugin decides what to do with it. */
     private probeResult: ProbeResult | null = null;
     /** The null sink's format, resolved at the start: a rebuild after PipeWire makes it again. */
@@ -158,6 +158,7 @@ export class AudioDecoderModule extends GstPluginBase {
 
     async onLiveConfigUpdate(changes: Record<string, unknown>): Promise<void> {
         await this.applyVolumeLiveUpdate(changes);
+        this.applyFollowVideoLiveUpdate(changes);
     }
 
     getPipeWireNodes(): { source?: string; sink?: string } {

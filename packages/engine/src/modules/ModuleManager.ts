@@ -167,10 +167,14 @@ export class ModuleManager extends EventEmitter {
             const plugin = mod.getPlugin();
             if (!plugin.drainElementNames?.().length) continue;
             const drain = plugin.getTimingSummary?.()?.drain;
+            const anchor = plugin.isLatencyGroupAnchor?.() ?? false;
+            // Follow Video off (B-261): an output that keeps its own target, in no group.
+            const own = !anchor && plugin.followsVideo?.() === false;
             out.push({
                 id,
                 name: this.mediaRouter?.moduleName(id) ?? id,
-                anchor: plugin.isLatencyGroupAnchor?.() ?? false,
+                anchor,
+                ...(own ? { own: true } : {}),
                 ...(drain?.publishedMs !== undefined ? { publishedMs: drain.publishedMs } : {}),
                 ...(drain?.nowMs !== undefined ? { renderMs: drain.nowMs } : {}),
                 apply: (ns, view) => {

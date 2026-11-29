@@ -4092,6 +4092,11 @@ Phase 3 ships as v2.0.0.102).
   plays behind or ahead of the furthest and why (B-241).
   P may be below 0 (outputs fed from a network input with no Ingest Offset
   play early); −1 h, the property's minimum and default, says alone (B-177).
+  An audio output's **Follow Video** (`followVideo`, default on, live; B-261)
+  off keeps it out of every group: it drains to its own target, the lowest
+  latency it can play at, for listening where latency matters more than lip
+  sync with a Video Player of the same source (simultaneous interpretation);
+  its row says "its own target (Follow Video off)".
 - **Bounds.** While the box cannot keep up nothing is early, nothing drains
   and lateness grows until the path's non-leaky queues fill; the leaky bus
   ingress then loses at capacity with `queue-full` (the queue table above).
