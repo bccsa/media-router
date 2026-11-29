@@ -32,6 +32,23 @@ a frame behind it comes up to that much late with the display not behind at all;
 lateness, each such wait would raise the cadence for good (DEV-P4b on the Pi 5 box's DSI: 50p
 decimated to kmssink's 30 fps there still fell 0.25 s behind every second).
 
+The thread's way back (B-260). `held` is the element's guess (entered within 2 ms of the return),
+and on one streaming thread the decoder's turnaround after a return is not that short on a loaded
+box: past 2 ms a frame the sink held read as the input's lateness and raised the cadence for good
+(a Pi 4 with a 60 Hz compositor missing repaints: +0.7 s a minute). So the element also passes
+`returned`, its previous push's return (or a drop's), but only while video waited upstream as
+that push returned (its backlog queue held a buffer): then the frame was ready, and its delay is
+the thread's, not the input's. The queue sees only what waits in it: a decoder that buffers
+frames itself (v4l2h264dec) leaves it empty once the drain has the output at its margin, and
+there no return is credited and the rule before B-260 applies (open). The sink's wait runs to e_k = max(slot_k, returned + A), A = n_k
+(2 ms while n_k is 0): a frame past its slot but not past e_k is sink-late as a held one is. Past
+e_k it is `late` by a_k - e_k only, and the cadence moves by that remainder, r_k = slot_k +
+(a_k - e_k), while it leaves at once: a stall the sink did not cause still holds the cadence, less
+at most one frame. Without `returned` (nothing waited: live input) e_k is the slot, as before
+B-260; credited with nothing waiting, an input-paced frame past its slot would read as the sink's,
+and every one after it, for good. The cost: an input stall shorter than a frame behind a slow sink
+is skipped, not held. A held frame stays the sink's however late.
+
 Content period. T_c is the median (index n // 2 of the sorted values) of the last 120 clean
 deltas, 0 before the first; T_c at frame k is that of the deltas before it. It is reported, it is
 n_k's fallback and the nominal band's reference; the accumulator does not use it (below).
@@ -60,7 +77,8 @@ live (Q2: skip, resume live).
 
 API:
     pace = VideoPace(gap_threshold_ns=250 ms)
-    pace.on_frame(pts_ns, dur_ns, arrival_ns, discont, held=False) -> (release_ns, rate_drop)
+    pace.on_frame(pts_ns, dur_ns, arrival_ns, discont, held=False, returned=None)
+                                          -> (release_ns, rate_drop)
     pace.on_gap()                         a GAP event: the next frame's delta collapses
     pace.set_display(period_ns, source)   source in SOURCES; period <= 0 reads as `none`
     pace.set_drain(ppb)                   the drain's rate (B-179), +-5,000,000 at most
@@ -82,8 +100,10 @@ release not held: the drain's own lead is the lag's to foresee. δ < 0 lengthens
 step(ns) (fix B, V-P4-5 from the first frame): the cadence, real and at δ = 0, moves ns later at once,
 so the next frame's slot is that much later (the frame on screen stays up the longer); before the
 first frame it does nothing. The drain servo asks for it once at a start, to its group's target. Each
-frame leaves `last_late_by` (arrival - slot', None unless late) and `last_slack` (slot' - arrival,
-None for a first, collapsed or sink-late frame) for the drain servo.
+frame leaves `last_late_by` (arrival - e', None unless late) and `last_slack` (slot' - arrival, a
+late frame's -last_late_by; None for a first, collapsed or sink-late frame) for the drain servo, and
+`last_sink_late` (past its slot, within a frame of the sink's return, out at once; the element
+counts it `pressed` when its own push then blocked, B-260).
 
 Display period helpers (plan S12): display_period_from_feedback(pairs) from
 wp_presentation_feedback.presented samples (presented ns, MSC seq), and
@@ -95,8 +115,8 @@ Run as a script it replays a recorded sequence (the format `mrts_cli pace` reads
     video_pace.py seq.jsonl|-
 one JSON object per line: {"op":"config","gap_threshold":ns} starts a new pace and display rate
 (other keys, such as the suite's "case", are labels), {"op":"display","period":ns,"source":s},
-{"op":"gap"}, {"op":"drain","ppb":n}, {"op":"step","ns":n}, {"op":"frame","pts":ns,"dur":ns,"arrival":ns,"discont":0|1,"held":0|1} ("held"
-may be left out: 0), {"op":"take"}, {"op":"feedback","pairs":[[ns,seq],...]},
+{"op":"gap"}, {"op":"drain","ppb":n}, {"op":"step","ns":n}, {"op":"frame","pts":ns,"dur":ns,"arrival":ns,"discont":0|1,"held":0|1,"returned":ns} ("held"
+may be left out: 0; "returned" may be left out: none), {"op":"take"}, {"op":"feedback","pairs":[[ns,seq],...]},
 {"op":"returns","times":[ns,...],"prior":ns}, and the display rate's {"op":"rate_prior",
 "period":ns}, {"op":"rate_refresh","period":ns}, {"op":"rate_push","returned":ns,"pressed":0|1},
 {"op":"rate_restart"} and {"op":"rate"}.
@@ -127,6 +147,7 @@ RESTART_DEN = 100                     # the refresh or the prior moving 1 % meas
 Summary = namedtuple("Summary", "released late rate_drops gaps_collapsed behind content_period "
                                 "display_period display_source mean_hold drain_drops")
 DRAIN_MAX_PPB = 5000000               # the drain's clamp (B-179): 0.5 %
+RETURN_MIN_ALLOW_NS = 2 * MS          # the sink's wait past a return while n_k is 0 (B-260)
 
 
 class VideoPace:
@@ -149,6 +170,7 @@ class VideoPace:
         self.drain_drops = 0
         self.last_late_by = None
         self.last_slack = None
+        self.last_sink_late = False
 
     def set_drain(self, ppb):
         self.drain = max(-DRAIN_MAX_PPB, min(DRAIN_MAX_PPB, ppb))
@@ -192,11 +214,12 @@ class VideoPace:
             return True
         return self.display_source == "nominal" and tc > 0 and (td - tc) * NOMINAL_BAND_DEN > tc
 
-    def on_frame(self, pts_ns, dur_ns, arrival_ns, discont, held=False):
+    def on_frame(self, pts_ns, dur_ns, arrival_ns, discont, held=False, returned=None):
         tc = self.content_period()
         nominal = dur_ns if dur_ns > 0 else tc
         threshold = min(self.gap_threshold_ns, 4 * nominal) if nominal > 0 else self.gap_threshold_ns
         collapsed = sink_late = False
+        late_by = 0
         self.last_late_by = self.last_slack = None
         delta0 = 0
         if self.prev_pts is None:
@@ -216,13 +239,24 @@ class VideoPace:
             delta0, delta = delta, self._drained(delta)
             slot = self.prev_release + delta
             slot0 = self.prev_slot0 + delta0
-            # Past its slot behind the sink's own push: the sink's wait, not the input's lateness.
-            sink_late = held and not collapsed and arrival_ns > slot
-            if arrival_ns > slot and not collapsed and not sink_late:
-                self.late += 1
-                self.last_late_by = arrival_ns - slot
-            if not collapsed and not sink_late:
-                self.last_slack = slot - arrival_ns
+            # Past its slot behind the sink's own push, up to a frame past that push's return: the sink's
+            # wait, not the input's lateness (B-175, B-260). Past that, late by the remainder only.
+            excused = slot
+            if held:
+                excused = max(excused, arrival_ns)
+            if returned is not None:
+                excused = max(excused, returned + (nominal if nominal > 0 else RETURN_MIN_ALLOW_NS))
+            if not collapsed:
+                if arrival_ns > excused:
+                    late_by = arrival_ns - excused
+                    self.late += 1
+                    self.last_late_by = late_by
+                    self.last_slack = -late_by
+                elif arrival_ns > slot:
+                    sink_late = True
+                else:
+                    self.last_slack = slot - arrival_ns
+        self.last_sink_late = sink_late
         release = max(arrival_ns, slot)
         drop = behind = sdrop = False
         if not self._decimating(tc):
@@ -257,7 +291,8 @@ class VideoPace:
                 sdrop = drop
                 self.shadow = self.lag
         self.prev_pts = pts_ns
-        self.prev_release = slot if sink_late else release   # the cadence the next frame follows
+        # The cadence the next frame follows: a late frame moves it by its remainder past e_k (B-260).
+        self.prev_release = slot if sink_late else slot + late_by if late_by else release
         # A drop (the drain's or the rate's) or a release on time puts the δ = 0 cadence back on the real one.
         self.prev_slot0 = slot0 if sink_late and not drop else self.prev_release
         self.gap_pending = False
@@ -296,7 +331,8 @@ class DisplayRate:
     none. A measurement always wins over the prior.
 
     The sink sets the pace when a kept frame left at once on the return of the kept push before it
-    (`pressed`: it waited for that push, past its slot). The interval between those returns is
+    (`pressed`: it waited for that push, past its slot; or it was sink-late behind that push and its
+    own push blocked on the display, B-260). The interval between those returns is
     then one presentation of a display that had a frame waiting: 0008's push returns at the
     previous frame's presentation, kmssink's a refresh after its own flip. A display that keeps up,
     or one paced below what it can take, shows the content's own period instead, and every drop
@@ -336,7 +372,7 @@ class DisplayRate:
         self.run_pushes = 0
 
     def on_push(self, returned_ns, pressed):
-        """A kept push returned at returned_ns; pressed: it left at once on the last one's return."""
+        """A kept push returned at returned_ns; pressed: the sink set its pace (the class's rule)."""
         if pressed and self.prev_return is not None and returned_ns > self.prev_return:
             if self.run_pushes == 0:
                 self.run_from = self.prev_return
@@ -482,7 +518,7 @@ def replay(lines, out):
             pace.step(op["ns"])
         elif kind == "frame":
             release, drop = pace.on_frame(op["pts"], op["dur"], op["arrival"], bool(op["discont"]),
-                                          bool(op.get("held", 0)))
+                                          bool(op.get("held", 0)), op.get("returned"))
             out.write(frame_line(release, drop) + "\n")
         elif kind == "take":
             out.write(summary_line(pace.take()) + "\n")

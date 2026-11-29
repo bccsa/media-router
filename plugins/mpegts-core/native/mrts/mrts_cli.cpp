@@ -2087,13 +2087,14 @@ bool pace_op(const Json& op, VideoPace* pace, DisplayRate* rate,
         if (!op_i64(op, "ns", &ns, err)) return false;
         pace->step(ns);
     } else if (k == "frame") {
-        int64_t pts = 0, dur = 0, arrival = 0;
+        int64_t pts = 0, dur = 0, arrival = 0, returned = VideoPace::NO_RETURN;
         bool discont = false, held = false;
         if (!op_i64(op, "pts", &pts, err) || !op_i64(op, "dur", &dur, err) ||
             !op_i64(op, "arrival", &arrival, err) || !op_flag(op, "discont", &discont, err) ||
-            (op.get("held") && !op_flag(op, "held", &held, err)))
+            (op.get("held") && !op_flag(op, "held", &held, err)) ||
+            (op.get("returned") && !op_i64(op, "returned", &returned, err)))
             return false;
-        const PaceDecision d = pace->on_frame(pts, dur, arrival, discont, held);
+        const PaceDecision d = pace->on_frame(pts, dur, arrival, discont, held, returned);
         std::printf("{\"release\":%lld,\"drop\":%d}\n", (long long)d.release_ns, d.rate_drop ? 1 : 0);
     } else if (k == "take") {
         const PaceSummary s = pace->take();

@@ -91,14 +91,14 @@ bool VideoPace::decimating(int64_t tc) const {
 }
 
 PaceDecision VideoPace::on_frame(int64_t pts_ns, int64_t dur_ns, int64_t arrival_ns, bool discont,
-                                 bool held) {
+                                 bool held, int64_t returned_ns) {
     const int64_t tc = content_period();
     const int64_t nominal = dur_ns > 0 ? dur_ns : tc;
     // min(gap threshold, 4 x nominal) without forming a product past the threshold.
     const int64_t threshold =
         nominal > 0 && nominal <= gap_threshold_ns_ / 4 ? 4 * nominal : gap_threshold_ns_;
     bool collapsed = false, sink_late = false;
-    int64_t delta = 0, delta0 = 0;
+    int64_t delta = 0, delta0 = 0, late_by = 0;
     __int128 slot = arrival_ns, slot0 = arrival_ns;
     PaceDecision out{0, false};
     if (have_prev_) {
@@ -117,18 +117,29 @@ PaceDecision VideoPace::on_frame(int64_t pts_ns, int64_t dur_ns, int64_t arrival
         delta = drained(delta);
         slot = (__int128)prev_release_ + delta;
         slot0 = (__int128)prev_slot0_ + delta0;
-        // Past its slot behind the sink's own push: the sink's wait, not the input's lateness.
-        sink_late = held && !collapsed && arrival_ns > slot;
-        if (arrival_ns > slot && !collapsed && !sink_late) {
-            late_++;
-            out.late = true;
-            out.late_by_ns = clamp64((__int128)arrival_ns - slot);
-        }
-        if (!collapsed && !sink_late) {
-            out.has_slack = true;
-            out.slack_ns = clamp64(slot - arrival_ns);
+        // Past its slot behind the sink's own push, up to a frame past that push's return: the sink's
+        // wait, not the input's lateness (B-175, B-260). Past that, late by the remainder only.
+        __int128 excused = slot;
+        if (held) excused = std::max<__int128>(excused, arrival_ns);
+        if (returned_ns != NO_RETURN)
+            excused = std::max<__int128>(excused, (__int128)returned_ns + (nominal > 0 ? nominal : RETURN_MIN_ALLOW_NS));
+        if (!collapsed) {
+            if (arrival_ns > excused) {
+                late_by = clamp64((__int128)arrival_ns - excused);
+                late_++;
+                out.late = true;
+                out.late_by_ns = late_by;
+                out.has_slack = true;
+                out.slack_ns = -late_by;
+            } else if (arrival_ns > slot) {
+                sink_late = true;
+            } else {
+                out.has_slack = true;
+                out.slack_ns = clamp64(slot - arrival_ns);
+            }
         }
     }
+    out.sink_late = sink_late;
     const int64_t release = clamp64(std::max<__int128>(arrival_ns, slot));
     bool drop = false, behind = false, sdrop = false;
     if (!decimating(tc)) {
@@ -167,7 +178,8 @@ PaceDecision VideoPace::on_frame(int64_t pts_ns, int64_t dur_ns, int64_t arrival
         }
     }
     prev_pts_ = pts_ns;
-    prev_release_ = sink_late ? clamp64(slot) : release;
+    // The cadence the next frame follows: a late frame moves it by its remainder past e (B-260).
+    prev_release_ = sink_late ? clamp64(slot) : late_by ? clamp64(slot + late_by) : release;
     // A drop or a release on time puts the delta-0 cadence back on the real one.
     prev_slot0_ = sink_late && !drop ? clamp64(slot0) : prev_release_;
     have_prev_ = true;

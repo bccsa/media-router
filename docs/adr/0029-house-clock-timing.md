@@ -3724,9 +3724,19 @@ Phase 3 ships as v2.0.0.102).
   prior; new caps or a 1 % move of the refresh or the prior measure again.
   The engine passes `refresh-mhz` from `resolveOutputRefreshHz` as the prior
   on every sink (S17).
-- **What the sink holds is not lateness** (B-175): a frame that entered
-  within 2 ms of the previous push's return (`HELD_NS`) is the sink's wait:
-  past its slot it leaves at once, the cadence stays, and it is not `late`.
+- **What the sink holds is not lateness** (B-175, B-260): a frame that
+  entered within 2 ms of the previous push's return (`HELD_NS`) is the sink's
+  wait. While video waits in the backlog queue (`vp_esq` holds a buffer) as
+  that push returns, so is any frame past its slot up to one frame (n_k) past
+  the return, the streaming thread's way back: past its slot it leaves at
+  once, the cadence stays, and it is not `late`. Past that point it is late
+  by the remainder only, and the cadence moves by the remainder. With nothing
+  waiting (live input) a frame past its slot is the input's, as before.
+  **Not solved (B-260, open):** the queue shows only what waits in it. A
+  decoder that buffers frames itself (`v4l2h264dec`, `decodebin3`) leaves it
+  empty once the drain has the output at its margin; no return is credited
+  there and the ratchet of before B-260 applies, bounded by the drain. A
+  sounder signal (the time each frame's data left the queue) is not built.
   While decimating, a held frame more than a display period past its slot
   shows the display behind its own pace: the accumulator drops until it is
   back within a period (`display-behind`). That is Q2's skip for a display
@@ -3751,14 +3761,22 @@ Phase 3 ships as v2.0.0.102).
     never moves the cadence (B-175), and since p4-18 the hold drains back to
     its target once the arrival that raised it has left a 30 s window, a
     periodic late arrival keeping its hold (B-179). Input lateness still
-    steps it.
+    steps it, less the sink's wait (up to a frame past the last return
+    while video waited upstream, B-260): an input stall shorter than a frame
+    behind a slow sink is skipped, not held.
   - B-162 F1 is not fixed (parity with the reference as committed):
     decimation that turns on mid-stream starts a frame in credit, so a
     display slower than its content plays one frame later than it needs to
     (20 ms at 50p); the fix is one line on both sides.
-  - `HELD_NS` is 2 ms: a streaming thread that re-enters the chain later than
-    that under load reads a held frame as late and steps the cadence (DEV-P4c1
-    measures it on kmssink).
+  - `HELD_NS` is 2 ms. Found in the field (B-260): on a loaded Pi 4 behind a
+    60 Hz compositor that missed repaints, the decoder's turnaround after a
+    return passed it and each such frame stepped the cadence by the sink's
+    wait, +0.7 s a minute against the drain's 0.3 s. The element now also
+    passes that return while its backlog queue holds a buffer as the push
+    returns, and the sink's wait runs a frame past it; where the decoder
+    holds the waiting frame instead, the queue is empty and the risk stands
+    (above). `HELD_NS` still excuses a frame that entered at once, and a push
+    blocked that long is the display's pace for `pressed`.
   - B-175's limits: kmssink with the prior falls about 0.5 s behind in its
     first second, then skips it; an achieved period read high stays until new
     caps or a mode change (more drops, not lateness); a display that misses

@@ -17,10 +17,14 @@ bool parse_display_source(const char* name, DisplaySource* out);
 struct PaceDecision {
     int64_t release_ns;   // the element clock's ns (base time 0) the frame leaves at; a drop's slot
     bool rate_drop;       // dropped at once to match the display (or the drain's, B-179)
-    // For the drain servo (B-179): late: arrival past its drained slot by late_by_ns (not collapsed, not the
-    // sink's wait); has_slack: slack_ns = slot' - arrival (neither a first, a collapsed nor a sink-late frame).
+    // For the drain servo (B-179): late: arrival past e' = max(slot', returned + one frame) by late_by_ns
+    // (not collapsed, not the sink's wait, B-260); has_slack: slack_ns = slot' - arrival, a late frame's
+    // -late_by_ns (neither a first, a collapsed nor a sink-late frame).
     bool late = false, has_slack = false;
     int64_t late_by_ns = 0, slack_ns = 0;
+    // Past its slot, within a frame of the sink's return, out at once; the element counts it `pressed`
+    // when its own push then blocked (B-260).
+    bool sink_late = false;
 };
 
 struct PaceSummary {
@@ -39,14 +43,17 @@ class VideoPace {
     static constexpr int PERIOD_WINDOW = 120;   // clean deltas in the content period's median
     static constexpr int64_t NOMINAL_BAND_DEN = 2000;   // the 0.05 % band on a nominal refresh
     static constexpr int64_t DRAIN_MAX_PPB = 5000000;   // the drain's clamp (B-179): 0.5 %
+    static constexpr int64_t NO_RETURN = INT64_MIN;     // on_frame's returned_ns: no push has returned
+    static constexpr int64_t RETURN_MIN_ALLOW_NS = 2000000;   // the sink's wait past a return while n is 0
 
     explicit VideoPace(int64_t gap_threshold_ns = GAP_THRESHOLD_NS);
 
     // A frame entering at arrival_ns with PTS pts_ns (ns, unwrapped) and dur_ns (the buffer's
     // duration, else the caps' frame period, else 0); held: it waited for the element's previous
-    // push to return (its arrival is the sink's).
+    // push to return (its arrival is the sink's); returned_ns: that push's return (or a drop's), so the
+    // sink's wait runs to one frame past it (B-260); NO_RETURN: none.
     PaceDecision on_frame(int64_t pts_ns, int64_t dur_ns, int64_t arrival_ns, bool discont,
-                          bool held = false);
+                          bool held = false, int64_t returned_ns = NO_RETURN);
     // A GAP event: the next frame's delta collapses.
     void on_gap() { gap_pending_ = true; }
     // period <= 0 reads as none.
@@ -106,7 +113,8 @@ class DisplayRate {
     void set_refresh(int64_t period_ns);
     // New caps: the achieved period is measured again.
     void restart();
-    // A kept push returned at returned_ns; pressed: it left at once on the last one's return.
+    // A kept push returned at returned_ns; pressed: the sink set its pace (held and out at once, or
+    // sink-late with its own push blocked, B-260).
     void on_push(int64_t returned_ns, bool pressed);
     // The achieved period, 0 before NEED windows.
     int64_t achieved() const;
