@@ -19,3 +19,25 @@ export const edgeStyle = (stroke: string, dimmed: boolean) => ({
     opacity: dimmed ? 0.1 : 1,
     transition: 'opacity 0.2s ease, stroke 0.2s ease',
 });
+
+/**
+ * A wire's (or a tag stub's) label and its look; no label clears them all, so
+ * an edge object reused across rebuilds loses an old label.
+ */
+export function edgeLabel(label?: string) {
+    return label
+        ? {
+              label,
+              labelStyle: { fill: 'var(--text-secondary)', fontSize: '10px' },
+              labelBgStyle: { fill: 'var(--bg-card)', fillOpacity: 0.9 },
+              labelBgPadding: [4, 2] as [number, number],
+              labelBgBorderRadius: 4,
+          }
+        : {
+              label: undefined,
+              labelStyle: undefined,
+              labelBgStyle: undefined,
+              labelBgPadding: undefined,
+              labelBgBorderRadius: undefined,
+          };
+}

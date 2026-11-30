@@ -96,6 +96,23 @@ describe('usePages: the current page', () => {
         expect(p.currentPage.value).toBe('pg-1');
     });
 
+    it('returns to the page picked here when the layout is swapped out and back (a profile switch)', async () => {
+        const p = usePages(() => 'eng-1');
+        p.selectPage('pg-src');
+        await nextTick();
+        // Another profile, with pages of its own, is activated…
+        const other = twoPages();
+        other.pages = { 'pg-x': { name: 'Other', order: 0 } };
+        other.modulePages = {};
+        m.engine.value = engineWith(other);
+        await nextTick();
+        expect(p.currentPage.value).toBe('pg-x');
+        // …and then this one again.
+        m.engine.value = engineWith(twoPages());
+        await nextTick();
+        expect(p.currentPage.value).toBe('pg-src');
+    });
+
     it('a pick goes to the link (replace, query kept) and to storage', () => {
         m.route.query = { other: 'x' };
         const p = usePages(() => 'eng-1');
@@ -160,14 +177,14 @@ describe('usePages: page actions', () => {
         });
     });
 
-    it('moves a tab by swapping orders, and writes nothing at either end', () => {
+    it('moves a tab to a place, and writes nothing past the first', () => {
         const p = usePages(() => 'eng-1');
         p.movePage('pg-1', -1);
         expect(m.editor).not.toHaveBeenCalled();
         p.movePage('pg-1', 1);
         expect(opsOf()).toEqual([
-            { op: 'replace', path: '/editor/pages/pg-1/order', value: 1 },
             { op: 'replace', path: '/editor/pages/pg-src/order', value: 0 },
+            { op: 'replace', path: '/editor/pages/pg-1/order', value: 1 },
         ]);
     });
 });

@@ -58,19 +58,21 @@ describe('XrefNode', () => {
         expect(face.find('[data-test="hint"]').exists()).toBe(true);
     });
 
-    it('fills body and point with the ref colour, dark text on cyan', () => {
+    it('outlines the tag in the ref colour, filled like the canvas, with the page text colour', () => {
         const w = mountTag();
-        expect(w.get('[data-test="body"]').attributes('fill')).toBe('#06b6d4');
-        expect(w.get('[data-test="point"]').attributes('fill')).toBe('#06b6d4');
-        expect(w.get('[data-test="face"]').attributes('style')).toContain('color: rgb(15, 17, 23)');
+        const outline = w.get('[data-test="outline"]');
+        // jsdom reports #06b6d4 as rgb.
+        expect(outline.attributes('style')).toContain('stroke: rgb(6, 182, 212)');
+        expect(outline.attributes('style')).toContain('fill: var(--bg-secondary)');
+        expect(outline.attributes('d')).toMatch(/^M.*Z$/);
+        expect(w.get('[data-test="face"]').classes()).toContain('text-foreground');
     });
 
-    it('draws a read-only tag in the grey deriveRefs resolved for it, white text', () => {
+    it('outlines a read-only tag in the grey deriveRefs resolved for it', () => {
         const w = mountTag({ readOnly: true, color: IDLE_EDGE_COLOR, label: 'PCM' });
-        expect(w.get('[data-test="body"]').attributes('fill')).toBe(IDLE_EDGE_COLOR);
-        expect(w.get('[data-test="point"]').attributes('fill')).toBe(IDLE_EDGE_COLOR);
-        expect(w.get('[data-test="face"]').attributes('style')).toContain(
-            'color: rgb(255, 255, 255)',
+        expect(IDLE_EDGE_COLOR).toBe('#6b7280');
+        expect(w.get('[data-test="outline"]').attributes('style')).toContain(
+            'stroke: rgb(107, 114, 128)',
         );
     });
 

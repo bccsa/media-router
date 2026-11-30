@@ -129,6 +129,7 @@ export function deriveRefs(
             sinkPage,
             tagged: tagged && !cross,
             readOnly: !plain,
+            label: c.label || undefined,
         };
         derived.links.push(link);
         const out = { moduleId: c.sourceModuleId, portId: c.sourcePortId, page: sourcePage };
@@ -187,7 +188,14 @@ function finish(
         pos: stored?.pos,
         capacity: d.port?.maxConnections ?? -1,
         links: d.links,
+        wireLabel: wireLabelOf(d.links),
     };
+}
+
+/** The links' labels, each once, joined; a fan-out's can add up, so 40 characters at most. */
+function wireLabelOf(links: readonly RefLink[]): string | undefined {
+    const text = [...new Set(links.map((l) => l.label).filter(Boolean))].join(' · ');
+    return text.length > 40 ? `${text.slice(0, 39)}…` : text || undefined;
 }
 
 /** The tags drawn on one page. */
@@ -204,6 +212,7 @@ export function stubsOnPage(derived: DerivedRefs, page: string): StubEdge[] {
         moduleId: r.moduleId,
         portId: r.portId,
         connectionIds: r.links.map((l) => l.connectionId),
+        label: r.wireLabel,
     }));
 }
 

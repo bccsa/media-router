@@ -22,6 +22,8 @@ export interface RefLink {
     tagged: boolean;
     /** A PipeWire (audio/pcm) wire across pages, or one with an unknown port type: grey, read-only. */
     readOnly: boolean;
+    /** The connection's label ("Edit Label"); its tags' stubs show it, as a wire does. */
+    label?: string;
 }
 
 /** A tag on a page. One per (kind, module, port) that has at least one tag link. */
@@ -50,6 +52,8 @@ export interface RefNode {
     capacity: number;
     /** Every tag link through this tag. */
     links: RefLink[];
+    /** Its links' labels, each once (capped): drawn on its stub, which grows to fit. */
+    wireLabel?: string;
 }
 
 /** Everything drawn for one engine, all pages. Filter per page with the helpers in crossRefs.ts. */
@@ -71,6 +75,8 @@ export interface StubEdge {
     portId: string;
     /** The connections behind the tag; the stub flows when any of them flows. */
     connectionIds: string[];
+    /** The tag's `wireLabel`, drawn on the stub like a wire's label. */
+    label?: string;
 }
 
 export const STUB_EDGE_PREFIX = 'ref:';
@@ -140,7 +146,8 @@ export interface PageTabsEmits {
     select: [id: string];
     add: [];
     rename: [id: string, name: string];
-    move: [id: string, delta: -1 | 1];
+    /** Tab `id` to place `to` (0 = first): Move left/right, or a drag. */
+    move: [id: string, to: number];
     /** Delete `id`, moving its modules to `targetId`. */
     delete: [id: string, targetId: string];
 }

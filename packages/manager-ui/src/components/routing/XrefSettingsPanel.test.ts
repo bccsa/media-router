@@ -55,12 +55,11 @@ function mountPanel(refNode: RefNode = tag()) {
     });
 }
 
-// A rule-bound MrInput commits on change (Enter or leaving the box), not per keystroke.
+// The header's name box commits when left (Enter blurs it), as a module's name does.
 async function commitName(w: ReturnType<typeof mountPanel>, text: string) {
-    const input = w.get('input');
-    (input.element as HTMLInputElement).value = text;
-    await input.trigger('input');
-    await input.trigger('change');
+    const input = w.get('[data-test="name"]');
+    await input.setValue(text);
+    await input.trigger('blur');
 }
 
 describe('XrefSettingsPanel', () => {
@@ -97,15 +96,17 @@ describe('XrefSettingsPanel', () => {
         w.unmount();
     });
 
-    it('refuses a name over 40 characters', async () => {
+    it('edits the name in the header, the number as placeholder, typed up to 40 characters', async () => {
         const w = mountPanel();
-        await commitName(w, 'x'.repeat(41));
-        expect(w.emitted('rename')).toBeUndefined();
-        expect(w.find('[data-test="reason"]').exists()).toBe(true);
+        const box = w.get('[data-test="name"]');
+        expect(box.attributes('placeholder')).toBe('#7');
+        expect(box.attributes('maxlength')).toBe('40');
+        expect(w.text()).not.toContain('Shown on the tag');
+        expect(w.get('[data-test="unlink"]').text()).toBe('Delete…');
         w.unmount();
     });
 
-    it('jumps, unlinks, selects the module and closes', async () => {
+    it('jumps, deletes a connection, selects the module and closes', async () => {
         const w = mountPanel();
         await w.get('[data-test="goto"]').trigger('click');
         await w.get('[data-test="unlink"]').trigger('click');
@@ -131,7 +132,7 @@ describe('XrefSettingsPanel', () => {
         w.unmount();
     });
 
-    it('locks the name and unlink of a read-only PCM tag', () => {
+    it('locks the name and delete of a read-only PCM tag', () => {
         const w = mountPanel(
             tag({
                 readOnly: true,
@@ -141,7 +142,8 @@ describe('XrefSettingsPanel', () => {
                 links: [link({ readOnly: true })],
             }),
         );
-        expect(w.get('input').attributes('disabled')).toBeDefined();
+        expect(w.get('[data-test="name"]').attributes('disabled')).toBeDefined();
+        expect(w.get('[data-test="read-only"]').text()).toContain('move these modules together');
         expect(w.find('[data-test="unlink"]').exists()).toBe(false);
         expect(w.find('[data-test="goto"]').exists()).toBe(true);
         expect(w.get('[data-test="number"]').text()).toBe('None');

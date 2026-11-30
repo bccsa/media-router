@@ -107,24 +107,26 @@ export function renamePageOps(
     ];
 }
 
-/** Move a tab one place left (-1) or right (1): two `order` replaces, stragglers pinned first. */
+/**
+ * Move tab `id` to place `to` (0 = first; a drag, or Move left/right), the
+ * tabs between shifting over: each page whose place changed gets it as its
+ * `order` (one step = two replaces), stragglers pinned first.
+ */
 export function movePageOps(
     editor: EditorLayout | undefined,
     moduleIds: readonly string[],
     id: string,
-    delta: -1 | 1,
+    to: number,
 ): PatchOp[] {
     if (!editor || !hasPages(editor)) return [];
     const pages = sortedPages(editor);
-    const i = pages.findIndex((p) => p.id === id);
-    const j = i + delta;
-    if (i < 0 || j < 0 || j >= pages.length) return [];
-    const pins = pinStragglers(editor, moduleIds);
-    const [a, b] = [pages[i], pages[j]];
-    if (a.order !== b.order) return [...pins, setOrder(a.id, b.order), setOrder(b.id, a.order)];
-    // Equal orders can't be swapped: number every page by its new place.
-    [pages[i], pages[j]] = [b, a];
-    return [...pins, ...pages.flatMap((p, k) => (p.order === k ? [] : [setOrder(p.id, k)]))];
+    const from = pages.findIndex((p) => p.id === id);
+    if (from < 0 || to < 0 || to >= pages.length || to === from) return [];
+    pages.splice(to, 0, ...pages.splice(from, 1));
+    return [
+        ...pinStragglers(editor, moduleIds),
+        ...pages.flatMap((p, k) => (p.order === k ? [] : [setOrder(p.id, k)])),
+    ];
 }
 
 /**

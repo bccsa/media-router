@@ -60,7 +60,7 @@ describe('XrefOverlays', () => {
         expect(s.xref.tagMenu).toBeNull();
     });
 
-    it("the tag's side panel renames, jumps, unlinks and shows its module", async () => {
+    it("the tag's side panel renames, jumps, deletes a connection and shows its module", async () => {
         const s = setup();
         wrapper = s.wrapper;
         s.xref.xrefPanel = 'out:enc:out';
@@ -97,7 +97,7 @@ describe('XrefOverlays', () => {
         expect(s.xref.linkPicker).toBeNull();
     });
 
-    it('the unlink confirm names both ends; Unlink confirms, Cancel drops it', async () => {
+    it('the delete confirm names both ends; Delete confirms, Cancel drops it', async () => {
         const s = setup();
         wrapper = s.wrapper;
         s.xref.pendingUnlink = {
@@ -111,7 +111,8 @@ describe('XrefOverlays', () => {
             Array.from(document.body.querySelectorAll('button')).find(
                 (b) => b.textContent?.trim() === text,
             )!;
-        button('Unlink').click();
+        expect(document.body.textContent).toContain('Delete connection?');
+        button('Delete').click();
         expect(s.xref.confirmUnlink).toHaveBeenCalledTimes(1);
         button('Cancel').click();
         expect(s.xref.pendingUnlink).toBeNull();

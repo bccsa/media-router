@@ -139,8 +139,36 @@ describe('PageTabs', () => {
         await item(menu, 'Move left').trigger('click');
         expect(w.emitted('move')).toEqual([
             ['pg-a', 1],
-            ['pg-c', -1],
+            ['pg-c', 1],
         ]);
+    });
+
+    it('reorders by dragging a tab onto another, marking where it lands', async () => {
+        const w = mountTabs();
+        expect(tabs(w)[0].attributes('draggable')).toBe('true');
+        await tabs(w)[0].trigger('dragstart');
+        expect(tabs(w)[0].classes()).toContain('opacity-50');
+        // jsdom's tabs measure 0 wide: the pointer is past the middle, so after "Return".
+        const target = w.findAll('[data-page]')[2];
+        target.element.dispatchEvent(
+            new MouseEvent('dragover', { bubbles: true, cancelable: true }),
+        );
+        await w.vm.$nextTick();
+        expect(target.attributes('style')).toContain('inset -2px 0 0 var(--accent)');
+        target.element.dispatchEvent(new Event('drop', { bubbles: true, cancelable: true }));
+        await w.vm.$nextTick();
+        expect(w.emitted('move')).toEqual([['pg-a', 2]]);
+        expect(target.attributes('style')).toBeUndefined();
+    });
+
+    it('drops a tab dragged past the last one in last place', async () => {
+        const w = mountTabs();
+        await tabs(w)[0].trigger('dragstart');
+        const strip = w.get('[role="tablist"]').element;
+        strip.dispatchEvent(new MouseEvent('dragover', { bubbles: true, cancelable: true }));
+        strip.dispatchEvent(new Event('drop', { bubbles: true, cancelable: true }));
+        await w.vm.$nextTick();
+        expect(w.emitted('move')).toEqual([['pg-a', 2]]);
     });
 
     it('renames from the menu', async () => {
@@ -187,6 +215,6 @@ describe('PageTabs', () => {
         const menu = w.getComponent(MrContextMenu);
         expect(menu.props()).toMatchObject({ x: 12, y: 34 });
         await item(menu, 'Move left').trigger('click');
-        expect(w.emitted('move')).toEqual([['pg-b', -1]]);
+        expect(w.emitted('move')).toEqual([['pg-b', 0]]);
     });
 });

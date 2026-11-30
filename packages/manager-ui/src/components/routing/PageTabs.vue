@@ -2,8 +2,9 @@
 /**
  * The routing editor's page tabs (ADR-0030), a strip under the canvas: pick a
  * page, add one, rename it (double-click, or right-click / long-press →
- * Rename), reorder and delete it. Props in, emits out. Names are checked live
- * with the rule the manager applies; ids are never shown.
+ * Rename), reorder it (drag, or Move left/right) and delete it. Props in,
+ * emits out. Names are checked live with the rule the manager applies; ids
+ * are never shown.
  */
 import { ref, computed, nextTick, watch } from 'vue';
 // shared-types is CJS: a namespace import is the safe interop (see stores/engines.ts).
@@ -12,6 +13,7 @@ import MrInput from '@/components/common/MrInput.vue';
 import MrContextMenu, { type MenuItem } from '@/components/common/MrContextMenu.vue';
 import PageDeleteDialog from './PageDeleteDialog.vue';
 import { useLongPress } from '@/composables/useLongPress';
+import { useTabReorder } from '@/composables/useTabReorder';
 import { menuIcons } from '@/utils/moduleMenuItems';
 import type { PageTab, PageTabsEmits, PageTabsProps } from '../../utils/crossRefTypes';
 
@@ -60,6 +62,16 @@ function onRenameBlur() {
     else commitRename();
 }
 
+// --- Drag a tab to a new place; an accent line marks where it lands.
+const { dragId, dropAt, onDragStart, onDragOver, onDragOverEnd, onDrop, onDragEnd } = useTabReorder(
+    () => props.pages.map((p) => p.id),
+    (id, to) => emit('move', id, to),
+);
+function dropMark(id: string) {
+    if (dropAt.value?.id !== id) return undefined;
+    return { boxShadow: `inset ${dropAt.value.side === 'before' ? 2 : -2}px 0 0 var(--accent)` };
+}
+
 // --- Delete: asks which page takes its modules.
 const deleting = ref<PageTab | null>(null);
 function confirmDelete(targetId: string) {
@@ -102,11 +114,12 @@ const menuItems = computed<MenuItem[]>(() => {
 });
 
 function onMenuAction(action: string) {
-    const tab = props.pages.find((p) => p.id === menu.value?.id);
+    const i = props.pages.findIndex((p) => p.id === menu.value?.id);
+    const tab = props.pages[i];
     if (!tab) return;
     if (action === 'rename') startRename(tab);
-    else if (action === 'left') emit('move', tab.id, -1);
-    else if (action === 'right') emit('move', tab.id, 1);
+    else if (action === 'left') emit('move', tab.id, i - 1);
+    else if (action === 'right') emit('move', tab.id, i + 1);
     else if (action === 'delete') deleting.value = tab;
 }
 
@@ -127,12 +140,21 @@ watch(
 
 <template>
     <div class="shrink-0 flex items-start border-t border-border bg-card select-none">
-        <div ref="strip" role="tablist" class="flex-1 min-w-0 flex items-start overflow-x-auto">
+        <div
+            ref="strip"
+            role="tablist"
+            class="flex-1 min-w-0 flex items-start overflow-x-auto self-stretch"
+            @dragover.self="onDragOverEnd"
+            @drop.self="onDrop"
+        >
             <div
                 v-for="tab in pages"
                 :key="tab.id"
                 :data-page="tab.id"
                 class="shrink-0 border-r border-border-alt"
+                :style="dropMark(tab.id)"
+                @dragover="onDragOver(tab.id, $event)"
+                @drop="onDrop"
             >
                 <div v-if="editingId === tab.id" :ref="setEditBox" class="w-48 px-1.5 py-1">
                     <MrInput
@@ -148,12 +170,16 @@ watch(
                     role="tab"
                     data-test="tab"
                     :aria-selected="tab.id === currentId"
+                    draggable="true"
                     class="flex items-center gap-1.5 h-8 px-3 text-xs whitespace-nowrap border-t-2 transition-colors"
-                    :class="
+                    :class="[
                         tab.id === currentId
                             ? 'border-accent bg-surface text-foreground font-medium'
-                            : 'border-transparent text-muted hover:text-foreground'
-                    "
+                            : 'border-transparent text-muted hover:text-foreground',
+                        { 'opacity-50': dragId === tab.id },
+                    ]"
+                    @dragstart="onDragStart(tab.id, $event)"
+                    @dragend="onDragEnd"
                     @click="select(tab)"
                     @dblclick="startRename(tab)"
                     @contextmenu.prevent="onContextMenu($event, tab)"

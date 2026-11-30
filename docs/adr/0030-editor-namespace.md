@@ -28,8 +28,8 @@ what a user set, and the number, is stored. Decided with the user on
   the router's dynamic ports), keeps a whole layout's entries only for the
   modules and connections present (a rollback's layout lands after its
   graph), and refuses a batch whose result fails `EditorLayoutSchema` (unique
-  page names ignoring case, unique ref numbers, a size cap on the stored
-  bytes).
+  page names ignoring case, unique ref numbers, a size cap, which measures
+  what is stored since values are stored as checked).
 - **Never reset on read.** A stored value is read with
   `parseStoredEditorLayout`: unknown keys stripped, each invalid entry dropped
   on its own and logged, so version skew can't wipe a layout.

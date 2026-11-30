@@ -22,7 +22,13 @@ function conn(
     sinkModuleId: string,
     sinkPortId: string,
 ): ConnectionState {
-    return { id: `${sourcePortId}->${sinkPortId}`, sourceModuleId, sourcePortId, sinkModuleId, sinkPortId };
+    return {
+        id: `${sourcePortId}->${sinkPortId}`,
+        sourceModuleId,
+        sourcePortId,
+        sinkModuleId,
+        sinkPortId,
+    };
 }
 
 const splitter = mod('split', [

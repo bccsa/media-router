@@ -123,8 +123,8 @@ describe('rename', () => {
 });
 
 describe('reorder', () => {
-    it('swaps two order values and pins stragglers first', () => {
-        const ops = movePageOps(threePages(), MODULES, 'pg-b', -1);
+    it('one step swaps two order values and pins stragglers first', () => {
+        const ops = movePageOps(threePages(), MODULES, 'pg-b', 0);
         expect(ops).toEqual([
             { op: 'add', path: '/editor/modulePages/m3', value: 'pg-a' },
             { op: 'add', path: '/editor/modulePages/m4', value: 'pg-a' },
@@ -144,13 +144,26 @@ describe('reorder', () => {
     it('equal orders are renumbered by the new tab order', () => {
         const editor = threePages();
         editor.pages['pg-b'].order = 0;
-        const after = applied(editor, movePageOps(editor, MODULES, 'pg-b', -1));
+        const after = applied(editor, movePageOps(editor, MODULES, 'pg-b', 0));
         expect(sortedPages(after).map((p) => p.id)).toEqual(['pg-b', 'pg-a', 'pg-c']);
     });
 
-    it('nothing past either end or on the implicit page', () => {
+    it('a drag over several tabs shifts the tabs between', () => {
+        const editor = threePages();
+        const ops = movePageOps(editor, MODULES, 'pg-c', 0);
+        expect(ops.filter((o) => o.path.endsWith('/order'))).toEqual([
+            { op: 'replace', path: '/editor/pages/pg-c/order', value: 0 },
+            { op: 'replace', path: '/editor/pages/pg-a/order', value: 1 },
+            { op: 'replace', path: '/editor/pages/pg-b/order', value: 2 },
+        ]);
+        const back = applied(editor, movePageOps(editor, MODULES, 'pg-a', 2));
+        expect(sortedPages(back).map((p) => p.id)).toEqual(['pg-b', 'pg-c', 'pg-a']);
+    });
+
+    it('nothing in place, past either end or on the implicit page', () => {
+        expect(movePageOps(threePages(), MODULES, 'pg-b', 1)).toEqual([]);
         expect(movePageOps(threePages(), MODULES, 'pg-a', -1)).toEqual([]);
-        expect(movePageOps(threePages(), MODULES, 'pg-c', 1)).toEqual([]);
+        expect(movePageOps(threePages(), MODULES, 'pg-c', 3)).toEqual([]);
         expect(movePageOps(undefined, MODULES, IMPLICIT_PAGE_ID, 1)).toEqual([]);
     });
 });

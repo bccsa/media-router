@@ -1,16 +1,15 @@
 <script setup lang="ts">
 /**
  * Side panel of one cross-reference tag (ADR-0030): its name, and what it is
- * bound to and linked with. Same shell as ModuleSettingsPanel; props in,
- * emits out.
+ * bound to and linked with. Same shell as ModuleSettingsPanel, and its name is
+ * edited the same way, in the header (empty shows the number again); props
+ * in, emits out.
  */
-import { computed, onMounted, onUnmounted } from 'vue';
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 // shared-types is CJS: a namespace import is the safe interop (see stores/engines.ts).
 import * as shared from '@media-router/shared-types';
 import MrButton from '@/components/common/MrButton.vue';
-import MrInput from '@/components/common/MrInput.vue';
 import { counterpartLabel, counterpartOf, portLabelKey } from '@/utils/xrefMenuItems';
-import type { EntryRule } from '@/utils/entryRules';
 import type {
     RefLink,
     RefNode,
@@ -50,15 +49,21 @@ const boundPort = computed(() => {
     return `${props.moduleNames[moduleId] ?? moduleId}/${port}`;
 });
 
-// Committed on Enter or leaving the box (MrInput with a rule).
-const nameRule: EntryRule = { type: 'string', maxLength: REF_NAME_MAX };
-function onName(value: string | number) {
-    const name = String(value).trim();
+// Committed on Enter or leaving the box, as a module's name is.
+const editName = ref('');
+watch(
+    () => [tag.value.key, tag.value.name],
+    () => (editName.value = tag.value.name ?? ''),
+    { immediate: true },
+);
+function saveName() {
+    const name = editName.value.trim();
+    editName.value = name;
     if (name === (tag.value.name ?? '')) return;
     emit('rename', tag.value.key, name || null);
 }
 
-const canUnlink = (link: RefLink) => !link.readOnly && !tag.value.readOnly;
+const canDelete = (link: RefLink) => !link.readOnly && !tag.value.readOnly;
 const linkLabel = (link: RefLink) => counterpartLabel(tag.value, link, props);
 </script>
 
@@ -68,13 +73,18 @@ const linkLabel = (link: RefLink) => counterpartLabel(tag.value, link, props);
     >
         <div class="flex items-start justify-between px-4 py-3 border-b border-border">
             <div class="flex-1 min-w-0 mr-2">
-                <div class="flex items-center gap-2">
-                    <span class="w-3 h-3 rounded-sm shrink-0" :style="{ background: tag.color }" />
-                    <h3 class="text-sm font-semibold text-foreground break-words min-w-0">
-                        {{ tag.label }}
-                    </h3>
-                </div>
-                <div class="text-[11px] mt-0.5 text-muted">{{ kindLabel }}</div>
+                <input
+                    v-model="editName"
+                    data-test="name"
+                    aria-label="Name"
+                    :maxlength="REF_NAME_MAX"
+                    :placeholder="tag.n !== undefined ? `#${tag.n}` : tag.label"
+                    :disabled="tag.readOnly"
+                    class="text-sm font-semibold bg-transparent border-b outline-none w-full text-foreground border-border placeholder:text-muted disabled:border-transparent"
+                    @keydown.enter="($event.target as HTMLInputElement).blur()"
+                    @blur="saveName"
+                />
+                <div class="text-[11px] mt-0.5 truncate text-muted">{{ kindLabel }}</div>
             </div>
             <button
                 data-test="close"
@@ -94,20 +104,9 @@ const linkLabel = (link: RefLink) => counterpartLabel(tag.value, link, props);
         </div>
 
         <div class="flex-1 overflow-y-auto px-4 py-3 space-y-4">
-            <MrInput
-                :key="tag.key"
-                label="Name"
-                :description="
-                    tag.readOnly
-                        ? 'A PipeWire wire across pages has no name or number: move these modules together.'
-                        : 'Shown on the tag instead of its number. Clear it to show the number again.'
-                "
-                :model-value="tag.name ?? ''"
-                :placeholder="tag.n !== undefined ? `#${tag.n}` : ''"
-                :rule="nameRule"
-                :disabled="tag.readOnly"
-                @update:model-value="onName"
-            />
+            <p v-if="tag.readOnly" data-test="read-only" class="text-xs text-muted">
+                A PipeWire wire across pages has no name or number: move these modules together.
+            </p>
 
             <dl class="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1.5 text-xs">
                 <dt class="text-muted">Type</dt>
@@ -150,14 +149,15 @@ const linkLabel = (link: RefLink) => counterpartLabel(tag.value, link, props);
                             {{ linkLabel(link) }}
                         </button>
                         <MrButton
-                            v-if="canUnlink(link)"
+                            v-if="canDelete(link)"
                             data-test="unlink"
                             size="sm"
                             variant="danger"
                             class="shrink-0"
+                            :aria-label="`Delete connection to ${linkLabel(link)}`"
                             @click="emit('unlink', link.connectionId)"
                         >
-                            Unlink…
+                            Delete…
                         </MrButton>
                     </li>
                 </ul>
