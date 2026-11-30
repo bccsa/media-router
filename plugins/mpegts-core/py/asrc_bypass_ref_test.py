@@ -1015,6 +1015,228 @@ def test_drain():
         check(f"drain {drain // 1000:+d} ppm: ratio-ppb the device term alone",
               st["ratio-ppb"] == st0["ratio-ppb"] and st["drain-ppb"] == drain)
 
+
+# --- B-262: an engaged decode ASRC whose source is back on house rate is released ---------------------
+
+def chain(ppb, secs, lose_every_s=0, keep_flags=True, drop_out_at_s=None, frame=960):
+    """An upstream decode ASRC on a source fast by ppb feeding a downstream one, as an Audio Transcoder's
+    302M reaches an Audio Mixer input: the upstream's output labels through a mux's ticks and the formula
+    demux. Every lose_every_s a 20 ms frame is lost (DISCONT on the upstream's input), the DISCONT stripped
+    between the stages unless keep_flags (a TS hop: the downstream sees a hole); drop_out_at_s: one
+    upstream output lost between the stages there (the downstream sees a hole, the upstream does not)."""
+    up, down = Driver(48000, 48000, 500), Driver(48000, 48000, 500)
+    fed = shift = k = 0
+    dropped = drop_out_at_s is None
+    while k * frame < secs * 48000:
+        n = k * frame
+        disc = n == 0
+        if lose_every_s and n and n % (lose_every_s * 48000) == 0:
+            shift += 20 * MS
+            disc = True
+        up.push(formula_pts(source_time(T0, 48000, ppb, n) + shift), frame, disc)
+        for o in up.outputs[fed:]:
+            if not dropped and o.label - T0 >= drop_out_at_s * S:
+                dropped = True
+                continue
+            down.push(formula_pts(o.label), o.frames, o.discont and (keep_flags or not down.cmds))
+        fed = len(up.outputs)
+        k += 1
+    return up, down
+
+
+def releases(drv):
+    return [(i, e) for i, e in drv.relocks() if e.reason == "house-rate"]
+
+
+def off_then_house(ppb, secs, hz=48000):
+    """A source fast by ppb for secs, then on house rate, the content contiguous: its content time at frame n."""
+    def fn(n):
+        c = n * S // hz
+        return T0 + (c * S // (S + ppb) if c < secs * S else secs * S * S // (S + ppb) + c - secs * S)
+    return fn
+
+
+def run_fn(drv, fn, secs, hz=48000, frame=1024, quant=True, holes=(), every=0):
+    """Push secs of frame-sized buffers whose content time is fn(n); holes: (at_s, ns) content time lost
+    unseen (no DISCONT, the next buffer simply later); every: a stats line each that many buffers."""
+    n = k = shift = 0
+    holes = sorted(holes)
+    while n < secs * hz:
+        while holes and n >= holes[0][0] * hz:
+            shift += holes.pop(0)[1]
+        t = fn(n) + shift
+        drv.push(formula_pts(t) if quant else t, frame, k == 0)
+        if every and k % every == 0:
+            drv.stats()
+        n += frame
+        k += 1
+    return drv
+
+
+def hole_after_engage(ppb, hole_s, secs=200, frame=960):
+    """A source fast by ppb, engaged; 1 s after the engage it stalls for hole_s, unflagged."""
+    drv = Driver(48000, 48000, 500)
+    n = k = 0
+    eng_at = None
+    holed = False
+    while n < secs * 48000:
+        t = source_time(T0, 48000, ppb, n)
+        drv.push(formula_pts(t), frame, k == 0)
+        n += frame
+        k += 1
+        if eng_at is None and drv.engages():
+            eng_at = t
+        if eng_at is not None and not holed and t - eng_at >= S:
+            n += hole_s * 48000
+            holed = True
+    return drv
+
+
+def release_seam(drv, i):
+    """The release at push i: the tail it drained and the buffer it passed."""
+    j = next(x for x, o in enumerate(drv.outputs) if o.buf == i)
+    return drv.outputs[j - 1], drv.outputs[j]
+
+
+def seams_ok(drv):
+    """Each release: the drained tail on the old counter, then the passed buffer at its PTS within the phase
+    seam test's 100 us of the tail's end and its first frame the next one after the tail's content (to a frame
+    and a quarter), no DISCONT. The worst label jump, or None if a seam fails."""
+    worst = 0
+    for i, _e in releases(drv):
+        tail, first = release_seam(drv, i)
+        gap = first.pos - (tail.pos + tail.frames * SUB)
+        if not (tail.buf == -1 and abs(tail.frames - ModelResampler.DELAY) <= 1 and first.label == drv.pts[i]
+                and abs(first.label - tail.end) <= 100 * US and -SUB // 4 <= gap <= SUB + SUB // 4
+                and not first.discont):
+            return None
+        worst = max(worst, abs(first.label - tail.end))
+    return worst
+
+
+def test_release():
+    print("\n--- B-262: engaged on a source back on house rate, released ---")
+    sv = ar.AsrcServo(48000, 48000, ar.decode_servo_config(500))
+    b = sv.release_bound_ns()
+    check(f"the band's bound: half the 0.5 ppm bound over the 60 s window plus a 90 kHz tick ({b} ns); only an "
+          f"engage at {sv.release_min_ppb()} ppb or more may release (4 bounds: the band cannot tell a source near "
+          f"the bound from house rate on 90 kHz ticks, so it would engage again)",
+          sv.cfg.release_window_ns == 60 * S and b == 26112 and sv.release_min_ppb() == 2000)
+
+    up, down = chain(-13890, 240)
+    ue, de, rel = up.engages(), down.engages(), releases(down)
+    check(f"-13.9 ppm through two decode ASRCs (an Audio Transcoder's 302M into a mixer input): both engage on "
+          f"the ratio rule on the same content ({[(e.reason, (e.house_ns - T0) / S) for _, e in ue + de]}), as "
+          f"the field's pairs did", len(ue) == 1 and len(de) == 1 and ue[0][1].reason == de[0][1].reason == "ratio"
+          and abs(ue[0][1].house_ns - de[0][1].house_ns) <= 21 * MS)
+    after = rel[0][1].house_ns - ue[0][1].house_ns if rel and ue else 0
+    i = rel[0][0] if rel else len(down.cmds)
+    st = down.stats()
+    check(f"... the downstream released once, {after / S:.1f} s after the upstream's engage (the 60 s window, then "
+          f"the seam test); every buffer after it passed, no engage again, mode {st['mode']}; the upstream never "
+          f"released ({up.sv.mode()})", len(rel) == 1 and 60 * S <= after <= 90 * S
+          and all(c.pass_ for c in down.cmds[i:]) and len(de) == 1 and not releases(up)
+          and up.sv.mode() == "decode" and st["mode"] == "bypass")
+    worst = seams_ok(down)
+    check(f"... the seam: the tail drained on the old counter, then the buffer passed at its own PTS "
+          f"({worst} ns from the tail's end), its first frame the next after the tail's content, no DISCONT; "
+          f"in {st['in-frames']} frames, out {st['out-frames']}",
+          worst is not None and abs(st["out-frames"] - st["in-frames"]) <= 1)
+
+    up, down = chain(28000, 480, lose_every_s=160, keep_flags=False)
+    ue, rel = up.engages(), releases(down)
+    gaps = [e for _, e in down.events if e.kind == "gap"]
+    worst = seams_ok(down)
+    check(f"+28 ppm, a 20 ms frame lost every 160 s, its DISCONT lost on the way (the field): the downstream "
+          f"sees holes ({len(gaps)} lost-time gaps, no DISCONT relock), engages again in each of the upstream's "
+          f"{len(ue)} measuring windows and is released after each ({len(rel)} releases, the worst seam "
+          f"{worst} ns); the upstream never released",
+          len(ue) == 3 and len(rel) == 3 and len(gaps) == 2 and worst is not None and not releases(up)
+          and not any(e.reason == "discont" for _, e in down.relocks()) and down.sv.mode() == "bypass")
+
+    up, down = chain(40000, 240)
+    ue, rel = up.engages(), releases(down)
+    after = rel[0][1].house_ns - ue[0][1].house_ns if rel and ue else 0
+    check(f"+40 ppm: the downstream's lock keeps the old rate longer, its labels off the content, so the seam "
+          f"test holds the release past the window ({after / S:.1f} s after the upstream's engage; the seam {seams_ok(down)} ns)",
+          len(rel) == 1 and after > 70 * S and seams_ok(down) is not None)
+
+    rows = []
+    for ppb in (600, 3000, -3000, 40000):
+        drv = Driver(48000, 48000, 500)
+        feed(drv, 48000, 1024, ppb, 300)
+        rows.append((ppb, len(drv.engages()), len(releases(drv)), drv.stats()["mode"]))
+    check(f"sources off house rate stay engaged, 5 min: {rows} (+0.6 ppm drifts 36 us a window, past the bound)",
+          all(n == 1 and r == 0 and m == "decode" for _, n, r, m in rows))
+
+    rows = []
+    for ppb, frame in ((520, 1024), (520, 960), (-480, 1024), (-480, 960)):
+        drv = Driver(48000, 48000, 500)
+        feed(drv, 48000, frame, ppb, 600)
+        e = drv.engages()
+        rows.append((ppb, frame, [(x.reason, x.value) for _, x in e], len(releases(drv))))
+    check(f"sources near the bound on 90 kHz ticks, 10 min: the lock reads them past it and they engage, under the "
+          f"gate, and stay engaged {rows} (without the gate: released 60-70 s later and engaged again ~40 s after, "
+          f"every ~107 s)", all(len(r[2]) == 1 and r[2][0][0] == "ratio" and r[3] == 0 for r in rows))
+
+    drv = Driver(48000, 48000, 500)
+    feed(drv, 48000, 1024, 300, 4000)
+    e = drv.engages()
+    check(f"+0.3 ppm, 4000 s: engaged on the phase rule at 1 ms ({[(x.reason, x.value, (x.house_ns - T0) // S) for _, x in e]}), "
+          f"never released, so the labels stay within the phase bound of the content (released, each phase engage "
+          f"would start a new 1 ms)", len(e) == 1 and e[0][1].reason == "phase" and not releases(drv) and drv.sv.engaged)
+
+    rows = []
+    for ppb in (10000, -14000, 28000):
+        drv = hole_after_engage(ppb, 60)
+        rows.append((ppb, len(drv.engages()), len(releases(drv)), sum(1 for _, x in drv.events if x.kind == "gap")))
+    drv = hole_after_engage(10000, 30)
+    rows.append((10000, len(drv.engages()), len(releases(drv)), sum(1 for _, x in drv.events if x.kind == "gap")))
+    check(f"a foreign source engaged, then an unflagged 60 s (30 s) hole: the hole's time is no window, so it stays "
+          f"engaged (ppb, engages, releases, gaps) {rows}", all(n == 1 and r == 0 and g == 1 for _, n, r, g in rows))
+
+    for ppb in (3000, -5000):
+        drv = Driver(48000, 48000, 500)
+        fn = off_then_house(ppb, 40)
+        for k in range(600 * 48000 // 1024):
+            drv.push(formula_pts(fn(k * 1024)), 1024, k == 0)
+        e, rel = drv.engages(), releases(drv)
+        i = rel[0][0] if rel else len(drv.cmds)
+        check(f"one ASRC, {ppb / 1000:+.0f} ppm for 40 s, then house rate: engaged ({[(x.reason, x.value) for _, x in e]}), "
+              f"released {(rel[0][1].house_ns - T0) / S if rel else 0:.1f} s in, then every buffer passed to 10 min "
+              f"(the seam {seams_ok(drv)} ns)", len(e) == 1 and len(rel) == 1 and seams_ok(drv) is not None
+              and all(c.pass_ for c in drv.cmds[i:]) and drv.stats()["mode"] == "bypass")
+
+    drv = Driver(48000, 48000, 500)
+    fn = off_then_house(-2000000, 20)   # an upstream acquisition slew past the ratio clamp
+    worst = 0
+    for k in range(600 * 48000 // 1024):
+        pts = formula_pts(fn(k * 1024))
+        if drv.sv.engaged and k * 1024 >= 120 * 48000:
+            worst = max(worst, abs(drv.sv._seam_ns(pts)))
+        drv.push(pts, 1024, k == 0)
+    check(f"one ASRC, a 20 s 2000 ppm slew, then house rate: the lock keeps a clamped rate and the labels stay "
+          f"up to {worst / MS:.1f} ms off the content from 2 to 10 min, so the seam test holds it engaged "
+          f"({len(releases(drv))} releases)", worst > 10 * MS and not releases(drv) and drv.sv.engaged)
+
+    drv = run_fn(Driver(48000, 48000, 500), off_then_house(1500, 40), 300)
+    check(f"+1.5 ppm for 40 s, then house rate: engaged under the gate ({[(x.reason, x.value) for _, x in drv.engages()]}), "
+          f"so it stays engaged, as before B-262 ({len(releases(drv))} releases)",
+          len(drv.engages()) == 1 and not releases(drv) and drv.sv.engaged)
+
+    drv = run_fn(Driver(48000, 48000, 500), off_then_house(3000, 40), 130, quant=False,
+                 holes=((50, 1510417), (55, 1510417), (60, 1510417)))
+    rel = releases(drv)
+    check(f"+3 ppm for 40 s, then house rate, three unflagged 1.51 ms holes while engaged: lost time to the frame "
+          f"and its remainder ({[x.value for _, x in drv.events if x.kind == 'gap']} ns) on the band's position, "
+          f"released {(rel[0][1].house_ns - T0) / S if rel else 0:.1f} s in (without the remainder the band reads "
+          f"the holes' 31 us)", len(rel) == 1 and rel[0][1].house_ns - T0 < 100 * S)
+
+    drv = run_fn(Driver(44100, 48000, 500), off_then_house(3000, 40, 44100), 300, hz=44100)
+    check(f"44.1 -> 48 kHz, +3 ppm for 40 s, then house rate: engaged ({len(drv.engages())}) and never released, "
+          f"it cannot pass ({len(releases(drv))} releases, mode {drv.stats()['mode']})",
+          len(drv.engages()) == 1 and not releases(drv) and drv.sv.engaged)
+
 # --- parity with the C++ ----------------------------------------------------------------------------
 
 def parity_sequences():
@@ -1087,6 +1309,52 @@ def parity_sequences():
             drv.stats()
     out.append(("device alone, a drain ramp to +-0.5 % and past the clamp, a DISCONT, a GAP", drv.seq))
     out.extend(b148_sequences())
+    out.extend(b262_sequences())
+    return out
+
+
+def b262_sequences():
+    """B-262's release: the downstream of two decode ASRCs (clean, a hole between the stages, the field's lost
+    frames, a +40 ppm source the seam test holds), a source just past the bound that never releases, and a
+    source back on house rate with an envelope step while engaged (the band measured afresh from it)."""
+    out = []
+    for name, kw in (("-13.9 ppm, clean", dict(ppb=-13890, secs=150)),
+                     ("-13.9 ppm, an output lost between the stages at 50 s", dict(ppb=-13890, secs=150, drop_out_at_s=50)),
+                     ("+28 ppm, a frame lost at 120 s, its DISCONT lost on the way", dict(ppb=28000, secs=300,
+                                                                                          lose_every_s=120,
+                                                                                          keep_flags=False)),
+                     ("+40 ppm, clean", dict(ppb=40000, secs=200))):
+        _up, down = chain(**kw)
+        down.stats()
+        out.append((f"B-262 downstream of two decode ASRCs, {name}", down.seq))
+    drv = Driver(48000, 48000, 500)
+    feed(drv, 48000, 1024, 600, 120, every=300)
+    out.append(("B-262 +0.6 ppm engaged, never released", drv.seq))
+
+    def off_then_step(n):   # +3 ppm for 40 s, then house rate, a +60 ms PTS drift at 60 s over 67 buffers
+        c = n * S // 48000
+        t = c * S // (S + 3000) if c < 40 * S else 40 * S * S // (S + 3000) + c - 40 * S
+        return T0 + t + 900 * US * min(max(n // 1024 - 60 * 48000 // 1024, 0), 67)
+
+    drv = Driver(48000, 48000, 500)
+    for k in range(200 * 48000 // 1024):
+        drv.push(formula_pts(off_then_step(k * 1024)), 1024, k == 0)
+        if k % 300 == 0:
+            drv.stats()
+    out.append(("B-262 +3 ppm then house rate, an envelope step while engaged", drv.seq))
+    drv = Driver(48000, 48000, 500)
+    feed(drv, 48000, 1024, 520, 130, every=300)
+    out.append(("B-262 +0.52 ppm engaged on the ratio rule under the gate, never released", drv.seq))
+    drv = run_fn(Driver(48000, 48000, 500), off_then_house(1500, 40), 130, every=300)
+    out.append(("B-262 +1.5 ppm then house rate, under the gate", drv.seq))
+    drv = hole_after_engage(10000, 60, secs=160)
+    drv.stats()
+    out.append(("B-262 +10 ppm engaged, an unflagged 60 s hole", drv.seq))
+    drv = run_fn(Driver(48000, 48000, 500), off_then_house(3000, 40), 130, quant=False,
+                 holes=((50, 1510417), (55, 1510417), (60, 1510417)), every=300)
+    out.append(("B-262 +3 ppm then house rate, three 1.51 ms holes while engaged", drv.seq))
+    drv = run_fn(Driver(44100, 48000, 500), off_then_house(3000, 40, 44100), 130, hz=44100, every=300)
+    out.append(("B-262 44.1 -> 48 kHz, +3 ppm then house rate, never released", drv.seq))
     return out
 
 
@@ -1183,13 +1451,13 @@ REF_MUTANTS = [
     ("the ratio as a sum", "        d = E9 + self.dev_ppb\n        return ((E9 + self.eps_cmd) * E9 + d // 2) // d - E9\n",
      "        return self.eps_cmd - self.dev_ppb\n"),
     ("a break keeps the lock's rate", "            self.lock.relock(False)\n", "            self.lock.relock(True)\n"),
-    ("an envelope step disengages", "        self.over_since = None\n        self.relocks += 1\n        self.events.append("
-     "AsrcEvent(AsrcEvent.RELOCK, \"envelope-step\"", "        self.over_since = None\n        self.engaged = False\n"
-     "        self.relocks += 1\n        self.events.append(AsrcEvent(AsrcEvent.RELOCK, \"envelope-step\""),
+    ("an envelope step disengages", "        self._band_reset()   # the PTS moved, the content did not\n        self.relocks += 1\n",
+     "        self._band_reset()   # the PTS moved, the content did not\n        self.engaged = False\n"
+     "        self.relocks += 1\n"),
     ("the engage keeps T0", "            self.t0 = pts\n            self.m = self.mh = self.mh_frac = 0\n            self.start2 = 2",
      "            self.m = self.mh = self.mh_frac = 0\n            self.start2 = 2"),
-    ("passing at a rate conversion", "        self.engaged = False\n        self.passing = self.decode and not self.cfg.device and "
-     "self.in_hz == self.out_hz\n", "        self.engaged = False\n        self.passing = self.decode and not self.cfg.device\n"),
+    ("passing at a rate conversion", "        return self.decode and not self.cfg.device and self.in_hz == self.out_hz\n",
+     "        return self.decode and not self.cfg.device\n"),
     ("rate_of truncates", "    return floor_div(-2 * e * E9 + E9 + e, 2 * (E9 + e))\n", "    return floor_div(-e * E9, E9 + e)\n"),
     # B-148's rules.
     ("the gap at the house ratio", "    return floor_div(g * eps_ppb, E9 + eps_ppb)\n", "    return 0\n"),
@@ -1223,6 +1491,29 @@ REF_MUTANTS = [
     # c40: the device term alone reads its content's holes and steps back too.
     ("the device term alone steps nothing", "        if self.capture or self.last_frames == 0:\n",
      "        if not self.decode or self.last_frames == 0:\n"),
+    # B-262: an engaged decode ASRC whose source is back on house rate is released.
+    ("no release", "            elif self._release_due(pts_ns):\n", "            elif False:\n"),
+    ("the release window 50 s", "        self.release_window_ns = 60000000000 ", "        self.release_window_ns = 50000000000 "),
+    ("the release bound the whole bound", "self.cfg.bypass_ppb // (2 * E9) + self.TICK_NS",
+     "self.cfg.bypass_ppb // E9 + self.TICK_NS"),
+    ("the release without its seam test",
+     "        return spread <= self.release_bound_ns() and abs(self._seam_ns(pts_ns)) <= self.cfg.bypass_phase_ns // 10\n",
+     "        return spread <= self.release_bound_ns()\n"),
+    ("the seam without the lookahead", "        return sat_sub(sat_sub(pts_ns, self.next_pts()), half_frames_ns(2 * self.delay, self.out_hz))\n",
+     "        return sat_sub(pts_ns, self.next_pts())\n"),
+    ("the band without lost time", "        d = sat_sub(pts_ns, self._pos_ns(2 * (self.n_in + self.lost)))\n",
+     "        d = sat_sub(pts_ns, self._pos_ns(2 * self.n_in))\n"),
+    ("an envelope step keeps the band", "        self._band_reset()   # the PTS moved, the content did not\n",
+     "        pass\n"),
+    ("the release at any engaged rate", "        return self.engaged and self._can_pass() and self.engage_ppb >= self.release_min_ppb()\n",
+     "        return self.engaged and self._can_pass()\n"),
+    ("the release gate 2 bounds", "    RELEASE_MIN_X = 4 ", "    RELEASE_MIN_X = 2 "),
+    ("the release at a rate conversion", "        return self.engaged and self._can_pass() and self.engage_ppb",
+     "        return self.engaged and self.engage_ppb"),
+    ("the window on lost time too", "        return half_frames_ns(2 * self.n_in, self.in_hz)\n",
+     "        return half_frames_ns(2 * (self.n_in + self.lost), self.in_hz)\n"),
+    ("the band without lost time's remainder", "        d = sat_sub(pts_ns, self._pos_ns(2 * (self.n_in + self.lost)))\n",
+     "        d = sat_sub(pts_ns, half_frames_ns(2 * (self.n_in + self.lost), self.in_hz))\n"),
 ]
 
 
@@ -1294,6 +1585,7 @@ if __name__ == "__main__":
     test_decode_bounds()
     test_engage_rate_known()
     test_drain()
+    test_release()
     test_parity()
     if _failures:
         print(f"\n{len(_failures)} FAILURE(S) in asrc_bypass_ref_test.py")

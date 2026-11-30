@@ -457,16 +457,21 @@ static void asrc_device_out(GstMrAsrc* self, gsize frames) {
     if (mono >= 0 && d->pushes.size() < 4096) d->pushes.push_back({mono, before});
 }
 
-/* An epoch's end in decode and device modes (a GAP, a DISCONT): the filter's lookahead of zeros
- * brings the held tail out on the counter that ended, then the resampler starts afresh. */
-static void asrc_drain_tail(GstMrAsrc* self) {
+/* An epoch's end in decode and device modes: the filter's lookahead brings the held tail out on the
+ * counter that ended, then the resampler starts afresh. At a GAP or a DISCONT the lookahead is zeros;
+ * at a release (B-262, `ahead`) the content goes on in the buffer about to pass, so its head is the
+ * lookahead and the tail's last frames carry no edge of zeros into the join. */
+static void asrc_drain_tail(GstMrAsrc* self, GstBuffer* ahead = NULL) {
     const gsize delay = gst_audio_resampler_get_max_latency(self->resampler);
     const gsize k = gst_audio_resampler_get_out_frames(self->resampler, delay);
     GstBuffer* out = k ? gst_buffer_new_allocate(NULL, k * self->bpf, NULL) : NULL;
-    GstMapInfo om;
+    GstMapInfo om, am = GST_MAP_INFO_INIT;
+    const gboolean have_ahead = out && ahead && gst_buffer_get_size(ahead) >= delay * (gsize)self->bpf &&
+                                gst_buffer_map(ahead, &am, GST_MAP_READ);
     if (out && gst_buffer_map(out, &om, GST_MAP_WRITE)) {
         gpointer op = om.data;
-        gst_audio_resampler_resample(self->resampler, NULL, delay, &op, k);
+        gpointer ap = have_ahead ? (gpointer)am.data : NULL;
+        gst_audio_resampler_resample(self->resampler, have_ahead ? &ap : NULL, delay, &op, k);
         gst_buffer_unmap(out, &om);
         const gint64 pts = self->servo->tail_pts_at(0), end = self->servo->tail_pts_at(k);
         const guint64 offset = self->servo->stats().out_frames;
@@ -486,6 +491,7 @@ static void asrc_drain_tail(GstMrAsrc* self) {
     } else if (out) {
         gst_buffer_unref(out);
     }
+    if (have_ahead) gst_buffer_unmap(ahead, &am);
     gst_audio_resampler_reset(self->resampler);
     self->discard = 0;
 }
@@ -1339,7 +1345,7 @@ static GstFlowReturn asrc_prepare_output_buffer(GstBaseTransform* trans, GstBuff
     const gint64 dur = GST_BUFFER_DURATION_IS_VALID(in) ? (gint64)GST_BUFFER_DURATION(in) : -1;
     const int64_t drain = self->dev ? self->dev->drain_ppb.load() : 0;
     self->cmd = self->servo->push(pts, (uint32_t)frames, discont, dev, dur, drain);
-    if (self->cmd.drain) asrc_drain_tail(self);
+    if (self->cmd.drain) asrc_drain_tail(self, self->cmd.ahead ? in : NULL);
     if (self->cmd.engage) asrc_prime(self);
     if (!self->cmd.pass && self->cmd.in_rate != self->cur_in_rate) {
         gst_audio_resampler_update(self->resampler, self->cmd.in_rate, self->cmd.out_rate, NULL);
@@ -1765,8 +1771,10 @@ static void gst_mrasrc_class_init(GstMrAsrcClass* klass) {
                             "Decode mode when above 0: buffers pass unchanged while the source's "
                             "clock measures within this many ppm of house time and its phase "
                             "within 1 ms, resampled to house rate from the buffer that crosses "
-                            "either until a DISCONT, a GAP or a step back of the PTS; a PTS hole "
-                            "is lost time. 0: capture mode, or with device-sink the device term "
+                            "either until a DISCONT, a GAP or a step back of the PTS, or (at equal "
+                            "rates, no device-sink, engaged 2 ppm or more off) until it measures on "
+                            "house rate again for 60 s; "
+                            "a PTS hole is lost time. 0: capture mode, or with device-sink the device term "
                             "alone. Applies at the next start or caps change.",
                             0.0, BYPASS_MAX_PPM, 0.0, at_start));
     g_object_class_install_property(

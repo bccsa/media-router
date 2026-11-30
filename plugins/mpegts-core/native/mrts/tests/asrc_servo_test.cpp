@@ -2261,6 +2261,301 @@ void test_engage_rate_known() {
     }
 }
 
+// --- B-262: an engaged decode ASRC whose source is back on house rate is released (py's test_release) ----------
+
+// An upstream decode ASRC on a source fast by ppb feeding a downstream one, as an Audio Transcoder's 302M reaches an
+// Audio Mixer input: the upstream's output labels through a mux's ticks and the formula demux. Every lose_every_s a
+// 20 ms frame is lost (DISCONT on the upstream's input), the DISCONT stripped between the stages unless keep_flags;
+// drop_out_at_s >= 0: one upstream output lost between the stages there.
+struct Chain {
+    Driver up{48000, 48000, 500, false}, down{48000, 48000, 500, false};
+};
+
+std::unique_ptr<Chain> chain(int64_t ppb, int64_t secs, int64_t lose_every_s = 0, bool keep_flags = true,
+                             int64_t drop_out_at_s = -1, int64_t frame = 960) {
+    std::unique_ptr<Chain> c(new Chain);
+    size_t fed = 0;
+    int64_t shift = 0;
+    bool dropped = drop_out_at_s < 0;
+    for (int64_t k = 0; k * frame < secs * 48000; k++) {
+        const int64_t n = k * frame;
+        bool disc = n == 0;
+        if (lose_every_s && n && n % (lose_every_s * 48000) == 0) {
+            shift += 20 * MS;
+            disc = true;
+        }
+        c->up.push(formula_pts(source_time(T0, 48000, ppb, n) + shift), (uint32_t)frame, disc);
+        for (; fed < c->up.outputs.size(); fed++) {
+            const DOut o = c->up.outputs[fed];
+            if (!dropped && o.label - T0 >= drop_out_at_s * S) {
+                dropped = true;
+                continue;
+            }
+            c->down.push(formula_pts(o.label), (uint32_t)o.frames, o.discont && (keep_flags || c->down.cmds.empty()));
+        }
+    }
+    return c;
+}
+
+std::vector<std::pair<int64_t, AsrcEvent>> releases(const Driver& d) {
+    std::vector<std::pair<int64_t, AsrcEvent>> out;
+    for (const auto& e : d.of(AsrcEvent::Kind::relock))
+        if (!std::strcmp(e.second.reason, "house-rate")) out.push_back(e);
+    return out;
+}
+
+// Each release: the drained tail on the old counter, then the passed buffer at its PTS within the seam test's
+// 100 us of the tail's end and its first frame the next one after the tail's content (to a frame and a quarter),
+// no DISCONT. The worst label jump, or -1 if a seam fails.
+int64_t seams_ok(const Driver& d) {
+    int64_t worst = 0;
+    for (const auto& r : releases(d)) {
+        size_t j = 0;
+        while (j < d.outputs.size() && d.outputs[j].buf != r.first) j++;
+        if (j == 0 || j == d.outputs.size()) return -1;
+        const DOut &tail = d.outputs[j - 1], &first = d.outputs[j];
+        const int64_t gap = first.pos - (tail.pos + tail.frames * SUB);
+        if (!(tail.buf == -1 && iabs(tail.frames - ModelResampler::DELAY) <= 1 && first.label == d.pts[r.first] &&
+              iabs(first.label - tail.end) <= 100 * US && gap >= -SUB / 4 && gap <= SUB + SUB / 4 && !first.discont))
+            return -1;
+        worst = std::max(worst, iabs(first.label - tail.end));
+    }
+    return worst;
+}
+
+bool passed_from(const Driver& d, size_t i) {
+    for (size_t x = i; x < d.cmds.size(); x++)
+        if (!d.cmds[x].pass) return false;
+    return true;
+}
+
+// Content time of input frame n: fast by ppb for secs, then house rate, contiguous.
+int64_t off_then_house(int64_t ppb, int64_t secs, int64_t n, int64_t hz = 48000) {
+    const int64_t c = n * S / hz;
+    return T0 + (c < secs * S ? (int64_t)((__int128)c * S / (S + ppb))
+                              : (int64_t)((__int128)secs * S * S / (S + ppb)) + c - secs * S);
+}
+
+// secs of 1024-frame buffers fast by ppb for 40 s then on house rate (py's run_fn on off_then_house); holes:
+// (at_s, ns) content time lost unseen, no DISCONT; quant: the PTS on 90 kHz ticks.
+void run_off_then_house(Driver& d, int64_t ppb, int64_t secs, int64_t hz = 48000, bool quant = true,
+                        std::vector<std::pair<int64_t, int64_t>> holes = {}) {
+    int64_t shift = 0;
+    size_t h = 0;
+    for (int64_t n = 0, k = 0; n < secs * hz; n += 1024, k++) {
+        while (h < holes.size() && n >= holes[h].first * hz) shift += holes[h++].second;
+        const int64_t t = off_then_house(ppb, 40, n, hz) + shift;
+        d.push(quant ? formula_pts(t) : t, 1024, k == 0);
+    }
+}
+
+// A source fast by ppb, engaged; 1 s after the engage it stalls for hole_s, unflagged (py's hole_after_engage).
+void hole_after_engage(Driver& d, int64_t ppb, int64_t hole_s, int64_t secs = 200, int64_t frame = 960) {
+    int64_t eng_at = -1;
+    bool holed = false;
+    for (int64_t n = 0, k = 0; n < secs * 48000; k++) {
+        const int64_t t = source_time(T0, 48000, ppb, n);
+        d.push(formula_pts(t), (uint32_t)frame, k == 0);
+        n += frame;
+        if (eng_at < 0 && !d.of(AsrcEvent::Kind::engaged).empty()) eng_at = t;
+        if (eng_at >= 0 && !holed && t - eng_at >= S) {
+            n += hole_s * 48000;
+            holed = true;
+        }
+    }
+}
+
+std::string engages_str(const Driver& d) {
+    std::string out;
+    for (const auto& e : d.of(AsrcEvent::Kind::engaged))
+        out += std::string(out.empty() ? "" : ", ") + "(" + e.second.reason + ", " + std::to_string(e.second.value) + ")";
+    return "[" + out + "]";
+}
+
+void test_release() {
+    std::printf("\n  B-262: engaged on a source back on house rate, released\n");
+    char name[400];
+    {
+        const AsrcServo sv(48000, 48000, asrc_decode_config(500, false));
+        const int64_t b = sv.release_bound_ns();
+        std::snprintf(name, sizeof name, "the band's bound: half the 0.5 ppm bound over the 60 s window plus a 90 kHz "
+                      "tick (%lld ns); only an engage at %lld ppb or more may release (4 bounds: the band cannot tell "
+                      "a source near the bound from house rate on 90 kHz ticks, so it would engage again)",
+                      (long long)b, (long long)sv.release_min_ppb());
+        CHECK(name, sv.config().release_window_ns == 60 * S && b == 26112 && sv.release_min_ppb() == 2000);
+    }
+    {
+        const std::unique_ptr<Chain> c = chain(-13890, 240);
+        const auto ue = c->up.of(AsrcEvent::Kind::engaged), de = c->down.of(AsrcEvent::Kind::engaged);
+        const auto rel = releases(c->down);
+        std::snprintf(name, sizeof name, "-13.9 ppm through two decode ASRCs (an Audio Transcoder's 302M into a mixer "
+                      "input): both engage on the ratio rule on the same content (%.3f s, %.3f s), as the field's "
+                      "pairs did", ue.empty() ? 0.0 : (ue[0].second.house_ns - T0) / 1e9,
+                      de.empty() ? 0.0 : (de[0].second.house_ns - T0) / 1e9);
+        CHECK(name, ue.size() == 1 && de.size() == 1 && !std::strcmp(ue[0].second.reason, "ratio") &&
+                        !std::strcmp(de[0].second.reason, "ratio") &&
+                        iabs(ue[0].second.house_ns - de[0].second.house_ns) <= 21 * MS);
+        const int64_t after = !rel.empty() && !ue.empty() ? rel[0].second.house_ns - ue[0].second.house_ns : 0;
+        const size_t i = rel.empty() ? c->down.cmds.size() : (size_t)rel[0].first;
+        const AsrcServo::Stats st = c->down.sv.stats();
+        std::snprintf(name, sizeof name, "... the downstream released once, %.1f s after the upstream's engage (the "
+                      "60 s window, then the seam test); every buffer after it passed, no engage again, mode %s; the "
+                      "upstream never released (%s)", after / 1e9, asrc_mode_name(st.mode),
+                      asrc_mode_name(c->up.sv.mode()));
+        CHECK(name, rel.size() == 1 && after >= 60 * S && after <= 90 * S && passed_from(c->down, i) &&
+                        de.size() == 1 && releases(c->up).empty() && c->up.sv.mode() == AsrcServo::Mode::decode &&
+                        st.mode == AsrcServo::Mode::bypass);
+        const int64_t worst = seams_ok(c->down);
+        std::snprintf(name, sizeof name, "... the seam: the tail drained on the old counter, then the buffer passed at "
+                      "its own PTS (%lld ns from the tail's end), its first frame the next after the tail's content, "
+                      "no DISCONT; in %llu frames, out %llu", (long long)worst, (unsigned long long)st.in_frames,
+                      (unsigned long long)st.out_frames);
+        CHECK(name, worst >= 0 && iabs((int64_t)st.out_frames - (int64_t)st.in_frames) <= 1);
+    }
+    {
+        const std::unique_ptr<Chain> c = chain(28000, 480, 160, false);
+        const auto ue = c->up.of(AsrcEvent::Kind::engaged);
+        const auto rel = releases(c->down);
+        const size_t gaps = c->down.of(AsrcEvent::Kind::gap).size();
+        bool discont = false;
+        for (const auto& e : c->down.of(AsrcEvent::Kind::relock)) discont = discont || !std::strcmp(e.second.reason, "discont");
+        const int64_t worst = seams_ok(c->down);
+        std::snprintf(name, sizeof name, "+28 ppm, a 20 ms frame lost every 160 s, its DISCONT lost on the way (the "
+                      "field): the downstream sees holes (%zu lost-time gaps, no DISCONT relock), engages again in each "
+                      "of the upstream's %zu measuring windows and is released after each (%zu releases, the worst seam "
+                      "%lld ns); the upstream never released", gaps, ue.size(), rel.size(), (long long)worst);
+        CHECK(name, ue.size() == 3 && rel.size() == 3 && gaps == 2 && worst >= 0 && releases(c->up).empty() &&
+                        !discont && c->down.sv.mode() == AsrcServo::Mode::bypass);
+    }
+    {
+        const std::unique_ptr<Chain> c = chain(40000, 240);
+        const auto ue = c->up.of(AsrcEvent::Kind::engaged);
+        const auto rel = releases(c->down);
+        const int64_t after = !rel.empty() && !ue.empty() ? rel[0].second.house_ns - ue[0].second.house_ns : 0;
+        std::snprintf(name, sizeof name, "+40 ppm: the downstream's lock keeps the old rate longer, its labels off the "
+                      "content, so the seam test holds the release past the window (%.1f s after the upstream's "
+                      "engage; the seam %lld ns)", after / 1e9, (long long)seams_ok(c->down));
+        CHECK(name, rel.size() == 1 && after > 70 * S && seams_ok(c->down) >= 0);
+    }
+    {
+        std::string rows;
+        bool ok = true;
+        for (const int64_t ppb : {600, 3000, -3000, 40000}) {
+            Driver d(48000, 48000, 500, false);
+            feed(d, 48000, 1024, ppb, 300, no_stop, no_pairs);
+            const size_t n = d.of(AsrcEvent::Kind::engaged).size(), r = releases(d).size();
+            const AsrcServo::Mode m = d.sv.mode();
+            rows += " (" + std::to_string(ppb) + ", " + std::to_string(n) + ", " + std::to_string(r) + ", " +
+                    asrc_mode_name(m) + ")";
+            ok = ok && n == 1 && r == 0 && m == AsrcServo::Mode::decode;
+        }
+        std::snprintf(name, sizeof name, "sources off house rate stay engaged, 5 min:%s (+0.6 ppm drifts 36 us a "
+                      "window, past the bound)", rows.c_str());
+        CHECK(name, ok);
+    }
+    {
+        std::string rows;
+        bool ok = true;
+        for (const auto& pf : std::vector<std::pair<int64_t, int64_t>>{{520, 1024}, {520, 960}, {-480, 1024}, {-480, 960}}) {
+            Driver d(48000, 48000, 500, false);
+            feed(d, 48000, pf.second, pf.first, 600, no_stop, no_pairs);
+            const auto e = d.of(AsrcEvent::Kind::engaged);
+            const size_t r = releases(d).size();
+            rows += " (" + std::to_string(pf.first) + ", " + std::to_string(pf.second) + ", " + engages_str(d) + ", " +
+                    std::to_string(r) + ")";
+            ok = ok && e.size() == 1 && !std::strcmp(e[0].second.reason, "ratio") && r == 0;
+        }
+        std::snprintf(name, sizeof name, "sources near the bound on 90 kHz ticks, 10 min: the lock reads them past it "
+                      "and they engage, under the gate, and stay engaged%s (without the gate: released 60-70 s later "
+                      "and engaged again ~40 s after, every ~107 s)", rows.c_str());
+        CHECK(name, ok);
+    }
+    {
+        Driver d(48000, 48000, 500, false);
+        feed(d, 48000, 1024, 300, 4000, no_stop, no_pairs);
+        const auto e = d.of(AsrcEvent::Kind::engaged);
+        std::snprintf(name, sizeof name, "+0.3 ppm, 4000 s: engaged on the phase rule at 1 ms (%s at %lld s), never "
+                      "released, so the labels stay within the phase bound of the content (released, each phase engage "
+                      "would start a new 1 ms)", engages_str(d).c_str(),
+                      e.empty() ? -1LL : (long long)((e[0].second.house_ns - T0) / S));
+        CHECK(name, e.size() == 1 && !std::strcmp(e[0].second.reason, "phase") && releases(d).empty() &&
+                        d.sv.mode() == AsrcServo::Mode::decode);
+    }
+    {
+        std::string rows;
+        bool ok = true;
+        for (const auto& ph : std::vector<std::pair<int64_t, int64_t>>{{10000, 60}, {-14000, 60}, {28000, 60}, {10000, 30}}) {
+            Driver d(48000, 48000, 500, false);
+            hole_after_engage(d, ph.first, ph.second);
+            const size_t n = d.of(AsrcEvent::Kind::engaged).size(), r = releases(d).size(),
+                         g = d.of(AsrcEvent::Kind::gap).size();
+            rows += " (" + std::to_string(ph.first) + ", " + std::to_string(n) + ", " + std::to_string(r) + ", " +
+                    std::to_string(g) + ")";
+            ok = ok && n == 1 && r == 0 && g == 1;
+        }
+        std::snprintf(name, sizeof name, "a foreign source engaged, then an unflagged 60 s (30 s) hole: the hole's time "
+                      "is no window, so it stays engaged (ppb, engages, releases, gaps)%s", rows.c_str());
+        CHECK(name, ok);
+    }
+    for (const int64_t ppb : {3000, -5000}) {
+        Driver d(48000, 48000, 500, false);
+        for (int64_t k = 0; k < 600 * 48000 / 1024; k++)
+            d.push(formula_pts(off_then_house(ppb, 40, k * 1024)), 1024, k == 0);
+        const auto e = d.of(AsrcEvent::Kind::engaged);
+        const auto rel = releases(d);
+        const size_t i = rel.empty() ? d.cmds.size() : (size_t)rel[0].first;
+        std::snprintf(name, sizeof name, "one ASRC, %+.0f ppm for 40 s, then house rate: engaged (%s), released %.1f s "
+                      "in, then every buffer passed to 10 min (the seam %lld ns)", ppb / 1000.0,
+                      engages_str(d).c_str(), rel.empty() ? 0.0 : (rel[0].second.house_ns - T0) / 1e9,
+                      (long long)seams_ok(d));
+        CHECK(name, e.size() == 1 && rel.size() == 1 && seams_ok(d) >= 0 && passed_from(d, i) &&
+                        d.sv.mode() == AsrcServo::Mode::bypass);
+    }
+    {
+        Driver d(48000, 48000, 500, false);   // an upstream acquisition slew past the ratio clamp
+        int64_t worst = 0;
+        for (int64_t k = 0; k < 600 * 48000 / 1024; k++) {
+            const int64_t pts = formula_pts(off_then_house(-2000000, 20, k * 1024));
+            if (d.sv.mode() == AsrcServo::Mode::decode && k * 1024 >= 120 * 48000)
+                worst = std::max(worst, iabs(d.sv.seam_ns(pts)));
+            d.push(pts, 1024, k == 0);
+        }
+        std::snprintf(name, sizeof name, "one ASRC, a 20 s 2000 ppm slew, then house rate: the lock keeps a clamped "
+                      "rate and the labels stay up to %.1f ms off the content from 2 to 10 min, so the seam test holds "
+                      "it engaged (%zu releases)", worst / 1e6, releases(d).size());
+        CHECK(name, worst > 10 * MS && releases(d).empty() && d.sv.mode() == AsrcServo::Mode::decode);
+    }
+    {
+        Driver d(48000, 48000, 500, false);
+        run_off_then_house(d, 1500, 300);
+        std::snprintf(name, sizeof name, "+1.5 ppm for 40 s, then house rate: engaged under the gate (%s), so it stays "
+                      "engaged, as before B-262 (%zu releases)", engages_str(d).c_str(), releases(d).size());
+        CHECK(name, d.of(AsrcEvent::Kind::engaged).size() == 1 && releases(d).empty() &&
+                        d.sv.mode() == AsrcServo::Mode::decode);
+    }
+    {
+        Driver d(48000, 48000, 500, false);
+        run_off_then_house(d, 3000, 130, 48000, false, {{50, 1510417}, {55, 1510417}, {60, 1510417}});
+        const auto rel = releases(d);
+        std::string gaps;
+        for (const auto& g : d.of(AsrcEvent::Kind::gap)) gaps += " " + std::to_string(g.second.value);
+        std::snprintf(name, sizeof name, "+3 ppm for 40 s, then house rate, three unflagged 1.51 ms holes while engaged: "
+                      "lost time to the frame and its remainder (%s ns) on the band's position, released %.1f s in "
+                      "(without the remainder the band reads the holes' 31 us)", gaps.c_str(),
+                      rel.empty() ? 0.0 : (rel[0].second.house_ns - T0) / 1e9);
+        CHECK(name, rel.size() == 1 && rel[0].second.house_ns - T0 < 100 * S);
+    }
+    {
+        Driver d(44100, 48000, 500, false);
+        run_off_then_house(d, 3000, 300, 44100);
+        std::snprintf(name, sizeof name, "44.1 -> 48 kHz, +3 ppm for 40 s, then house rate: engaged (%zu) and never "
+                      "released, it cannot pass (%zu releases, mode %s)", d.of(AsrcEvent::Kind::engaged).size(),
+                      releases(d).size(), asrc_mode_name(d.sv.mode()));
+        CHECK(name, d.of(AsrcEvent::Kind::engaged).size() == 1 && releases(d).empty() &&
+                        d.sv.mode() == AsrcServo::Mode::decode);
+    }
+}
+
 // --- the device term on its timer (WI-P4-4, B-165/B-166): py/asrc_device_ref_test.py's cases, one for one -----
 // Same names, order and random draws (PyRandom), so each prints the reference's numbers; the recorded clocks are
 // DEV-P4a's (tests/fixtures/clock; MRTS_FIXTURES overrides the fixture directory).
@@ -3762,6 +4057,7 @@ int main(int argc, char** argv) {
     test_foreign_pes();
     test_decode_bounds();
     test_engage_rate_known();
+    test_release();
     test_dev_lock_port();
     test_dev_ratio();
     test_dev_jitter();

@@ -12,7 +12,15 @@ behaviour it keeps bit for bit. Phase 3 adds, by configuration:
     past the bound for 10 s of lock, or |phase| > 1 ms: Phase 1's servo from that buffer on, its
     counter from the buffer's PTS when it was passing (the element primes its resampler with the
     passed history). Engaged until a DISCONT or a GAP: then measured afresh, the resampler's tail
-    drained first. An envelope step moves the timeline, not the content: labels re-anchored.
+    drained first. Or until its source is back on house rate (B-262): at equal rates without a
+    device term, the drift band (PTS less input position) over the last release_window_ns within
+    half the bound over that window plus a 90 kHz tick, and the seam (the buffer's PTS less the
+    drained tail's end) within a tenth of the phase bound: released as a step back is (tail
+    drained, measured afresh from that buffer, passing). Neither the lock's rate nor its fit, which
+    keep minutes of the old rate: a decode ASRC behind another engages with it (both measure the
+    same passed rate) and keeps its input's old rate as long, its labels that far off the content
+    meanwhile, which the seam test waits out.
+    An envelope step moves the timeline, not the content: labels re-anchored.
     An unflagged PTS hole past the bound is lost time, a step back past it a break (B-148).
   - device (`device`): the commanded ratio is the decode term times the device term
     (1 + eps_dev, from asrc_device_ref.DeviceTerm on the device sink's clock read on a timer,
@@ -26,6 +34,7 @@ asrc_bypass_ref_test.py holds the cases tests/asrc_servo_test.cpp ports, and rep
 against `mrts_cli asrc` (the C++) on the same call sequences (`replay`).
 """
 import sys
+from collections import deque
 
 from asrc_device_ref import DeviceTerm
 from clock_lock import E9, I64_MAX, I64_MIN, ClockLock, asrc_lock_config, clamp, sat_add, sat_sub  # noqa: F401
@@ -79,6 +88,7 @@ class AsrcServoConfig:
         self.bypass_ppb = 0           # > 0: decode mode, bypassed while |eps| <= this
         self.bypass_phase_ns = 1000000
         self.bypass_hold_ns = 10000000000
+        self.release_window_ns = 60000000000    # decode, engaged: the drift band's window (B-262)
         self.device = False           # the commanded ratio carries a device term
         for k, v in kw.items():
             if not hasattr(self, k):
@@ -102,17 +112,20 @@ class AsrcEvent:
 
 
 class Command:
-    __slots__ = ("in_rate", "out_rate", "relock", "skip", "pass_", "engage", "drain", "gap")
+    __slots__ = ("in_rate", "out_rate", "relock", "skip", "pass_", "engage", "drain", "gap", "ahead")
 
     def __init__(self, in_rate, out_rate, relock=False, skip=0):
         self.in_rate, self.out_rate, self.relock, self.skip = in_rate, out_rate, relock, skip
         self.pass_ = self.engage = self.drain = self.gap = False
+        self.ahead = False   # drain: the content goes on in this buffer, its head the tail's lookahead (B-262)
 
 
 class AsrcServo:
     DROP_MAX_NS = E9
     LOST_MAX_NS = 1000 * E9   # the longest hole the output jumps at once
     OOB_HOLD_NS = 30 * E9     # decode: a fit past the bound this long while locked, before the event (B-148)
+    TICK_NS = 11112           # a 90 kHz tick, rounded up: a formula demux's PTS quantisation (S12)
+    RELEASE_MIN_X = 4         # B-262: an engage this many bypass bounds off house rate, or more, may release
     MODES = ("capture", "bypass", "decode", "device", "decode+device")
 
     def __init__(self, in_hz, out_hz, cfg=None):
@@ -122,6 +135,7 @@ class AsrcServo:
         self.cfg.phase_tau_ns = clamp(cfg.phase_tau_ns, E9, 1000 * E9)
         self.cfg.ratio_max_ppm = clamp(cfg.ratio_max_ppm, 1, 100000)
         self.cfg.bypass_ppb = clamp(cfg.bypass_ppb, 0, 1000 * 1000)
+        self.cfg.release_window_ns = clamp(cfg.release_window_ns, E9, 1000 * E9)
         self.in_hz, self.out_hz = clamp(in_hz, 1000, 768000), clamp(out_hz, 1000, 768000)
         self.decode = self.cfg.bypass_ppb > 0
         self.capture = not self.decode and not self.cfg.device
@@ -150,7 +164,7 @@ class AsrcServo:
         self.events = []
         # Phase 3: decode and device modes.
         self.engaged = False
-        self.passing = self.decode and not self.cfg.device and self.in_hz == self.out_hz
+        self.passing = self._can_pass()
         self.over_since = None
         self.ended = False     # end_epoch(): the next push opens an epoch
         self.tail_t0 = self.tail_m = 0
@@ -161,6 +175,14 @@ class AsrcServo:
         self.t0_dev = self.cal_off = 0
         self.oob_since = None
         self.cont = False
+        # B-262: engaged at equal rates without a device term, on a rate RELEASE_MIN_X bounds off house rate
+        # or more (engage_ppb, the lock's at the engage), the drift band since band_since (None: not
+        # measuring), both on the input time observed (buffers' frames, lost time not counted): its
+        # window's lowest and highest PTS less input position, as (observed, drift) runs whose drifts
+        # rise (lo) or fall (hi) from the oldest.
+        self.engage_ppb = 0
+        self.band_since = None
+        self.band_lo, self.band_hi = deque(), deque()
 
     # Phase 1's accounting ---------------------------------------------------------------------
     def set_delay(self, frames):
@@ -307,7 +329,8 @@ class AsrcServo:
         self.over_since = None
         self.oob_since = None
         self.cont = False
-        self.passing = self.decode and not self.cfg.device and self.in_hz == self.out_hz
+        self._band_reset()
+        self.passing = self._can_pass()
         self.start2 = 2 * (self.n_in + self.lost)
         self.m = self.mh = self.mh_frac = 0
         self.t0_dev, self.cal_off = off, 0
@@ -330,12 +353,77 @@ class AsrcServo:
         self.t0_dev, self.cal_off = off, 0
         self.t0 = sat_add(h, off)
         self.over_since = None
+        self._band_reset()   # the PTS moved, the content did not
         self.relocks += 1
         self.events.append(AsrcEvent(AsrcEvent.RELOCK, "envelope-step", self.t0, self.t0 - end))
+
+    def _can_pass(self):
+        """Decode mode at equal rates without a device term: bypassed, each buffer passes unchanged."""
+        return self.decode and not self.cfg.device and self.in_hz == self.out_hz
+
+    def _band_reset(self):
+        self.band_since = None
+        self.band_lo.clear()
+        self.band_hi.clear()
+
+    def release_min_ppb(self):
+        """B-262: the least rate an engage measured for a release to follow it. Under it (a source near
+        the bound, a phase engage on a slow drift) the engage holds as before: the band could not tell
+        such a source from house rate, and the ratio or phase rule would engage it again."""
+        return self.RELEASE_MIN_X * self.cfg.bypass_ppb
+
+    def _releasable(self):
+        return self.engaged and self._can_pass() and self.engage_ppb >= self.release_min_ppb()
+
+    def _observed_ns(self):
+        """The input time the buffers brought, lost time not counted: the band's window runs on it."""
+        return half_frames_ns(2 * self.n_in, self.in_hz)
+
+    def _band_feed(self, pts_ns):
+        """B-262, engaged where it could pass on a rate off house rate: this buffer's PTS less its input
+        position, into the window's running lowest and highest."""
+        if not self._releasable():
+            return
+        d = sat_sub(pts_ns, self._pos_ns(2 * (self.n_in + self.lost)))
+        t = self._observed_ns()
+        if self.band_since is None:
+            self.band_since = t
+        lo, hi = self.band_lo, self.band_hi
+        while lo and lo[-1][1] >= d:
+            lo.pop()
+        lo.append((t, d))
+        while hi and hi[-1][1] <= d:
+            hi.pop()
+        hi.append((t, d))
+        old = t - self.cfg.release_window_ns
+        while lo[0][0] < old:
+            lo.popleft()
+        while hi[0][0] < old:
+            hi.popleft()
+
+    def release_bound_ns(self):
+        """The drift band a released source stays within: half the bound over the window, plus a tick."""
+        return self.cfg.release_window_ns * self.cfg.bypass_ppb // (2 * E9) + self.TICK_NS
+
+    def _seam_ns(self, pts_ns):
+        """A release at this buffer: its PTS less where the drained tail (the resampler's lookahead, at a
+        ratio of 1 to a frame) ends on the counter. The jump the output would make."""
+        return sat_sub(sat_sub(pts_ns, self.next_pts()), half_frames_ns(2 * self.delay, self.out_hz))
+
+    def _release_due(self, pts_ns):
+        """B-262: releasable, the band measured over a whole window of observed input within its bound and
+        the seam within a tenth of the phase bound (a stale lock leaves the labels off the content)."""
+        if self.band_since is None or not self._releasable():
+            return False
+        if self._observed_ns() - self.band_since < self.cfg.release_window_ns:
+            return False
+        spread = self.band_hi[0][1] - self.band_lo[0][1]
+        return spread <= self.release_bound_ns() and abs(self._seam_ns(pts_ns)) <= self.cfg.bypass_phase_ns // 10
 
     def _engage(self, pts, why, phase, cmd):
         self.engaged = True
         self.over_since = None
+        self.engage_ppb = abs(self.lock.ppb())
         self.events.append(AsrcEvent(AsrcEvent.ENGAGED, why, pts, rate_of(self.lock.ppb()),
                                      phase_ns=phase, rate_known=self.lock.rate_known))
         if self.passing:
@@ -391,7 +479,7 @@ class AsrcServo:
         self.drain_ppb = clamp(drain_ppb, -DRAIN_MAX_PPB, DRAIN_MAX_PPB) if self.cfg.device else 0
         self.run_ppb = ((E9 + self.dev_ppb) * (E9 + self.drain_ppb) + E9 // 2) // E9 - E9
         sigma = self._pos_ns(2 * (self.n_in + self.lost))
-        relocked = drain = gapped = False
+        relocked = drain = gapped = ahead = False
         if self.capture:
             if not self.started:
                 self.started = True
@@ -434,6 +522,14 @@ class AsrcServo:
                 if self.has_lock:
                     self.lock.feed(sigma, pts_ns)
                 relocked = True
+            elif self._release_due(pts_ns):
+                # B-262: engaged on a source back on house rate (an upstream ASRC took its rate):
+                # released as a step back is, this buffer passing.
+                drain = ahead = self.end_epoch()
+                self._new_epoch(pts_ns, "house-rate")
+                if self.has_lock:
+                    self.lock.feed(sigma, pts_ns)
+                relocked = True
             else:
                 if step > 0:
                     # B-148: a hole past the bound, unflagged: lost content time, the output
@@ -451,6 +547,8 @@ class AsrcServo:
                     self.lock.step_to_floor()
                     self._step_epoch(pts_ns)
                     relocked = True
+                else:
+                    self._band_feed(pts_ns)
             self.ended = False
         if frames > 0:
             self.last_pts, self.last_frames = pts_ns, frames
@@ -459,6 +557,7 @@ class AsrcServo:
         self.phase_err = self._measure_phase()
         cmd = Command(0, self.out_hz * 1000, relocked, 0)
         cmd.drain = drain
+        cmd.ahead = ahead
         cmd.gap = gapped and not relocked
         if self.decode and not self.engaged:
             eps = self.lock.ppb()

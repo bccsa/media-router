@@ -117,10 +117,11 @@ AsrcServo::AsrcServo(int32_t in_hz, int32_t out_hz, const AsrcServoConfig& cfg)
     cfg_.phase_tau_ns = clamp64(cfg_.phase_tau_ns, E9, 1000 * E9);
     cfg_.ratio_max_ppm = clamp64(cfg_.ratio_max_ppm, 1, 100000);
     cfg_.bypass_ppb = clamp64(cfg_.bypass_ppb, 0, 1000 * 1000);
+    cfg_.release_window_ns = clamp64(cfg_.release_window_ns, E9, 1000 * E9);
     decode_ = cfg_.bypass_ppb > 0;
     capture_ = !decode_ && !cfg_.device;
     has_lock_ = !(cfg_.device && !decode_);
-    passing_ = decode_ && !cfg_.device && in_hz_ == out_hz_;
+    passing_ = can_pass();
 }
 
 int64_t AsrcServo::pts_at(uint64_t m) const { return t0_ + half_frames_ns(2 * (int64_t)m, out_hz_); }
@@ -270,7 +271,8 @@ void AsrcServo::tail_produced(uint32_t frames) {
 void AsrcServo::new_epoch(int64_t pts, const char* why) {
     const int64_t end = tail_pts_at(0), off = offset_at(pts);
     engaged_ = over_ = past_ = cont_ = false;
-    passing_ = decode_ && !cfg_.device && in_hz_ == out_hz_;
+    band_reset();
+    passing_ = can_pass();
     start2_ = 2 * (n_in_ + lost_);
     m_ = mh_ = 0;
     mh_frac_ = 0;
@@ -295,13 +297,64 @@ void AsrcServo::step_epoch(int64_t pts) {
     cal_off_ = 0;
     t0_ = sat_add(h, off);
     over_ = false;
+    band_reset();   // the PTS moved, the content did not
     relocks_++;
     events_.push_back(AsrcEvent{AsrcEvent::Kind::relock, "envelope-step", t0_, t0_ - end});
+}
+
+bool AsrcServo::can_pass() const { return decode_ && !cfg_.device && in_hz_ == out_hz_; }
+
+bool AsrcServo::releasable() const { return engaged_ && can_pass() && engage_ppb_ >= release_min_ppb(); }
+
+int64_t AsrcServo::observed_ns() const { return half_frames_ns(2 * (int64_t)n_in_, in_hz_); }
+
+void AsrcServo::band_reset() {
+    banding_ = false;
+    band_since_ = 0;
+    band_lo_.clear();
+    band_hi_.clear();
+}
+
+// B-262, engaged where it could pass on a rate off house rate: this buffer's PTS less its input position,
+// into the window's running lowest and highest.
+void AsrcServo::band_feed(int64_t pts_ns) {
+    if (!releasable()) return;
+    const int64_t d = sat_sub(pts_ns, pos_ns(2 * (n_in_ + lost_)));
+    const int64_t t = observed_ns();
+    if (!banding_) {
+        banding_ = true;
+        band_since_ = t;
+    }
+    while (!band_lo_.empty() && band_lo_.back().second >= d) band_lo_.pop_back();
+    band_lo_.emplace_back(t, d);
+    while (!band_hi_.empty() && band_hi_.back().second <= d) band_hi_.pop_back();
+    band_hi_.emplace_back(t, d);
+    const int64_t old = t - cfg_.release_window_ns;
+    while (band_lo_.front().first < old) band_lo_.pop_front();
+    while (band_hi_.front().first < old) band_hi_.pop_front();
+}
+
+int64_t AsrcServo::release_bound_ns() const {
+    return cfg_.release_window_ns * cfg_.bypass_ppb / (2 * E9) + TICK_NS;
+}
+
+int64_t AsrcServo::seam_ns(int64_t pts_ns) const {
+    return sat_sub(sat_sub(pts_ns, next_pts()), half_frames_ns(2 * delay_, out_hz_));
+}
+
+// B-262: releasable, the band measured over a whole window of observed input within its bound and the seam
+// within a tenth of the phase bound (a stale lock leaves the labels off the content).
+bool AsrcServo::release_due(int64_t pts_ns) const {
+    if (!banding_ || !releasable()) return false;
+    if (observed_ns() - band_since_ < cfg_.release_window_ns) return false;
+    const int64_t spread = band_hi_.front().second - band_lo_.front().second;
+    return spread <= release_bound_ns() && iabs(seam_ns(pts_ns)) <= cfg_.bypass_phase_ns / 10;
 }
 
 void AsrcServo::engage(int64_t pts, const char* why, Command* cmd) {
     engaged_ = true;
     over_ = false;
+    engage_ppb_ = iabs(lock_.ppb());
     AsrcEvent e{AsrcEvent::Kind::engaged, why, pts, asrc_rate_of(lock_.ppb())};
     e.phase_ns = phase_err_;
     e.rate_known = lock_.rate_known();
@@ -415,7 +468,7 @@ AsrcServo::Command AsrcServo::push(int64_t pts_ns, uint32_t frames, bool discont
     run_ppb_ = floor_div((E9 + dev_ppb_) * (E9 + drain_ppb_) + E9 / 2, E9) - E9;
     const int64_t sigma = pos_ns(2 * (n_in_ + lost_));
     const int64_t step = !capture_ && started_ && !discont && !ended_ ? content_step(pts_ns) : 0;
-    bool relocked = false, drain = false, gapped = false;
+    bool relocked = false, drain = false, gapped = false, ahead = false;
     if (capture_) {
         if (!started_) {   // a first buffer's DISCONT is no discontinuity
             started_ = true;
@@ -462,6 +515,13 @@ AsrcServo::Command AsrcServo::push(int64_t pts_ns, uint32_t frames, bool discont
         new_epoch(pts_ns, "jump");
         if (has_lock_) lock_.feed(sigma, pts_ns);
         relocked = true;
+    } else if (release_due(pts_ns)) {
+        // B-262: engaged on a source back on house rate (an upstream ASRC took its rate): released as
+        // a step back is, this buffer passing.
+        drain = ahead = end_epoch();
+        new_epoch(pts_ns, "house-rate");
+        if (has_lock_) lock_.feed(sigma, pts_ns);
+        relocked = true;
     } else {
         if (step > 0) {
             // B-148: a hole past the bound, unflagged: lost content time, the output jumping it
@@ -479,6 +539,8 @@ AsrcServo::Command AsrcServo::push(int64_t pts_ns, uint32_t frames, bool discont
             lock_.step_to_floor();
             step_epoch(pts_ns);
             relocked = true;
+        } else {
+            band_feed(pts_ns);
         }
     }
     ended_ = false;
@@ -496,6 +558,7 @@ AsrcServo::Command AsrcServo::push(int64_t pts_ns, uint32_t frames, bool discont
     phase_err_ = measure_phase();
     Command cmd{0, (int32_t)(out_hz_ * 1000), relocked, 0};
     cmd.drain = drain;
+    cmd.ahead = ahead;
     cmd.gap = gapped && !relocked;
     if (decode_ && !engaged_) {
         // Engage once |ε| has stayed past the bound for the hold while locked, or the phase passed.

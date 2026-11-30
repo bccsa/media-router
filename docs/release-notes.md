@@ -7,6 +7,19 @@ what to expect, what to do. Engineering detail is in `docs/adr/`.
 
 Draft: Phase 5 is being built. Lines are added as its parts land.
 
+**Mixer inputs behind an Audio Transcoder stop resampling twice once it settles**
+
+- **An Audio Mixer input** fed by an Audio Transcoder of a network feed on its
+  own clock showed "Clock correction 0.0 ppm (source)" for good: it resampled
+  audio the transcoder had already put on house rate, costing CPU on a busy box.
+  It now returns to "none (house rate)" one to two minutes after the transcoder
+  takes the feed's rate, and passes the audio unchanged. A break in the feed
+  that makes the transcoder measure again costs another one to two minutes.
+- **The log says** "Input …: source clock back on house rate: passing unchanged".
+  At the switch the audio may skip by up to about one sample.
+- **Unchanged:** an input whose source is off its rate, or was within 2 ppm of
+  house rate when its correction started, stays resampled.
+
 **SRT Output, RIST Output and MPEG-TS IP Output put house time on the wire**
 
 - **The PTS these outputs send are now TAI** (international atomic time), the

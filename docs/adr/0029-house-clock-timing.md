@@ -3056,6 +3056,30 @@ its 40 corrections of chapter 7 (S1 to S40).
   rate, and the next buffer opens an epoch at its PTS (`relock`). An
   envelope step (the timeline moved, not the content) re-anchors the labels
   on the lock's new floor and keeps the resampler.
+- **Release (B-262).** Engaged where it could pass (equal rates, no device
+  term) on a rate four bounds or more off house rate (2 ppm at 0.5 ppm, as
+  the lock read it at the engage), the element measures its input directly:
+  each buffer's PTS less its input position, its lowest and highest over the
+  last 60 s of input observed (lost time takes none of the window). Once that
+  band is within half the bound over the window plus one 90 kHz tick
+  (26.1 µs at 0.5 ppm) and the seam (the buffer's PTS less the end of the
+  drained tail) within 0.1 ms, it is released as a step back is: the tail
+  leaves on the old counter, its lookahead the head of the buffer about to
+  pass, the lock relocks, and the buffer passes (`relock` `house-rate`).
+  The gate keeps the release from cycling. On 90 kHz ticks the band cannot
+  tell a source up to about 0.56 ppm from house rate, while the lock's short
+  fits read a source from about 0.4 ppm past the bound and the phase rule
+  engages any slower drift at 1 ms: released, those would engage again,
+  without end. Under the gate they stay engaged, as before. Not on the lock:
+  after an input's rate changes, its rate and fit keep the old one for
+  minutes, and the labels drift off the content by as much (44 ms after a
+  2,000 ppm slew), which the seam test waits out. A decode ASRC behind
+  another (an Audio Mixer input behind an Audio Transcoder's 302M) measures
+  the same passed rate while the upstream one does, and so engages with it
+  on the same buffer; without the release it stayed engaged at 0.0 ppm and
+  resampled the house-rate output a second time. With it, that ends 60 to
+  140 s after the upstream engages, and starts again at each break that
+  makes the upstream measure afresh.
 - **Unflagged steps are content time (B-148).** Decode modes hold each
   buffer's PTS against the end of the last. Past the bound, max(1 ms, 2000
   ppm of the last buffer's span: an upstream mapping's acquire slew across
@@ -3142,6 +3166,7 @@ its 40 corrections of chapter 7 (S1 to S40).
 | Decode bound | 0.5 ppm (`DECODE_BYPASS_PPM`; the element takes 0 to 1,000) |
 | Phase bound | 1 ms (`bypass_phase_ns`) |
 | Hold | 10 s of lock past the bound (`bypass_hold_ns`) |
+| Release (B-262) | after an engage four bounds or more off (2 ppm); the drift band over 60 s of observed input (`release_window_ns`) within half the bound over it plus a 90 kHz tick (26,112 ns); the seam within 0.1 ms |
 | Decode lock's first fit | 10 buckets (`rate_buckets_min`; the capture lock's 30) |
 | Priming at an engage | the last 64 passed frames |
 | Phase steering | τ = 10 s (`phase_tau_ns`) |
