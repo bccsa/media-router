@@ -1018,12 +1018,13 @@ def test_drain():
 
 # --- B-262: an engaged decode ASRC whose source is back on house rate is released ---------------------
 
-def chain(ppb, secs, lose_every_s=0, keep_flags=True, drop_out_at_s=None, frame=960):
+def chain(ppb, secs, lose_every_s=0, keep_flags=True, drop_out_at_s=None, frame=960, fn=None):
     """An upstream decode ASRC on a source fast by ppb feeding a downstream one, as an Audio Transcoder's
     302M reaches an Audio Mixer input: the upstream's output labels through a mux's ticks and the formula
     demux. Every lose_every_s a 20 ms frame is lost (DISCONT on the upstream's input), the DISCONT stripped
     between the stages unless keep_flags (a TS hop: the downstream sees a hole); drop_out_at_s: one
-    upstream output lost between the stages there (the downstream sees a hole, the upstream does not)."""
+    upstream output lost between the stages there (the downstream sees a hole, the upstream does not);
+    fn: the source's content time at frame n in place of ppb's."""
     up, down = Driver(48000, 48000, 500), Driver(48000, 48000, 500)
     fed = shift = k = 0
     dropped = drop_out_at_s is None
@@ -1033,7 +1034,7 @@ def chain(ppb, secs, lose_every_s=0, keep_flags=True, drop_out_at_s=None, frame=
         if lose_every_s and n and n % (lose_every_s * 48000) == 0:
             shift += 20 * MS
             disc = True
-        up.push(formula_pts(source_time(T0, 48000, ppb, n) + shift), frame, disc)
+        up.push(formula_pts((fn(n) if fn else source_time(T0, 48000, ppb, n)) + shift), frame, disc)
         for o in up.outputs[fed:]:
             if not dropped and o.label - T0 >= drop_out_at_s * S:
                 dropped = True
@@ -1053,6 +1054,15 @@ def off_then_house(ppb, secs, hz=48000):
     def fn(n):
         c = n * S // hz
         return T0 + (c * S // (S + ppb) if c < secs * S else secs * S * S // (S + ppb) + c - secs * S)
+    return fn
+
+
+def slew_then(slew_ppb, slew_s, ppb, hz=48000):
+    """A source fast by slew_ppb for its first slew_s (a start's slew: a phase engage before the first
+    fit), then by ppb, the content contiguous: its content time at frame n."""
+    def fn(n):
+        c, a = n * S // hz, slew_s * S
+        return T0 + (c * S // (S + slew_ppb) if c < a else a * S // (S + slew_ppb) + (c - a) * S // (S + ppb))
     return fn
 
 
@@ -1237,6 +1247,25 @@ def test_release():
           f"it cannot pass ({len(releases(drv))} releases, mode {drv.stats()['mode']})",
           len(drv.engages()) == 1 and not releases(drv) and drv.sv.engaged)
 
+    for ppb in (28000, -13890):
+        up, down = chain(ppb, 240, fn=slew_then(300000, 5, ppb))
+        ue, de, rel = up.engages(), down.engages(), releases(down)
+        after = rel[0][1].house_ns - de[0][1].house_ns if rel and de else 0
+        check(f"a start's race, {ppb / 1000:+.1f} ppm after a 5 s 300 ppm slew: both stages engage on the phase "
+              f"before the rate is measured ({[(e.reason, round((e.house_ns - T0) / S, 1), e.rate_known) for _, e in ue + de]}); "
+              f"the downstream released once, {after / S:.1f} s after (an engage that measured no rate may release), "
+              f"the upstream never", len(ue) == 1 and len(de) == 1 and ue[0][1].reason == de[0][1].reason == "phase"
+              and not ue[0][1].rate_known and not de[0][1].rate_known and len(rel) == 1 and 60 * S <= after <= 70 * S
+              and not releases(up) and down.stats()["mode"] == "bypass")
+
+    for ppb in (450, -450):
+        drv = run_fn(Driver(48000, 48000, 500), slew_then(300000, 5, ppb), 1800, frame=960)
+        e, rel = drv.engages(), releases(drv)
+        check(f"{ppb / 1000:+.2f} ppm after a 5 s 300 ppm slew, 30 min: the unmeasured engage released once "
+              f"({[round((x.house_ns - T0) / S, 1) for _, x in rel]} s); any engage after it measured, under the gate "
+              f"({[(x.reason, x.rate_known, x.value) for _, x in e[1:]]}): at most one release an epoch",
+              len(rel) == 1 and not e[0][1].rate_known and all(x.rate_known and abs(x.value) < 2000 for _, x in e[1:]))
+
 # --- parity with the C++ ----------------------------------------------------------------------------
 
 def parity_sequences():
@@ -1315,8 +1344,9 @@ def parity_sequences():
 
 def b262_sequences():
     """B-262's release: the downstream of two decode ASRCs (clean, a hole between the stages, the field's lost
-    frames, a +40 ppm source the seam test holds), a source just past the bound that never releases, and a
-    source back on house rate with an envelope step while engaged (the band measured afresh from it)."""
+    frames, a +40 ppm source the seam test holds, a start's race), a source just past the bound that never
+    releases, a source back on house rate with an envelope step while engaged (the band measured afresh from
+    it), and an unmeasured engage near the bound released once."""
     out = []
     for name, kw in (("-13.9 ppm, clean", dict(ppb=-13890, secs=150)),
                      ("-13.9 ppm, an output lost between the stages at 50 s", dict(ppb=-13890, secs=150, drop_out_at_s=50)),
@@ -1355,6 +1385,11 @@ def b262_sequences():
     out.append(("B-262 +3 ppm then house rate, three 1.51 ms holes while engaged", drv.seq))
     drv = run_fn(Driver(44100, 48000, 500), off_then_house(3000, 40, 44100), 130, hz=44100, every=300)
     out.append(("B-262 44.1 -> 48 kHz, +3 ppm then house rate, never released", drv.seq))
+    _up, down = chain(28000, 130, fn=slew_then(300000, 5, 28000))
+    down.stats()
+    out.append(("B-262 a start's race, +28 ppm after a 300 ppm slew: the downstream", down.seq))
+    drv = run_fn(Driver(48000, 48000, 500), slew_then(300000, 5, -450), 200, frame=960, every=300)
+    out.append(("B-262 -0.45 ppm after a 300 ppm slew: released once, engaged again measured", drv.seq))
     return out
 
 
@@ -1505,11 +1540,14 @@ REF_MUTANTS = [
      "        d = sat_sub(pts_ns, self._pos_ns(2 * self.n_in))\n"),
     ("an envelope step keeps the band", "        self._band_reset()   # the PTS moved, the content did not\n",
      "        pass\n"),
-    ("the release at any engaged rate", "        return self.engaged and self._can_pass() and self.engage_ppb >= self.release_min_ppb()\n",
-     "        return self.engaged and self._can_pass()\n"),
+    ("the release at any engaged rate", "(not self.engage_known or self.engage_ppb >= self.release_min_ppb())",
+     "True"),
+    ("the gate on an unmeasured engage too", "(not self.engage_known or self.engage_ppb", "(self.engage_ppb"),
+    ("every engage read as unmeasured", "        self.engage_known = self.lock.rate_known\n",
+     "        self.engage_known = False\n"),
     ("the release gate 2 bounds", "    RELEASE_MIN_X = 4 ", "    RELEASE_MIN_X = 2 "),
-    ("the release at a rate conversion", "        return self.engaged and self._can_pass() and self.engage_ppb",
-     "        return self.engaged and self.engage_ppb"),
+    ("the release at a rate conversion", "        return (self.engaged and self._can_pass()\n",
+     "        return (self.engaged\n"),
     ("the window on lost time too", "        return half_frames_ns(2 * self.n_in, self.in_hz)\n",
      "        return half_frames_ns(2 * (self.n_in + self.lost), self.in_hz)\n"),
     ("the band without lost time's remainder", "        d = sat_sub(pts_ns, self._pos_ns(2 * (self.n_in + self.lost)))\n",

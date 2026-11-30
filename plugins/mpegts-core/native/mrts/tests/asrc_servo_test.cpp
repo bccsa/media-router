@@ -2266,13 +2266,17 @@ void test_engage_rate_known() {
 // An upstream decode ASRC on a source fast by ppb feeding a downstream one, as an Audio Transcoder's 302M reaches an
 // Audio Mixer input: the upstream's output labels through a mux's ticks and the formula demux. Every lose_every_s a
 // 20 ms frame is lost (DISCONT on the upstream's input), the DISCONT stripped between the stages unless keep_flags;
-// drop_out_at_s >= 0: one upstream output lost between the stages there.
+// drop_out_at_s >= 0: one upstream output lost between the stages there; slew_s > 0: the source fast by slew_ppb
+// for its first slew_s, then by ppb (py's fn=slew_then(...)).
 struct Chain {
     Driver up{48000, 48000, 500, false}, down{48000, 48000, 500, false};
 };
 
+int64_t slew_then(int64_t slew_ppb, int64_t slew_s, int64_t ppb, int64_t n, int64_t hz = 48000);
+
 std::unique_ptr<Chain> chain(int64_t ppb, int64_t secs, int64_t lose_every_s = 0, bool keep_flags = true,
-                             int64_t drop_out_at_s = -1, int64_t frame = 960) {
+                             int64_t drop_out_at_s = -1, int64_t frame = 960, int64_t slew_ppb = 0,
+                             int64_t slew_s = 0) {
     std::unique_ptr<Chain> c(new Chain);
     size_t fed = 0;
     int64_t shift = 0;
@@ -2284,7 +2288,8 @@ std::unique_ptr<Chain> chain(int64_t ppb, int64_t secs, int64_t lose_every_s = 0
             shift += 20 * MS;
             disc = true;
         }
-        c->up.push(formula_pts(source_time(T0, 48000, ppb, n) + shift), (uint32_t)frame, disc);
+        const int64_t t = slew_s > 0 ? slew_then(slew_ppb, slew_s, ppb, n) : source_time(T0, 48000, ppb, n);
+        c->up.push(formula_pts(t + shift), (uint32_t)frame, disc);
         for (; fed < c->up.outputs.size(); fed++) {
             const DOut o = c->up.outputs[fed];
             if (!dropped && o.label - T0 >= drop_out_at_s * S) {
@@ -2334,6 +2339,14 @@ int64_t off_then_house(int64_t ppb, int64_t secs, int64_t n, int64_t hz = 48000)
     const int64_t c = n * S / hz;
     return T0 + (c < secs * S ? (int64_t)((__int128)c * S / (S + ppb))
                               : (int64_t)((__int128)secs * S * S / (S + ppb)) + c - secs * S);
+}
+
+// Content time of input frame n: fast by slew_ppb for its first slew_s (a start's slew: a phase engage before the
+// first fit), then by ppb, contiguous.
+int64_t slew_then(int64_t slew_ppb, int64_t slew_s, int64_t ppb, int64_t n, int64_t hz) {
+    const int64_t c = n * S / hz, a = slew_s * S;
+    if (c < a) return T0 + (int64_t)((__int128)c * S / (S + slew_ppb));
+    return T0 + (int64_t)((__int128)a * S / (S + slew_ppb)) + (int64_t)((__int128)(c - a) * S / (S + ppb));
 }
 
 // secs of 1024-frame buffers fast by ppb for 40 s then on house rate (py's run_fn on off_then_house); holes:
@@ -2553,6 +2566,51 @@ void test_release() {
                       releases(d).size(), asrc_mode_name(d.sv.mode()));
         CHECK(name, d.of(AsrcEvent::Kind::engaged).size() == 1 && releases(d).empty() &&
                         d.sv.mode() == AsrcServo::Mode::decode);
+    }
+    for (const int64_t ppb : {28000LL, -13890LL}) {
+        const std::unique_ptr<Chain> c = chain(ppb, 240, 0, true, -1, 960, 300000, 5);
+        const auto ue = c->up.of(AsrcEvent::Kind::engaged), de = c->down.of(AsrcEvent::Kind::engaged);
+        const auto rel = releases(c->down);
+        const int64_t after = !rel.empty() && !de.empty() ? rel[0].second.house_ns - de[0].second.house_ns : 0;
+        std::string ev;
+        for (const auto* v : {&ue, &de})
+            for (const auto& e : *v) {
+                char at[32];
+                std::snprintf(at, sizeof at, "%.1f", (e.second.house_ns - T0) / 1e9);
+                ev += std::string(ev.empty() ? "" : ", ") + "(" + e.second.reason + ", " + at + ", " +
+                      (e.second.rate_known ? "True" : "False") + ")";
+            }
+        std::snprintf(name, sizeof name, "a start's race, %+.1f ppm after a 5 s 300 ppm slew: both stages engage on "
+                      "the phase before the rate is measured ([%s]); the downstream released once, %.1f s after (an "
+                      "engage that measured no rate may release), the upstream never", ppb / 1000.0, ev.c_str(),
+                      after / 1e9);
+        CHECK(name, ue.size() == 1 && de.size() == 1 && !std::strcmp(ue[0].second.reason, "phase") &&
+                        !std::strcmp(de[0].second.reason, "phase") && !ue[0].second.rate_known &&
+                        !de[0].second.rate_known && rel.size() == 1 && after >= 60 * S && after <= 70 * S &&
+                        releases(c->up).empty() && c->down.sv.mode() == AsrcServo::Mode::bypass);
+    }
+    for (const int64_t ppb : {450LL, -450LL}) {
+        Driver d(48000, 48000, 500, false);
+        for (int64_t n = 0, k = 0; n < 1800 * 48000; n += 960, k++)
+            d.push(formula_pts(slew_then(300000, 5, ppb, n)), 960, k == 0);
+        const auto e = d.of(AsrcEvent::Kind::engaged);
+        const auto rel = releases(d);
+        std::string rs, later;
+        bool measured = true;
+        for (const auto& r : rel) {
+            char at[32];
+            std::snprintf(at, sizeof at, "%.1f", (r.second.house_ns - T0) / 1e9);
+            rs += std::string(rs.empty() ? "" : ", ") + at;
+        }
+        for (size_t i = 1; i < e.size(); i++) {
+            later += std::string(later.empty() ? "" : ", ") + "(" + e[i].second.reason + ", " +
+                     (e[i].second.rate_known ? "True" : "False") + ", " + std::to_string(e[i].second.value) + ")";
+            measured = measured && e[i].second.rate_known && iabs(e[i].second.value) < 2000;
+        }
+        std::snprintf(name, sizeof name, "%+.2f ppm after a 5 s 300 ppm slew, 30 min: the unmeasured engage released "
+                      "once ([%s] s); any engage after it measured, under the gate ([%s]): at most one release an "
+                      "epoch", ppb / 1000.0, rs.c_str(), later.c_str());
+        CHECK(name, rel.size() == 1 && !e.empty() && !e[0].second.rate_known && measured);
     }
 }
 

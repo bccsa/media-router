@@ -128,7 +128,9 @@ class AsrcServo {
     static constexpr int64_t DRAIN_MAX_PPB = 5000000;
     // A 90 kHz tick, rounded up: a formula demux's PTS quantisation (S12), in the release's band (B-262).
     static constexpr int64_t TICK_NS = 11112;
-    // B-262: an engage this many bypass bounds off house rate, or more, may release (release_min_ppb()).
+    // B-262: an engage this many bypass bounds off house rate, or more, may release (release_min_ppb()), and
+    // one before the lock measured a rate (a start's race reads 0 there): its release starts an epoch whose
+    // engages come measured, so it releases at most once an epoch.
     static constexpr int64_t RELEASE_MIN_X = 4;
 
     // Rates in Hz, clamped to [1000, 768000] so every product fits 64 bits.
@@ -189,7 +191,7 @@ class AsrcServo {
     void new_epoch(int64_t pts, const char* why);
     void step_epoch(int64_t pts);
     bool can_pass() const;   // decode at equal rates without a device term: bypassed, buffers pass unchanged
-    bool releasable() const;   // engaged where it could pass, on a rate release_min_ppb() off or more
+    bool releasable() const;   // engaged where it could pass, on a rate release_min_ppb() off or more or unmeasured
     int64_t observed_ns() const;   // the input time the buffers brought, lost time not counted
     void band_reset();
     void band_feed(int64_t pts_ns);
@@ -237,10 +239,11 @@ class AsrcServo {
     bool over_ = false;          // |ε| past the bound while locked, since over_since_
     int64_t over_since_ = 0;
     // B-262: engaged where it could pass on a rate RELEASE_MIN_X bounds off house rate or more (engage_ppb_,
-    // the lock's at the engage), the drift band since band_since_ (banding_), both on the input time observed:
-    // its window's lowest and highest PTS less input position, as (observed, drift) runs whose drifts rise
-    // (lo) or fall (hi) from the oldest.
+    // the lock's at the engage) or before the lock measured one (!engage_known_), the drift band since
+    // band_since_ (banding_), both on the input time observed: its window's lowest and highest PTS less input
+    // position, as (observed, drift) runs whose drifts rise (lo) or fall (hi) from the oldest.
     int64_t engage_ppb_ = 0;
+    bool engage_known_ = false;
     bool banding_ = false;
     int64_t band_since_ = 0;
     std::deque<std::pair<int64_t, int64_t>> band_lo_, band_hi_;

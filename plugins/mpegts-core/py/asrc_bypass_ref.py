@@ -176,11 +176,13 @@ class AsrcServo:
         self.oob_since = None
         self.cont = False
         # B-262: engaged at equal rates without a device term, on a rate RELEASE_MIN_X bounds off house rate
-        # or more (engage_ppb, the lock's at the engage), the drift band since band_since (None: not
-        # measuring), both on the input time observed (buffers' frames, lost time not counted): its
-        # window's lowest and highest PTS less input position, as (observed, drift) runs whose drifts
-        # rise (lo) or fall (hi) from the oldest.
+        # or more (engage_ppb, the lock's at the engage) or before the lock had measured one (engage_known
+        # false: an engage on the phase in an epoch's first seconds, as a start's), the drift band since
+        # band_since (None: not measuring), both on the input time observed (buffers' frames, lost time not
+        # counted): its window's lowest and highest PTS less input position, as (observed, drift) runs
+        # whose drifts rise (lo) or fall (hi) from the oldest.
         self.engage_ppb = 0
+        self.engage_known = False
         self.band_since = None
         self.band_lo, self.band_hi = deque(), deque()
 
@@ -369,11 +371,15 @@ class AsrcServo:
     def release_min_ppb(self):
         """B-262: the least rate an engage measured for a release to follow it. Under it (a source near
         the bound, a phase engage on a slow drift) the engage holds as before: the band could not tell
-        such a source from house rate, and the ratio or phase rule would engage it again."""
+        such a source from house rate, and the ratio or phase rule would engage it again. An engage
+        before the lock measured a rate read none, and may release: a start's race (an upstream ASRC
+        and its downstream engaging on the phase together) reads 0 there. Its release starts an epoch
+        whose engages, if any, come measured, so such a source is released at most once an epoch."""
         return self.RELEASE_MIN_X * self.cfg.bypass_ppb
 
     def _releasable(self):
-        return self.engaged and self._can_pass() and self.engage_ppb >= self.release_min_ppb()
+        return (self.engaged and self._can_pass()
+                and (not self.engage_known or self.engage_ppb >= self.release_min_ppb()))
 
     def _observed_ns(self):
         """The input time the buffers brought, lost time not counted: the band's window runs on it."""
@@ -424,6 +430,7 @@ class AsrcServo:
         self.engaged = True
         self.over_since = None
         self.engage_ppb = abs(self.lock.ppb())
+        self.engage_known = self.lock.rate_known
         self.events.append(AsrcEvent(AsrcEvent.ENGAGED, why, pts, rate_of(self.lock.ppb()),
                                      phase_ns=phase, rate_known=self.lock.rate_known))
         if self.passing:

@@ -3058,7 +3058,9 @@ its 40 corrections of chapter 7 (S1 to S40).
   on the lock's new floor and keeps the resampler.
 - **Release (B-262).** Engaged where it could pass (equal rates, no device
   term) on a rate four bounds or more off house rate (2 ppm at 0.5 ppm, as
-  the lock read it at the engage), the element measures its input directly:
+  the lock read it at the engage), or before the lock had measured a rate
+  (a phase engage in an epoch's first seconds, as at a start), the element
+  measures its input directly:
   each buffer's PTS less its input position, its lowest and highest over the
   last 60 s of input observed (lost time takes none of the window). Once that
   band is within half the bound over the window plus one 90 kHz tick
@@ -3070,7 +3072,11 @@ its 40 corrections of chapter 7 (S1 to S40).
   tell a source up to about 0.56 ppm from house rate, while the lock's short
   fits read a source from about 0.4 ppm past the bound and the phase rule
   engages any slower drift at 1 ms: released, those would engage again,
-  without end. Under the gate they stay engaged, as before. Not on the lock:
+  without end. Under the gate they stay engaged, as before. An engage
+  before the rate is measured read none: at a start the upstream ASRC and
+  the one behind it engage on the phase together, and the lock reads 0
+  there. Its release opens an epoch whose engages come measured, so such a
+  source is released at most once an epoch. Not on the lock:
   after an input's rate changes, its rate and fit keep the old one for
   minutes, and the labels drift off the content by as much (44 ms after a
   2,000 ppm slew), which the seam test waits out. A decode ASRC behind
@@ -3166,7 +3172,7 @@ its 40 corrections of chapter 7 (S1 to S40).
 | Decode bound | 0.5 ppm (`DECODE_BYPASS_PPM`; the element takes 0 to 1,000) |
 | Phase bound | 1 ms (`bypass_phase_ns`) |
 | Hold | 10 s of lock past the bound (`bypass_hold_ns`) |
-| Release (B-262) | after an engage four bounds or more off (2 ppm); the drift band over 60 s of observed input (`release_window_ns`) within half the bound over it plus a 90 kHz tick (26,112 ns); the seam within 0.1 ms |
+| Release (B-262) | after an engage four bounds or more off (2 ppm), or one before the rate was measured; the drift band over 60 s of observed input (`release_window_ns`) within half the bound over it plus a 90 kHz tick (26,112 ns); the seam within 0.1 ms |
 | Decode lock's first fit | 10 buckets (`rate_buckets_min`; the capture lock's 30) |
 | Priming at an engage | the last 64 passed frames |
 | Phase steering | τ = 10 s (`phase_tau_ns`) |

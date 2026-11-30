@@ -304,7 +304,9 @@ void AsrcServo::step_epoch(int64_t pts) {
 
 bool AsrcServo::can_pass() const { return decode_ && !cfg_.device && in_hz_ == out_hz_; }
 
-bool AsrcServo::releasable() const { return engaged_ && can_pass() && engage_ppb_ >= release_min_ppb(); }
+bool AsrcServo::releasable() const {
+    return engaged_ && can_pass() && (!engage_known_ || engage_ppb_ >= release_min_ppb());
+}
 
 int64_t AsrcServo::observed_ns() const { return half_frames_ns(2 * (int64_t)n_in_, in_hz_); }
 
@@ -355,6 +357,7 @@ void AsrcServo::engage(int64_t pts, const char* why, Command* cmd) {
     engaged_ = true;
     over_ = false;
     engage_ppb_ = iabs(lock_.ppb());
+    engage_known_ = lock_.rate_known();
     AsrcEvent e{AsrcEvent::Kind::engaged, why, pts, asrc_rate_of(lock_.ppb())};
     e.phase_ns = phase_err_;
     e.rate_known = lock_.rate_known();

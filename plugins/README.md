@@ -2650,7 +2650,8 @@ primed with what passed, so nothing is dropped or repeated (`mrasrc-event`
 `engaged`). A DISCONT or GAP ends it: the resampler's tail leaves first, and
 what follows is measured afresh. So does its source back on house rate where
 it could pass (equal rates, no `device-sink`; B-262) after an engage 2 ppm or
-more off: its PTS less its input position within half the bound plus a 90 kHz
+more off, or one before the rate was measured (as at a start): its PTS less its
+input position within half the bound plus a 90 kHz
 tick over the last 60 s of input, and the seam within 0.1 ms, release it
 (`relock` `house-rate`), as a decode ASRC behind another is once the upstream
 one takes the rate. An unflagged PTS hole past 1 ms (or 2000 ppm
