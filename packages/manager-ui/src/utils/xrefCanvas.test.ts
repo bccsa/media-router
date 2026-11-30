@@ -7,7 +7,9 @@ import {
     isEmptyPane,
     stubEdge,
     stubEnds,
+    stubGap,
     tagAtDrop,
+    tagClearance,
     tagPlace,
     TAG_GAP,
     TAG_SIZE,
@@ -59,6 +61,29 @@ describe('besidePort', () => {
         const a = besidePort({ kind: 'in', portId: 'program-in' }, twoInputs);
         const b = besidePort({ kind: 'in', portId: 'sidechain-in' }, twoInputs);
         expect(b.y - (a.y + TAG_SIZE.height)).toBeGreaterThan(0);
+    });
+});
+
+describe('a labelled stub', () => {
+    it('is long enough for its label clear of port and tag, never shorter than TAG_GAP', () => {
+        expect(stubGap()).toBe(TAG_GAP);
+        expect(stubGap('A')).toBe(TAG_GAP);
+        const long = 'Program feed to studio';
+        // 6 px a character and 8 px padding, 12 px clear on each side.
+        expect(stubGap(long)).toBe(long.length * 6 + 8 + 24);
+    });
+
+    it('moves an undragged tag out by its stub', () => {
+        const label = 'Program feed to studio';
+        const at = besidePort({ kind: 'out', portId: 'out', wireLabel: label }, box);
+        expect(at.x).toBe(320 + stubGap(label));
+        const inTag = besidePort({ kind: 'in', portId: 'in', wireLabel: label }, box);
+        expect(inTag.x).toBe(100 - stubGap(label) - TAG_SIZE.width);
+    });
+
+    it('widens the room between modules by the farthest a tag reaches', () => {
+        expect(tagClearance()).toBe(2 * (TAG_GAP + TAG_SIZE.width) + 32);
+        expect(tagClearance(300)).toBe(632);
     });
 });
 
@@ -139,6 +164,14 @@ describe('stub edges', () => {
         const edge = stubEdge(outStub, { modules, byId, engineRunning: true, dimmed: false });
         expect(edge.animated).toBe(true);
         expect(edge.style).toMatchObject({ stroke: '#06b6d4', opacity: 1 });
+    });
+
+    it("carries the tag's label, styled like a wire's, and none without one", () => {
+        const ctx = { modules: {}, byId: new Map(), engineRunning: false, dimmed: false };
+        const labelled = stubEdge({ ...outStub, label: 'Program' }, ctx);
+        expect(labelled).toMatchObject({ label: 'Program', labelBgBorderRadius: 4 });
+        expect(labelled.labelStyle).toMatchObject({ fontSize: '10px' });
+        expect(stubEdge(outStub, ctx).label).toBeUndefined();
     });
 
     it('is idle grey when nothing behind it flows, and fades when dimmed', () => {

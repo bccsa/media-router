@@ -3,7 +3,7 @@ import { useVueFlow, type Edge } from '@vue-flow/core';
 import type { ConnectionState, EngineState } from '@/stores/engines';
 import { pageResolver } from '@/utils/crossRefs';
 import type { StubEdge } from '@/utils/crossRefTypes';
-import { edgeColor, edgeStyle, IDLE_EDGE_COLOR } from '@/utils/edgeStyle';
+import { edgeColor, edgeLabel, edgeStyle, IDLE_EDGE_COLOR } from '@/utils/edgeStyle';
 import { stubEdge } from '@/utils/xrefCanvas';
 
 /** The page's wires and tag stubs, from useCrossRefs (one derivation for the whole canvas). */
@@ -78,20 +78,8 @@ export function useGraphEdges(
                 animated: flowing,
                 interactionWidth: 20,
                 style: edgeStyle(color, dimmed),
+                ...edgeLabel(conn.label),
             };
-            if (conn.label) {
-                edge.label = conn.label;
-                edge.labelStyle = { fill: 'var(--text-secondary)', fontSize: '10px' };
-                edge.labelBgStyle = { fill: 'var(--bg-card)', fillOpacity: 0.9 };
-                edge.labelBgPadding = [4, 2] as [number, number];
-                edge.labelBgBorderRadius = 4;
-            } else {
-                edge.label = undefined;
-                edge.labelStyle = undefined;
-                edge.labelBgStyle = undefined;
-                edge.labelBgPadding = undefined;
-                edge.labelBgBorderRadius = undefined;
-            }
             result.push(edge);
         }
         const byId = new Map((engine.value?.connections ?? []).map((c) => [c.id, c]));
@@ -127,7 +115,7 @@ export function useGraphEdges(
         stubs:
             refs
                 ?.stubs()
-                .map((s) => `${s.id}|${s.connectionIds.join('+')}`)
+                .map((s) => `${s.id}|${s.connectionIds.join('+')}|${s.label ?? ''}`)
                 .join(',') ?? '',
         // Edge `animated` tracks run state, so it has to be part of the
         // fingerprint — otherwise starting/stopping leaves stale animations.

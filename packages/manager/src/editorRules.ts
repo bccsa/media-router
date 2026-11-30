@@ -1,5 +1,4 @@
 import {
-    EDITOR_MAX_BYTES,
     EDITOR_PATH,
     EditorLayoutSchema,
     EditorPageSchema,
@@ -144,8 +143,7 @@ export class EditorBatch {
         const [record, key, field] = op.path.split('/').slice(2);
         const hasConnection = (id: string) => idsOf(connections.snapshot()).includes(id);
         if (record === undefined) {
-            if (op.op === 'remove') return pass;
-            // A whole layout (a rollback): what of it is valid and fits the graph, never lowering nextRef.
+            // A whole layout (a rollback; only a replace passes the whitelist): what of it is valid and fits the graph, never lowering nextRef.
             const value = dropOrphans(
                 parseStoredEditorLayout(op.value).layout,
                 (id) => this.modules.has(id),
@@ -219,10 +217,10 @@ export class EditorBatch {
     }
 
     private apply(op: PatchOp): void {
+        // A seed, a heal or a whole replace: nothing removes the layout (editorOpError).
         if (op.path === EDITOR_PATH) {
-            this.working =
-                op.op === 'remove' ? emptyEditorLayout() : parseStoredEditorLayout(op.value).layout;
-            this.base = op.op === 'remove' ? 'seed' : null;
+            this.working = parseStoredEditorLayout(op.value).layout;
+            this.base = null;
             return;
         }
         const rel = {
@@ -235,9 +233,7 @@ export class EditorBatch {
 
     private invalidReason(): string | null {
         try {
-            // The stored bytes, not the schema's output (which drops unknown keys).
-            if (JSON.stringify(this.working).length > EDITOR_MAX_BYTES)
-                return 'The page layout is too large';
+            // Its size cap measures what is stored: values are stored as the schema keeps them.
             const result = EditorLayoutSchema.safeParse(this.working);
             return result.success
                 ? null

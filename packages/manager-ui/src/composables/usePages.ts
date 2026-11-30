@@ -43,7 +43,7 @@ function storePage(engineId: string, pageId: string) {
  * The current page is each viewer's own: `?page=<id>`, else the one last
  * picked for this engine (localStorage), else the first page. A requested
  * page that does not exist yet shows the first page but is kept, so a link
- * still lands once the layout arrives; from then on the page shown is pinned.
+ * still lands once the layout arrives; meanwhile the page shown is pinned.
  * The canvas (useGraphNodes) fits the view when the page changes.
  */
 export function usePages(engineId: () => string) {
@@ -66,16 +66,21 @@ export function usePages(engineId: () => string) {
         if (id) requested.value = id;
     });
 
+    // The page last shown once the layout was in: when the requested page is not
+    // there, a reorder or a page added in front (here or in another browser)
+    // never switches this viewer away. `requested` is kept, so a profile switch
+    // and back returns to it.
+    const pinned = ref<string | null>(null);
+    const exists = (id: string | null): id is string =>
+        id !== null && pages.value.some((p) => p.id === id);
     const currentPage = computed(() => {
-        const id = requested.value;
-        return pages.value.some((p) => p.id === id) ? id! : pages.value[0].id;
+        if (exists(requested.value)) return requested.value;
+        return exists(pinned.value) ? pinned.value : pages.value[0].id;
     });
-    // Once the layout is in, the page shown is pinned: a reorder or a page added
-    // in front (here or in another browser) never switches this viewer away.
     watch(
         [currentPage, () => editor.value !== undefined],
         ([id, loaded]) => {
-            if (loaded && requested.value !== id) requested.value = id;
+            if (loaded) pinned.value = id;
         },
         { immediate: true },
     );
@@ -122,8 +127,9 @@ export function usePages(engineId: () => string) {
         write(renamePageOps(editor.value, moduleIds(), id, name));
     }
 
-    function movePage(id: string, delta: -1 | 1) {
-        write(movePageOps(editor.value, moduleIds(), id, delta));
+    /** Move tab `id` to place `to` (0 = first). */
+    function movePage(id: string, to: number) {
+        write(movePageOps(editor.value, moduleIds(), id, to));
     }
 
     const modulesOn = (pageId: string) =>

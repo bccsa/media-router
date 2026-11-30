@@ -39,7 +39,8 @@ describe('EditorBatch: what is stored is what was checked', () => {
         );
     });
 
-    it('refuses a write that would make the stored layout too large', () => {
+    // The schema's cap: values are stored as it keeps them (above), so it measures what is stored.
+    it('refuses a write that would make the layout too large', () => {
         const h = harness(profile(layout({ pages: { 'pg-a': page('A') } })));
         const huge = `pg-${'a'.repeat(EDITOR_MAX_BYTES)}`;
         expect(h.write([{ op: 'add', path: '/editor/modulePages/m1', value: huge }])).toEqual({

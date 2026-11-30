@@ -135,4 +135,25 @@ describe('deriveRefs', () => {
         const d = derive(modules, [conn('a', 'b')], layout(['b']));
         expect(d.refs['in:b:in']).toMatchObject({ streamType: 'muxed/mpegts', color: AMBER });
     });
+
+    it("carries the connection's label on its link, for the tags to show", () => {
+        const labelled = [{ ...conn('src', 's3'), label: 'Program' }, ...fanConns.slice(0, 2)];
+        const d = derive(fanOut, labelled, layout(['s3']));
+        expect(d.links).toEqual([expect.objectContaining({ label: 'Program' })]);
+        expect(d.refs['in:s3:in'].wireLabel).toBe('Program');
+        expect(stubsOnPage(d, 'pg-b')[0]).toMatchObject({ refKey: 'in:s3:in', label: 'Program' });
+        expect(derive(fanOut, fanConns, layout(['s3'])).refs['in:s3:in'].wireLabel).toBeUndefined();
+    });
+
+    it("joins a fan-out's labels once each, capped at 40 characters", () => {
+        const named = (sink: string, label: string) => ({ ...conn('src', sink), label });
+        const d = derive(
+            fanOut,
+            [named('s1', 'Program'), named('s2', 'Program'), named('s3', 'Backup')],
+            layout(['s1', 's2', 's3']),
+        );
+        expect(d.refs['out:src:out'].wireLabel).toBe('Program · Backup');
+        const long = derive(fanOut, [named('s3', 'x'.repeat(60))], layout(['s3']));
+        expect(long.refs['out:src:out'].wireLabel).toBe(`${'x'.repeat(39)}…`);
+    });
 });

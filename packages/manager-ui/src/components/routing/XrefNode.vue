@@ -10,36 +10,42 @@ export const XREF_DBLCLICK_MS = 250;
 <script setup lang="ts">
 /**
  * A cross-reference tag on the routing canvas (ADR-0030): a rectangle with a
- * point on the right, filled by the feed's stream type, grey when read-only.
- * Its handle is not connectable, so wires never start from or snap onto it.
+ * point on the right and softly rounded corners, outlined in the feed's stream
+ * colour (grey when read-only) and filled like the canvas, so it marks the
+ * line without shouting. Its links' labels are drawn on its stub edge. Its
+ * handle is not connectable, so wires never start from or snap onto it.
  */
-import { computed, onUnmounted } from 'vue';
+import { computed, onMounted, onUnmounted, ref } from 'vue';
 import { Handle, Position } from '@vue-flow/core';
 import { XREF_HANDLE_ID, type XrefNodeData, type XrefNodeEmits } from '@/utils/crossRefTypes';
 import { TAG_SIZE } from '@/utils/xrefCanvas';
+import { tagOutline } from '@/utils/tagOutline';
 
 const props = defineProps<{ id: string; data: XrefNodeData }>();
 const emit = defineEmits<XrefNodeEmits>();
 
-/** Width of the point, px. */
+/** Width of the point and of the outline, px. */
 const POINT = 10;
+const STROKE = 1.5;
 const HIGHLIGHT = 'drop-shadow(0 0 2px #fff) drop-shadow(0 0 6px var(--accent))';
 
 const tag = computed(() => props.data.ref);
-// `color` comes resolved from deriveRefs: the feed's colour, grey when read-only.
-const ink = computed(() => inkOn(tag.value.color));
 const kindLabel = computed(() => (tag.value.kind === 'out' ? 'Output' : 'Input'));
 
-/** Dark text on light fills (cyan, amber), white on dark ones (grey): WCAG luminance crossover. */
-function inkOn(color: string): string {
-    const m = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(color);
-    if (!m) return '#ffffff';
-    const [r, g, b] = m.slice(1).map((h) => {
-        const c = parseInt(h, 16) / 255;
-        return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
-    });
-    return 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.179 ? '#0f1117' : '#ffffff';
-}
+// The outline follows the tag's width, which its text sets.
+const root = ref<HTMLElement | null>(null);
+const width = ref(TAG_SIZE.width);
+const outline = computed(() => tagOutline(width.value, TAG_SIZE.height, POINT, STROKE));
+let resize: ResizeObserver | undefined;
+onMounted(() => {
+    const el = root.value;
+    if (!el) return;
+    width.value = el.offsetWidth || width.value;
+    if (typeof ResizeObserver === 'undefined') return;
+    resize = new ResizeObserver(() => (width.value = el.offsetWidth || width.value));
+    resize.observe(el);
+});
+onUnmounted(() => resize?.disconnect());
 
 let pending: ReturnType<typeof setTimeout> | null = null;
 function cancelPending() {
@@ -67,6 +73,7 @@ function onDblClick() {
 
 <template>
     <div
+        ref="root"
         class="relative cursor-pointer select-none transition-[opacity] duration-200 ease-in-out"
         :class="{ 'animate-pulse': data.highlighted }"
         :style="{
@@ -79,38 +86,31 @@ function onDblClick() {
         @click="onClick"
         @dblclick="onDblClick"
     >
-        <!-- Body and point in one SVG: the nested svg sits at the body's right
-             edge and stretches the point to the body's height. -->
         <svg
-            class="absolute inset-y-0 left-0 h-full overflow-visible"
-            :style="{ width: `calc(100% - ${POINT}px)` }"
+            class="absolute inset-0 overflow-visible"
+            :width="width"
+            :height="TAG_SIZE.height"
             aria-hidden="true"
         >
-            <rect data-test="body" width="100%" height="100%" :fill="tag.color" />
-            <svg
-                x="100%"
-                :width="POINT"
-                height="100%"
-                viewBox="0 0 10 20"
-                preserveAspectRatio="none"
-                overflow="visible"
-            >
-                <!-- Starts 1px inside the body so no seam shows. -->
-                <polygon data-test="point" points="-1,0 10,10 -1,20" :fill="tag.color" />
-            </svg>
+            <path
+                data-test="outline"
+                :d="outline"
+                stroke-linejoin="round"
+                :style="{ fill: 'var(--bg-secondary)', stroke: tag.color, strokeWidth: STROKE }"
+            />
         </svg>
 
         <!-- One row, TAG_SIZE.height tall: tags beside neighbouring ports don't overlap. -->
         <div
             data-test="face"
-            class="relative flex items-center gap-1 pl-2 leading-none whitespace-nowrap"
-            :style="{ color: ink, height: `${TAG_SIZE.height}px`, paddingRight: `${POINT + 6}px` }"
+            class="relative flex items-center gap-1 pl-2 leading-none whitespace-nowrap text-foreground"
+            :style="{ height: `${TAG_SIZE.height}px`, paddingRight: `${POINT + 6}px` }"
         >
             <span data-test="label" class="text-[11px] font-semibold">{{ tag.label }}</span>
             <span v-if="tag.capacity === -1" data-test="unlimited" class="text-[9px] opacity-60"
                 >&#8734;</span
             >
-            <span data-test="hint" class="ml-0.5 text-[9px] opacity-80">{{ tag.hint }}</span>
+            <span data-test="hint" class="ml-0.5 text-[9px] text-subtle">{{ tag.hint }}</span>
         </div>
 
         <!-- Output tag: the wire arrives from the module output on the left.

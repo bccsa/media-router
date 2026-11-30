@@ -67,7 +67,7 @@ describe('buildXrefMenuItems', () => {
         label: '#2',
     });
 
-    it('lists a jump to the far tag, then label and unlink, then link and settings', () => {
+    it('lists a jump to the far tag, then label and delete, then link and settings', () => {
         const out = tag();
         const items = buildXrefMenuItems(out, ctx([out, far]));
         expect(actions(items)).toEqual([
@@ -79,7 +79,12 @@ describe('buildXrefMenuItems', () => {
             'settings',
         ]);
         expect(items[0].label).toBe('#2 · Studio · SRT out/ts');
-        expect(items.find((i) => i.action === 'unlink:c1')?.danger).toBe(true);
+        // Worded as a wire's menu words it.
+        expect(items.find((i) => i.action === 'label:c1')?.label).toBe('Edit Label');
+        expect(items.find((i) => i.action === 'unlink:c1')).toMatchObject({
+            label: 'Delete Connection…',
+            danger: true,
+        });
     });
 
     it('names the far port by its label when given, and uses the far tag name', () => {
@@ -160,7 +165,7 @@ describe('buildXrefMenuItems', () => {
         ).not.toContain('link');
     });
 
-    it('explains a read-only PCM tag and offers no link or unlink', () => {
+    it('explains a read-only PCM tag and offers no link or delete', () => {
         const pcmLink = link({
             readOnly: true,
             outKey: 'out:mic:pcm',

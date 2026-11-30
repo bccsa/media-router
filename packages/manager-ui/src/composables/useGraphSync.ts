@@ -6,7 +6,7 @@ import { useEngineStore } from '@/stores/engines';
 import { patch } from '@/composables/usePatch';
 import { newModuleInstanceId } from '@/utils/ids';
 import { computeAutoLayout } from '@/utils/autoLayout';
-import { tagClearance, TAG_SIZE } from '@/utils/xrefCanvas';
+import { stubGap, tagClearance, TAG_SIZE } from '@/utils/xrefCanvas';
 import { STUB_EDGE_PREFIX } from '@/utils/crossRefTypes';
 import { useGraphNodes } from '@/composables/useGraphNodes';
 import { useGraphEdges } from '@/composables/useGraphEdges';
@@ -172,12 +172,16 @@ export function useGraphSync(
     function formatPage() {
         const wires = (edges.value as Edge[]).filter((e) => !e.id.startsWith(STUB_EDGE_PREFIX));
         const tags = crossRefs?.pageRefs.value ?? [];
-        const widest = Math.max(
-            TAG_SIZE.width,
-            ...tags.map((t) => findNode(t.key)?.dimensions?.width ?? 0),
+        // The farthest a tag ends from its port: its stub (longer with a label) and its width.
+        const reach = Math.max(
+            ...tags.map(
+                (t) =>
+                    stubGap(t.wireLabel) +
+                    Math.max(TAG_SIZE.width, findNode(t.key)?.dimensions?.width ?? 0),
+            ),
         );
         const positions = computeAutoLayout(modules.nodes.value as Node[], wires, {
-            layerGap: tags.length > 0 ? tagClearance(widest) : undefined,
+            layerGap: tags.length > 0 ? tagClearance(reach) : undefined,
         });
         const ops: PatchOp[] = Array.from(positions, ([moduleId, value]) => ({
             op: 'replace' as const,

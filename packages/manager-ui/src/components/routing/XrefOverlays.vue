@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /**
  * The cross-reference tags' overlays (ADR-0030): the tag dropdown, the tag's
- * side panel, the link picker and the unlink confirm. Mounted by
+ * side panel, the link picker and the delete confirm. Mounted by
  * RoutingOverlays, which counts them in `isBlocked` (`xref.isOpen`).
  */
 import type { UnwrapNestedRefs } from 'vue';
@@ -51,7 +51,11 @@ defineProps<{
         @close="xref.linkPicker = null"
     />
 
-    <MrModal v-if="xref.pendingUnlink" title="Unlink?" @close="xref.pendingUnlink = null">
+    <MrModal
+        v-if="xref.pendingUnlink"
+        title="Delete connection?"
+        @close="xref.pendingUnlink = null"
+    >
         <p class="text-sm text-subtle">
             {{ xref.pendingUnlink.from }} → {{ xref.pendingUnlink.to }}
         </p>
@@ -60,7 +64,7 @@ defineProps<{
             <MrButton size="sm" variant="secondary" @click="xref.pendingUnlink = null"
                 >Cancel</MrButton
             >
-            <MrButton size="sm" variant="danger" @click="xref.confirmUnlink">Unlink</MrButton>
+            <MrButton size="sm" variant="danger" @click="xref.confirmUnlink">Delete</MrButton>
         </template>
     </MrModal>
 </template>
