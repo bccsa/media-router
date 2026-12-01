@@ -454,9 +454,10 @@ export interface Audio302mEncodeOpts {
      *  follow-up): `avenc_s302m perfect-timestamp=true tolerance=2000000`. The count runs from the
      *  first buffer's PTS and starts again at a DISCONT, or where a buffer's PTS strays past 2 ms
      *  (an unflagged hole; the default 40 ms would count through one). For an encoder fed straight
-     *  from a decode `mrasrc` (the Audio Transcoder): while that ASRC measures it passes its source's
-     *  rate in the PTS, and stamps that carried it would make a decode ASRC downstream engage on it
-     *  too. The other callers stamp by counter ahead of the encoder already. */
+     *  from a decode `mrasrc` (the Audio Transcoder; Audio Processing on `buildAudioMixInput`'s direct
+     *  branch): while that ASRC measures it passes its source's rate in the PTS, and stamps that
+     *  carried it would make a decode ASRC downstream engage on it too. The other callers stamp by
+     *  counter ahead of the encoder already: an aggregator, or a capture-mode `mrasrc` (`asrc`). */
     countStamps?: boolean;
 }
 

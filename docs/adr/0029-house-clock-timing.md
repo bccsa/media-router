@@ -3091,8 +3091,10 @@ its 40 corrections of chapter 7 (S1 to S40).
   reached the downstream as a DISCONT; a break that reached it as lost time
   left its lock to read the passed rate diluted, under the gate, and it
   stayed engaged. So the cure is upstream: the Audio Transcoder's 302M
-  rendition stamps by sample count (below), and the downstream never sees
-  the passed rate. The release remains the backstop.
+  rendition stamps by sample count (below), as does Audio Processing's
+  output where its one programme source reaches the encoder with no mixer or
+  interleave between, and the downstream never sees the passed rate. The
+  release remains the backstop.
 - **Unflagged steps are content time (B-148).** Decode modes hold each
   buffer's PTS against the end of the last. Past the bound, max(1 ms, 2000
   ppm of the last buffer's span: an upstream mapping's acquire slew across

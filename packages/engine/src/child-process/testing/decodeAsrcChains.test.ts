@@ -2,13 +2,15 @@ import { describe, expect, it, vi } from 'vitest';
 import { Aes67OutputModule } from '../../../../../plugins/aes67-output/engine/Aes67OutputModule.js';
 import { AudioDecoderModule } from '../../../../../plugins/audio-decoder/engine/AudioDecoderModule.js';
 import { AudioOutput302mModule } from '../../../../../plugins/audio-output-302m/engine/AudioOutput302mModule.js';
+import { AudioProcessingModule } from '../../../../../plugins/audio-processing/engine/AudioProcessingModule.js';
+import { stages } from '../../../../../plugins/audio-processing/engine/chainStages.fixture.js';
 import { AudioTranscoderModule } from '../../../../../plugins/audio-transcoder/engine/AudioTranscoderModule.js';
 import { AsrcWatches } from '../../plugins/asrcWatches.js';
 import { launchWith } from '../busSocketGate.js';
 import type { RunnerStartOptions } from '../PythonProcess.js';
 
 /**
- * The strings gst_decode_asrc_chain_test.py runs (WI-P3-9/-15, -10, -12), made by the real modules
+ * The strings gst_decode_asrc_chain_test.py runs (WI-P3-9/-15, -10, -12, #876), made by the real modules
  * into `fixtures/decode-asrc/pipelines.json` (`vitest -u`); `@SOCK@` is the harness's socket dir.
  * Modules are handled as plain objects, as in alignerConformance.test.ts.
  */
@@ -103,6 +105,25 @@ function audioTranscoder(codec: string): string {
 
 const TRANSCODER_CODECS = ['opus', 'aac', 'mp2', 'ac3', 's302m', 'unknown'] as const;
 
+/** audio-processing on one programme edge, every stage off: the direct branch into its encoder. */
+function audioProcessing(): string {
+    AudioProcessingModule.setS302mSupported(true);
+    const m = new AudioProcessingModule() as unknown as Record<string, unknown>;
+    m.services = {
+        instanceId: 'aproc',
+        mediaRouter: {
+            getModuleBusSources: () => [{ ...source('in0', 40440), sinkPortId: 'program-in' }],
+            assignBusChannel: () => ({ port: 40445 }),
+        },
+    };
+    m.stages = stages();
+    m.setHealth = vi.fn();
+    m.setStatusData = vi.fn();
+    const built = (m.buildPipeline as (c: unknown) => Built)({});
+    expect(built).not.toBeNull();
+    return built!.pipeline;
+}
+
 describe('the decode ASRC chains', () => {
     it('fixtures/decode-asrc/pipelines.json is what the modules make (`vitest -u` rewrites it)', async () => {
         const out: Record<string, string> = {
@@ -112,6 +133,7 @@ describe('the decode ASRC chains', () => {
         };
         for (const codec of DECODER_CODECS) out[`adec_${codec}`] = audioDecoder(codec);
         for (const codec of TRANSCODER_CODECS) out[`atx_${codec}`] = audioTranscoder(codec);
+        out.aproc = audioProcessing();
         await expect(`${JSON.stringify(out, null, 2)}\n`).toMatchFileSnapshot(FIXTURE);
     });
 

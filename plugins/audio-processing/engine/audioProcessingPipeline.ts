@@ -151,10 +151,16 @@ export function buildProcessingPipeline(
     const dynParams = dynProps({ dynMode: stages.dynMode, keyedGate }, config).join(' ');
     const dyn = stages.dynElement ? [`${stages.dynElement} name=dyn ${dynParams}`.trimEnd()] : [];
 
-    // --- Egress: VU → 302M → the module's bus fan-out.
+    // --- Egress: VU → 302M → the module's bus fan-out. One programme source and no key: the
+    // encoder takes `buildAudioMixInput`'s direct branch, its decode `mrasrc` passing the source's
+    // rate in the PTS, so it stamps by sample count (#876); a mixer or the interleave counts already.
+    const direct = programSources.length === 1 && !keyedGate && !ducker;
     const egress = [
         'level name=outlevel post-messages=true peak-falloff=120 peak-ttl=50000000 interval=100000000',
-        build302mEncodeBranch({ format: s302mFormatFor(input.config.pcmBitDepth) }),
+        build302mEncodeBranch({
+            format: s302mFormatFor(input.config.pcmBitDepth),
+            countStamps: direct,
+        }),
         buildBusSink(input.outputPort),
     ];
 
