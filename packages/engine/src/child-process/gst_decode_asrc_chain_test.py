@@ -499,10 +499,9 @@ def atx_302m_check(key, r, eos_queue_ns=500 * MS):
     """The 302M rendition on its sample count, run by run. `eos_queue_ns`: what the leaf queue before
     the encoder may still hold at EOS (the transcoder's 500 ms, `flush-on-eos=true`), lost from the tail."""
     pcm = r["egress"].get("pcm", [])
-    # avenc_s302m perfect-timestamp=true tolerance=2000000 (#876's follow-up; without it the encoder
-    # re-syncs to each input stamp past half a sample, a source's rate passed by asrc included): each
-    # AU at its run's first stamp plus its sample count, a run starting at a DISCONT or a stamp 2 ms off.
-    # Each AU is placed from the first AU, so one missing anywhere but the tail moves every one after it.
+    # avenc_s302m perfect-timestamp=true tolerance=2000000 (#876's follow-up): each AU at its run's first
+    # stamp plus its sample count, placed from the first AU, so a loss past the first AU moves the rest.
+    # A head loss on one run is caught by the callers' first-AU check or a second run.
     lab, d, runs, t0, n = r["labels"], collections.Counter(), 0, None, 0
     for k in range(min(len(pcm), len(lab))):
         pts, frames, disc = lab[k]
@@ -736,7 +735,7 @@ else:
                       _r["eos"] and _m["eos"] and not _r["errors"] and not _m["errors"] and len(_tx) >= 1
                       and not _me and _m["asrc"].get("mode") == "bypass" and len(_m["in"]) > 10000
                       and _m["out"] == _m["in"])
-                # No leaf queue flushed at EOS on this path: every buffer has its AU.
+                # No leaf queue flushed at EOS on this path: at most the last buffer may lack its AU.
                 atx_302m_check("audio-processing, +28 ppm, a loss", _r, eos_queue_ns=0)
             else:
                 check(f"audio-processing, {_leaf}: the mixer input engages on the rate its mrasrc passes ({_me}; "
