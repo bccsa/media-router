@@ -19,6 +19,7 @@ import {
     stubsOnPage,
 } from '@/utils/crossRefs';
 import { linkCandidates, type LinkOrigin } from '@/utils/crossRefCandidates';
+import { renameGroupOps } from '@/utils/xrefGroups';
 import { compactPortLabel } from '@/utils/portDisplay';
 import { tagAtDrop } from '@/utils/xrefCanvas';
 import type { DerivedRefs, LinkCandidate, RefNode } from '@/utils/crossRefTypes';
@@ -44,7 +45,7 @@ export interface PendingUnlink {
     to: string;
 }
 
-const noRefs = (): DerivedRefs => ({ directConnectionIds: [], links: [], refs: {} });
+const noRefs = (): DerivedRefs => ({ directConnectionIds: [], links: [], refs: {}, groups: {} });
 
 /** The port a tag sits at, as the link picker's origin. */
 export const originOf = (tag: RefNode): LinkOrigin => ({
@@ -56,8 +57,9 @@ export const originOf = (tag: RefNode): LinkOrigin => ({
 /**
  * The routing editor's cross-reference tags for one engine (ADR-0030): the
  * tags and wires of the current page, the tag records pass (useRefRecords),
- * the jump to a tag (useRefJump), the link picker, and the link, unlink, tag,
- * rename and position writes.
+ * the jump to a tag (useRefJump), the open cross-reference (`activeTag`: its
+ * tags glow, its pages' tabs are marked), the link picker, and the link,
+ * unlink, tag, rename and position writes.
  * `keepViewOnPageChange` stops the page fit when a jump centres the view.
  */
 export function useCrossRefs(
@@ -84,6 +86,21 @@ export function useCrossRefs(
     });
     useRefRecords(engineId, derived, () => editor.value);
     const { highlighted, goToRef } = useRefJump(engine, derived, pages, keepViewOnPageChange);
+
+    // --- The open cross-reference (a tag's dropdown or panel, set by useXrefUi) ---
+    const activeTag = ref<string | null>(null);
+    const activeGroup = computed(() => {
+        const id = activeTag.value ? derived.value.refs[activeTag.value]?.group : undefined;
+        return id ? derived.value.groups[id] : undefined;
+    });
+    const inActiveGroup = (key: string) => !!activeGroup.value?.keys.includes(key);
+    /** Other pages holding its tags. */
+    const groupPages = computed(() => {
+        const keys = activeGroup.value?.keys ?? [];
+        const held = new Set(keys.map((k) => derived.value.refs[k]?.page));
+        held.delete(page());
+        return [...held].filter((p): p is string => !!p);
+    });
 
     // --- Linking ---
     const linkPicker = ref<LinkPickerState | null>(null);
@@ -159,13 +176,11 @@ export function useCrossRefs(
         patch.editor(engineId(), [on ? { op: 'add', path, value: true } : { op: 'remove', path }]);
     }
 
-    /** null clears the name, so the number shows again. Read-only tags have no record to name. */
+    /** Name the cross-reference of tag `key`; null clears it. Read-only tags have none. */
     function renameRef(key: string, name: string | null) {
-        if (derived.value.refs[key]?.readOnly !== false) return;
-        const path = `/editor/refs/${key}/name`;
-        patch.editor(engineId(), [
-            name ? { op: 'add', path, value: name } : { op: 'remove', path },
-        ]);
+        const id = derived.value.refs[key]?.group;
+        const ops = id ? renameGroupOps(derived.value.groups[id], key, name) : [];
+        if (ops.length > 0) patch.editor(engineId(), ops);
     }
 
     /** Save dragged tags' places (one write); read-only tags are never stored. */
@@ -195,6 +210,10 @@ export function useCrossRefs(
         pageDirect,
         highlighted,
         goToRef,
+        activeTag,
+        activeGroup,
+        inActiveGroup,
+        groupPages,
         linkPicker,
         candidatesFor,
         openLinkPicker,

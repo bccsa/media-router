@@ -139,6 +139,14 @@ describe('useGraphSync cross-reference tags', () => {
         });
     });
 
+    it("marks the open cross-reference's tags on the page", async () => {
+        const { nodes, crossRefs } = setup();
+        expect(nodeOf(nodes, 'out:a:out').data.grouped).toBe(false);
+        crossRefs!.activeTag.value = 'out:a:out';
+        await nextTick();
+        expect(nodeOf(nodes, 'out:a:out').data.grouped).toBe(true);
+    });
+
     it('moves undragged tags with a dragged module inside Vue Flow, and saves dragged tags', async () => {
         const { nodes, onNodeDragStart, onNodeDrag, onNodeDragStop, engine } = setup();
         const tagBefore = nodeOf(nodes, 'out:a:out');
@@ -156,7 +164,7 @@ describe('useGraphSync cross-reference tags', () => {
         expect(nodeOf(nodes, 'out:a:out')).toBe(tagBefore);
         onNodeDragStop({ node: a });
         expect(m.positions).toHaveBeenCalledWith('eng-1', [{ id: 'a', x: 100, y: 50 }]);
-        expect(nodeOf(nodes, 'out:a:out').data.ref.label).toBe('Main');
+        expect(nodeOf(nodes, 'out:a:out').data.ref.label).toBe('#1 Main');
 
         const tag = { id: 'out:a:out', type: 'xref', position: { x: 600.4, y: 80 } } as Node;
         onNodeDragStart({ node: tag });

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /**
- * The cross-reference tags' overlays (ADR-0030): the tag dropdown, the tag's
- * side panel, the link picker and the delete confirm. Mounted by
+ * The cross-reference tags' overlays (ADR-0030): the tag dropdown, the
+ * cross-reference's side panel, the link picker and the delete confirm. Mounted by
  * RoutingOverlays, which counts them in `isBlocked` (`xref.isOpen`).
  */
 import type { UnwrapNestedRefs } from 'vue';
@@ -31,6 +31,7 @@ defineProps<{
     <XrefSettingsPanel
         v-if="xref.panelRef"
         :ref-node="xref.panelRef"
+        :group="xref.panelGroup"
         :page-names="xref.pageNames"
         :module-names="xref.moduleNames"
         :port-labels="xref.portLabels"
@@ -39,6 +40,8 @@ defineProps<{
         @rename="xref.renameRef"
         @goto="xref.goToRef"
         @unlink="xref.unlink"
+        @channel-map="xref.channelMap"
+        @edit-label="xref.editLabel"
         @select-module="xref.selectModule"
     />
 

@@ -9,6 +9,7 @@ function sameData(a: XrefNodeData, b: XrefNodeData): boolean {
     return (
         a.dimmed === b.dimmed &&
         a.highlighted === b.highlighted &&
+        a.grouped === b.grouped &&
         JSON.stringify(a.ref) === JSON.stringify(b.ref)
     );
 }
@@ -32,6 +33,7 @@ export function useXrefNodes(
     activeDrags: Set<string>,
     isDimmed: (moduleId: string) => boolean,
     highlighted: () => string | null,
+    inOpenGroup: (key: string) => boolean = () => false,
 ) {
     const { findNode, onNodesChange, onNodesInitialized, updateNode } = useVueFlow();
     // Replaced whole (a drag only moves positions in place): no deep reactivity over the nodes.
@@ -52,6 +54,7 @@ export function useXrefNodes(
                 ref: tag,
                 dimmed: isDimmed(tag.moduleId),
                 highlighted: highlighted() === tag.key,
+                grouped: inOpenGroup(tag.key),
             };
             const old = prev.get(tag.key);
             if (
@@ -80,12 +83,12 @@ export function useXrefNodes(
         }
     }
 
-    // The tags, their modules' stored places, focus dimming and the jump glow.
+    // The tags, their modules' stored places, focus dimming, the open group and the jump glow.
     const placeDeps = () =>
         refs()
             .map((t) => {
                 const p = engine.value?.modules[t.moduleId]?.position;
-                return `${t.key}@${p?.x},${p?.y}:${isDimmed(t.moduleId)}`;
+                return `${t.key}@${p?.x},${p?.y}:${isDimmed(t.moduleId)}:${inOpenGroup(t.key)}`;
             })
             .join(';') + `|${highlighted()}`;
     watch([refs, placeDeps], rebuild, { immediate: true });

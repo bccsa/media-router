@@ -4,19 +4,21 @@ import type { ConnectionState, ModuleState, PortInfo } from '@/stores/engines';
 import {
     STUB_EDGE_PREFIX,
     type DerivedRefs,
+    type RefGroup,
     type RefLink,
     type RefNode,
     type StubEdge,
 } from './crossRefTypes';
 import { edgeColor, IDLE_EDGE_COLOR } from './edgeStyle';
+import { groupRefs } from './xrefGroups';
 
 // shared-types is CJS: named imports break under Vite's interop (see stores/engines.ts).
 const { DEFAULT_PAGE_NAME, refKey } = shared;
 
 // Pages and cross-reference tags of the routing editor (ADR-0030). Tags are
 // derived here from the connections; `editor.refs` only adds number, name and
-// dragged position. Ports on other pages to link to: crossRefCandidates.ts;
-// module moves: crossRefMoves.ts; the op lists: pageOps.ts.
+// dragged position. Linked tags are one cross-reference: xrefGroups.ts. Ports
+// to link to: crossRefCandidates.ts; moves: crossRefMoves.ts; ops: pageOps.ts.
 
 /**
  * Id of the one implicit "Page 1" of a layout with no pages. Materialising
@@ -60,9 +62,10 @@ export function pageOf(editor: EditorLayout | undefined, moduleId: string): stri
     return pageResolver(editor)(moduleId);
 }
 
-/** A numbered tag's face: its name, else `#n`, else '…' while the manager numbers it. */
+/** A cross-reference's face: '#n name', '#n', else its name or '…' while the manager numbers it. */
 export function refLabel(name: string | undefined, n: number | undefined): string {
-    return name || (n !== undefined ? `#${n}` : '…');
+    if (n === undefined) return name || '…';
+    return name ? `#${n} ${name}` : `#${n}`;
 }
 
 function portOf(mod: ModuleState, portId: string): PortInfo | undefined {
@@ -94,7 +97,7 @@ export function deriveRefs(
     pageNames: Record<string, string>,
 ): DerivedRefs {
     const pageFor = pageResolver(editor);
-    const derived: DerivedRefs = { directConnectionIds: [], links: [], refs: {} };
+    const derived: DerivedRefs = { directConnectionIds: [], links: [], refs: {}, groups: {} };
     const drafts = new Map<string, Draft>();
     const draft = (key: string, d: Omit<Draft, 'links'>, link: RefLink) => {
         const entry = drafts.get(key) ?? { ...d, links: [] };
@@ -138,7 +141,12 @@ export function deriveRefs(
         draft(link.inKey, { kind: 'in', ...inEnd, port: sinkPort }, link);
     }
 
-    for (const [key, d] of drafts) derived.refs[key] = finish(key, d, modules, editor, pageNames);
+    const { groups, groupOf } = groupRefs(derived.links, editor);
+    derived.groups = groups;
+    for (const [key, d] of drafts) {
+        const group = groups[groupOf[key]] as RefGroup | undefined;
+        derived.refs[key] = finish(key, d, modules, group, editor, pageNames);
+    }
     return derived;
 }
 
@@ -146,6 +154,7 @@ function finish(
     key: string,
     d: Draft,
     modules: Record<string, ModuleState>,
+    group: RefGroup | undefined,
     editor: EditorLayout | undefined,
     pageNames: Record<string, string>,
 ): RefNode {
@@ -157,21 +166,18 @@ function finish(
               .map((l) => portOf(modules[l.sourceModuleId], l.sourcePortId)?.streamType)
               .find((t) => !!t);
     const streamType = feed || null;
-    const readOnly = d.links.every((l) => l.readOnly);
-    const stored =
-        !readOnly && editor && Object.hasOwn(editor.refs, key) ? editor.refs[key] : undefined;
+    // A tag with a link that is not read-only is in a cross-reference; only those have records.
+    const readOnly = !group;
+    const pos =
+        group && editor && Object.hasOwn(editor.refs, key) ? editor.refs[key].pos : undefined;
     const pcm = streamType === PCM || d.port?.streamType === PCM;
-    // The tags at the other end, by key, with their pages.
-    const far = new Map(
-        d.links.map((l): [string, string] =>
-            out ? [l.inKey, l.sinkPage] : [l.outKey, l.sourcePage],
-        ),
-    );
+    // The pages its own links go to.
+    const far = [...new Set(d.links.map((l) => (out ? l.sinkPage : l.sourcePage)))];
     const arrow = out ? '→' : '←';
     const hint =
-        far.size === 1
-            ? `${arrow} ${pageNames[[...far.values()][0]] ?? DEFAULT_PAGE_NAME}`
-            : `${arrow} ${far.size} refs`;
+        far.length === 1
+            ? `${arrow} ${pageNames[far[0]] ?? DEFAULT_PAGE_NAME}`
+            : `${arrow} ${far.length} pages`;
     return {
         key,
         kind: d.kind,
@@ -181,11 +187,12 @@ function finish(
         streamType,
         color: readOnly ? IDLE_EDGE_COLOR : edgeColor(streamType),
         readOnly,
-        n: stored?.n,
-        name: stored?.name || undefined,
-        label: readOnly ? (pcm ? 'PCM' : '?') : refLabel(stored?.name, stored?.n),
+        group: group?.id,
+        n: group?.n,
+        name: group?.name,
+        label: group ? refLabel(group.name, group.n) : pcm ? 'PCM' : '?',
         hint,
-        pos: stored?.pos,
+        pos,
         capacity: d.port?.maxConnections ?? -1,
         links: d.links,
         wireLabel: wireLabelOf(d.links),
@@ -226,13 +233,6 @@ export function directOnPage(
     const direct = new Set(derived.directConnectionIds);
     const pageFor = pageResolver(editor);
     return connections.filter((c) => direct.has(c.id) && pageFor(c.sourceModuleId) === page);
-}
-
-/** Tags, engine-wide, still waiting for their number (no stored record; read-only ones never get one). */
-export function missingRefKeys(derived: DerivedRefs): string[] {
-    return Object.values(derived.refs)
-        .filter((r) => !r.readOnly && r.n === undefined)
-        .map((r) => r.key);
 }
 
 /**

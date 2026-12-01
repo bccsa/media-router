@@ -26,7 +26,11 @@ export interface RefLink {
     label?: string;
 }
 
-/** A tag on a page. One per (kind, module, port) that has at least one tag link. */
+/**
+ * A tag on a page. One per (kind, module, port) that has at least one tag link.
+ * Tags joined by links, however many, are one cross-reference (RefGroup): each
+ * shows its number and name.
+ */
 export interface RefNode {
     key: string;
     kind: RefKind;
@@ -39,12 +43,15 @@ export interface RefNode {
     /** Resolved fill colour (STREAM_TYPE_COLORS; grey when read-only). */
     color: string;
     readOnly: boolean;
-    /** Stored number; absent until the manager has assigned it (and always absent for read-only tags). */
+    /** Its cross-reference (RefGroup id); absent for a read-only tag, which joins none. */
+    group?: string;
+    /** The cross-reference's number; absent until the manager assigns one (always for read-only tags). */
     n?: number;
+    /** The cross-reference's name. */
     name?: string;
-    /** name || `#n` || '…' while the number is pending || 'PCM' for a read-only PipeWire tag. */
+    /** '#n name', '#n', '…' while the number is pending, 'PCM' / '?' for a read-only tag. */
     label: string;
-    /** '→ <page name>' / '→ 3 refs' (output), '← <page name>' / '← 3 refs' (input). */
+    /** Where its own links go: '→ <page name>' / '→ 2 pages' (output), '← …' (input). */
     hint: string;
     /** Stored dragged position; absent = placed beside its port. */
     pos?: { x: number; y: number };
@@ -56,6 +63,26 @@ export interface RefNode {
     wireLabel?: string;
 }
 
+/**
+ * One cross-reference: the tags joined by links, transitively (xrefGroups.ts).
+ * Its number is the lowest stored among them, so the oldest; its name is the
+ * one stored with that number, else the next-oldest stored name.
+ */
+export interface RefGroup {
+    /** Its smallest tag key: the one numbered when none is yet. */
+    id: string;
+    /** Its tags' keys, sorted. */
+    keys: string[];
+    /** Its links, each once. */
+    links: RefLink[];
+    n?: number;
+    name?: string;
+    /** The tag whose record holds `n`: a rename writes there. */
+    anchor?: string;
+    /** Tags whose records hold a name. */
+    named: string[];
+}
+
 /** Everything drawn for one engine, all pages. Filter per page with the helpers in crossRefs.ts. */
 export interface DerivedRefs {
     /** Connections drawn as ordinary wires (both ends on one page, not tagged). */
@@ -64,6 +91,8 @@ export interface DerivedRefs {
     links: RefLink[];
     /** Every tag, keyed by ref key. */
     refs: Record<string, RefNode>;
+    /** Every cross-reference, keyed by RefGroup id. */
+    groups: Record<string, RefGroup>;
 }
 
 /** The short edge between a module port and its tag (one per tag), id `ref:<key>`. */
@@ -92,7 +121,10 @@ export const XREF_HANDLE_ID = 'tag';
 export interface XrefNodeData {
     ref: RefNode;
     dimmed?: boolean;
+    /** Reached through a jump: glows briefly. */
     highlighted?: boolean;
+    /** Of the cross-reference whose dropdown or panel is open. */
+    grouped?: boolean;
 }
 
 /** XrefNode emits: `open` (tap/click → dropdown at the pointer), `settings` (double-click → side panel). */
@@ -141,6 +173,8 @@ export interface PageTabsProps {
     /** Sorted by order. */
     pages: PageTab[];
     currentId: string;
+    /** Pages holding other tags of the open cross-reference: their tabs are marked. */
+    marked?: string[];
 }
 export interface PageTabsEmits {
     select: [id: string];
@@ -153,8 +187,10 @@ export interface PageTabsEmits {
 }
 
 export interface XrefSettingsPanelProps {
-    /** Not `ref`: that name is reserved in Vue templates. */
+    /** The tag opened. Not `ref`: that name is reserved in Vue templates. */
     refNode: RefNode;
+    /** Its cross-reference; absent for a read-only tag. */
+    group?: RefGroup;
     pageNames: Record<string, string>;
     moduleNames: Record<string, string>;
 }
@@ -164,5 +200,7 @@ export interface XrefSettingsPanelEmits {
     rename: [key: string, name: string | null];
     goto: [key: string];
     unlink: [connectionId: string];
+    channelMap: [connectionId: string];
+    editLabel: [connectionId: string];
     selectModule: [moduleId: string];
 }

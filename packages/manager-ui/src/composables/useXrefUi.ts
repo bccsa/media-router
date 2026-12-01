@@ -20,8 +20,10 @@ export interface XrefUiHooks {
 /**
  * The cross-reference tags' own UI (ADR-0030): the dropdown a tap opens
  * (XrefNode `open`, or a click on the tag's stub) and the side panel
- * (double-click, or "Settings…"). The link picker and the unlink confirm
- * come from useCrossRefs and are shown by the same overlay (XrefOverlays.vue).
+ * (double-click, or "Settings…") of the whole cross-reference. While either is
+ * open its cross-reference is the open one (useCrossRefs `activeTag`). The
+ * link picker and the unlink confirm come from useCrossRefs and are shown by
+ * the same overlay (XrefOverlays.vue).
  */
 export function useXrefUi(
     engine: ComputedRef<EngineState | undefined>,
@@ -106,6 +108,16 @@ export function useXrefUi(
     }
 
     const panelRef = computed(() => (xrefPanel.value ? refs.value[xrefPanel.value] : undefined));
+    const panelGroup = computed(() => {
+        const id = panelRef.value?.group;
+        return id ? crossRefs.derived.value.groups[id] : undefined;
+    });
+    // The panel's tag, else the dropdown's: its cross-reference glows and its tabs are marked.
+    watch(
+        () => xrefPanel.value ?? tagMenu.value?.key ?? null,
+        (key) => (crossRefs.activeTag.value = key),
+        { immediate: true },
+    );
     // The tag went away (unlinked, its module moved back): its panel closes.
     watch(
         () => !!xrefPanel.value && !panelRef.value,
@@ -133,6 +145,8 @@ export function useXrefUi(
         tagMenuItems,
         xrefPanel,
         panelRef,
+        panelGroup,
+        groupPages: crossRefs.groupPages,
         refs,
         pageNames: crossRefs.pageNames,
         moduleNames,
@@ -148,6 +162,8 @@ export function useXrefUi(
         renameRef: crossRefs.renameRef,
         goToRef: crossRefs.goToRef,
         unlink: crossRefs.unlink,
+        channelMap: hooks.channelMap,
+        editLabel: hooks.editLabel,
         pickLink: crossRefs.pickLink,
         confirmUnlink: crossRefs.confirmUnlink,
     };

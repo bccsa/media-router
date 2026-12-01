@@ -1,7 +1,8 @@
 import { watch, getCurrentInstance, onUnmounted, type ComputedRef } from 'vue';
 import type { EditorLayout } from '@media-router/shared-types';
 import { useSocketStore } from '@/stores/socket';
-import { missingRefKeys, stalePositionKeys } from '@/utils/crossRefs';
+import { stalePositionKeys } from '@/utils/crossRefs';
+import { missingRefKeys } from '@/utils/xrefGroups';
 import type { DerivedRefs } from '@/utils/crossRefTypes';
 
 /** Quiet time before the pass runs, so a burst of changes sends one write. */

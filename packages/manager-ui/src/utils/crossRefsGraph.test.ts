@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
-import { directOnPage, IMPLICIT_PAGE_ID, missingRefKeys, stalePositionKeys } from './crossRefs';
+import { directOnPage, IMPLICIT_PAGE_ID, stalePositionKeys } from './crossRefs';
+import { missingRefKeys } from './xrefGroups';
 import { IDLE_EDGE_COLOR } from './edgeStyle';
 import {
     conn,

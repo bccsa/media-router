@@ -1,13 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { emptyEditorLayout } from '@media-router/shared-types';
-import {
-    IMPLICIT_PAGE_ID,
-    missingRefKeys,
-    pageOf,
-    refsOnPage,
-    sortedPages,
-    stubsOnPage,
-} from './crossRefs';
+import { IMPLICIT_PAGE_ID, pageOf, refsOnPage, sortedPages, stubsOnPage } from './crossRefs';
+import { missingRefKeys } from './xrefGroups';
 import {
     AMBER,
     conn,
@@ -58,13 +52,15 @@ describe('deriveRefs', () => {
             readOnly: false,
             capacity: -1,
         });
+        // The input tag is of the same cross-reference: same number, nothing to number.
         expect(d.refs['in:s3:in']).toMatchObject({
             kind: 'in',
             page: 'pg-b',
-            label: '…',
+            n: 4,
+            label: '#4',
             hint: '← Intake',
         });
-        expect(missingRefKeys(d)).toEqual(['in:s3:in']);
+        expect(missingRefKeys(d)).toEqual([]);
     });
 
     it('a second far module moved to another page joins the same tag (key and number)', () => {
@@ -76,9 +72,9 @@ describe('deriveRefs', () => {
         ]);
         expect(after.refs['out:src:out']).toMatchObject({
             n: 4,
-            label: 'Feed',
+            label: '#4 Feed',
             name: 'Feed',
-            hint: '→ 2 refs',
+            hint: '→ Output',
         });
         expect(after.refs['out:src:out'].links.map((l) => l.connectionId)).toEqual([
             'src-s2',
@@ -120,7 +116,7 @@ describe('deriveRefs', () => {
         expect(d.refs['in:mix:in']).toMatchObject({
             capacity: 8,
             color: CYAN,
-            hint: '← 2 refs',
+            hint: '← Output',
             page: 'pg-a',
         });
         expect(d.refs['in:mix:in'].links).toHaveLength(2);

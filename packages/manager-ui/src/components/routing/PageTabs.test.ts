@@ -61,6 +61,14 @@ describe('PageTabs', () => {
         expect(tabs(w)[1].classes()).toContain('border-accent');
     });
 
+    it('dots the tabs of the pages holding tags of the open cross-reference', async () => {
+        const w = mountTabs();
+        expect(w.find('[data-test="marked"]').exists()).toBe(false);
+        await w.setProps({ marked: ['pg-c'] });
+        const dotted = tabs(w).map((t) => t.find('[data-test="marked"]').exists());
+        expect(dotted).toEqual([false, false, true]);
+    });
+
     it('selects another page and adds one', async () => {
         const w = mountTabs();
         await tabs(w)[0].trigger('click');

@@ -52,6 +52,7 @@ export function useGraphSync(
         activeDrags,
         (moduleId) => isEdgeDimmed(moduleId, moduleId),
         () => crossRefs?.highlighted.value ?? null,
+        (key) => crossRefs?.inActiveGroup(key) ?? false,
     );
     const nodes = computed<Node[]>(() => {
         const mods = modules.nodes.value as Node[];

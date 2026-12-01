@@ -33,10 +33,20 @@ what a user set, and the number, is stored. Decided with the user on
 - **Never reset on read.** A stored value is read with
   `parseStoredEditorLayout`: unknown keys stripped, each invalid entry dropped
   on its own and logged, so version skew can't wipe a layout.
+- **Linked tags are one cross-reference** (`xrefGroups.ts`, decided with the
+  user on 2026-11-30): tags joined by links, however many outputs and inputs,
+  transitively, show one number and one name. Nothing is stored per
+  cross-reference: it shows the lowest number among its tags' records (the
+  oldest), and the name stored with it, else the next-oldest stored name. A
+  merge so keeps the older number (and the name either side had); a split
+  gives the other part its own back. A rename writes the record holding the
+  number and clears the other names. Numbers stay unique but not consecutive.
+  Channel maps and labels stay per wire.
 - **Each open editor keeps the tag records in step** (`useRefRecords.ts`): a
-  tag with no number gets its record added (the manager numbers it), and a
-  record whose tag is no longer drawn loses its dragged place, so a tag that
-  comes back sits beside its port; its number and name stay.
+  cross-reference with no number gets a record added for its smallest tag key
+  (the same in every browser; the manager numbers it), and a record whose tag
+  is no longer drawn loses its dragged place, so a tag that comes back sits
+  beside its port; its number and name stay.
 
 ## Why
 

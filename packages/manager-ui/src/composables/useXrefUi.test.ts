@@ -27,12 +27,22 @@ const tag = (key: string, kind: 'out' | 'in', moduleId: string, page: string): R
     streamType: 'audio/302m',
     color: '#06b6d4',
     readOnly: false,
-    n: kind === 'out' ? 1 : 2,
-    label: kind === 'out' ? '#1' : '#2',
+    group: 'in:dec:in',
+    n: 1,
+    label: '#1',
     hint: '→ Outputs',
     capacity: -1,
     links: [link],
 });
+
+const group = {
+    id: 'in:dec:in',
+    keys: ['in:dec:in', 'out:enc:out'],
+    links: [link],
+    n: 1,
+    anchor: 'in:dec:in',
+    named: [],
+};
 
 function setup(candidates = 1) {
     const refs = ref<Record<string, RefNode>>({
@@ -40,7 +50,14 @@ function setup(candidates = 1) {
         'in:dec:in': tag('in:dec:in', 'in', 'dec', 'pg-2'),
     });
     const crossRefs = {
-        derived: computed(() => ({ directConnectionIds: [], links: [link], refs: refs.value })),
+        derived: computed(() => ({
+            directConnectionIds: [],
+            links: [link],
+            refs: refs.value,
+            groups: { 'in:dec:in': group },
+        })),
+        activeTag: ref<string | null>(null),
+        groupPages: computed(() => ['pg-2']),
         pageNames: computed(() => ({ 'pg-1': 'Page 1', 'pg-2': 'Outputs' })),
         candidatesFor: vi.fn(() => Array.from({ length: candidates })),
         linkPicker: ref(null),
@@ -87,7 +104,7 @@ describe('useXrefUi', () => {
         expect(ui.tagMenu.value).toEqual({ x: 50, y: 60, key: 'out:enc:out' });
         const items = ui.tagMenuItems.value.filter((i) => !i.divider);
         expect(items[0]).toMatchObject({
-            label: '#2 · Outputs · Decoder/In',
+            label: 'Outputs · Decoder/In',
             action: 'goto:in:dec:in',
         });
         expect(items.map((i) => i.action)).toEqual([
@@ -146,6 +163,21 @@ describe('useXrefUi', () => {
         refs.value = rest;
         await nextTick();
         expect(ui.xrefPanel.value).toBeNull();
+    });
+
+    it('the open dropdown or panel makes its cross-reference the open one; the panel gets it', async () => {
+        const { ui, crossRefs } = setup();
+        ui.openTagMenu('out:enc:out', 0, 0);
+        await nextTick();
+        expect(crossRefs.activeTag.value).toBe('out:enc:out');
+        ui.openPanel('in:dec:in');
+        await nextTick();
+        expect(crossRefs.activeTag.value).toBe('in:dec:in');
+        expect(ui.panelGroup.value).toMatchObject({ id: 'in:dec:in', n: 1 });
+        expect(ui.groupPages.value).toEqual(['pg-2']);
+        ui.xrefPanel.value = null;
+        await nextTick();
+        expect(crossRefs.activeTag.value).toBeNull();
     });
 
     it("the panel's module link closes the panel and shows the module", () => {
