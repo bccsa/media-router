@@ -22,7 +22,10 @@ testing/decodeAsrcChains.test.ts). Here each runs with its bus sources reading a
     into files: `asrc` passes a house-rate decode untouched, and each rendition's PES PTS meet S40
     (the first AU exact, Opus 0 ticks, AAC a tick under its ladder at most, 302M at its PCM's
     stamps); AAC encodes at house rate (AAC out AU for AU), at +40 ppm (`asrc` engages, V5's
-    1 ms) and at 44.1 kHz (`asrc` converts to the 48 kHz Opus takes).
+    1 ms) and at 44.1 kHz (`asrc` converts to the 48 kHz Opus takes);
+  - #876: the transcoder's 302M rendition, and audio-processing's output from one programme source,
+    of a feed on its own clock into a mixer input's decode branch: stamped by sample count, so the
+    mixer input never engages.
 
 Not shipped.
 """
@@ -492,22 +495,27 @@ def atx_egress_checks(key, r, first_pts):
     atx_302m_check(key, r)
 
 
-def atx_302m_check(key, r):
-    """The 302M rendition on its sample count, run by run."""
+def atx_302m_check(key, r, eos_queue_ns=500 * MS):
+    """The 302M rendition on its sample count, run by run. `eos_queue_ns`: what the leaf queue before
+    the encoder may still hold at EOS (the transcoder's 500 ms, `flush-on-eos=true`), lost from the tail."""
     pcm = r["egress"].get("pcm", [])
-    # avenc_s302m perfect-timestamp=true tolerance=2000000 (#876's follow-up; without it the encoder
-    # re-syncs to each input stamp past half a sample, a source's rate passed by asrc included): each
-    # AU at its run's first stamp plus its sample count, a run starting at a DISCONT or a stamp 2 ms off.
-    lab, d, runs, t0, n, k0 = r["labels"], collections.Counter(), 0, None, 0, 0
+    # avenc_s302m perfect-timestamp=true tolerance=2000000 (#876's follow-up): each AU at its run's first
+    # stamp plus its sample count, placed from the first AU, so a loss past the first AU moves the rest.
+    # A head loss on one run is caught by the callers' first-AU check or a second run.
+    lab, d, runs, t0, n = r["labels"], collections.Counter(), 0, None, 0
     for k in range(min(len(pcm), len(lab))):
         pts, frames, disc = lab[k]
         if t0 is None or disc or abs(pts - (t0 + n * S // 48000)) > 2 * MS:
-            t0, n, k0, runs = pts, 0, k, runs + 1
-        d[pcm[k] - pcm[k0] - (_ticks(t0 + n * S // 48000) - _ticks(t0))] += 1
+            t0, n, runs = pts, 0, runs + 1
+        d[pcm[k] - pcm[0] - (_ticks(t0 + n * S // 48000) - _ticks(lab[0][0]))] += 1
         n += frames
-    check(f"{key}: 302M, one AU per PCM buffer ({len(pcm)} for {len(lab)}), each within one tick of its run's first "
-          f"stamp plus its sample count ({dict(d)}; {runs} run(s): a DISCONT or a stamp 2 ms off the count starts one)",
-          len(pcm) > 50 and len(pcm) >= len(lab) - 1 and set(d) <= {-1, 0, 1})
+    rate = r["asrc_out"].get_value("rate") if r.get("asrc_out") else 48000
+    tail = sum(f for _, f, _ in lab[len(pcm):]) * S // rate
+    longest = max((f for _, f, _ in lab), default=0) * S // rate
+    check(f"{key}: 302M, one AU per PCM buffer ({len(pcm)} for {len(lab)}; the tail short by {tail / MS:.1f} ms, at "
+          f"most {eos_queue_ns / MS:.0f} ms and a buffer), each within one tick of its run's first stamp plus its "
+          f"sample count ({dict(d)}; {runs} run(s): a DISCONT or a stamp 2 ms off the count starts one)",
+          len(pcm) > 50 and len(pcm) <= len(lab) and tail <= eos_queue_ns + longest and set(d) <= {-1, 0, 1})
 
 
 _ENCODERS = ("opusenc", "avenc_aac", "avenc_s302m", "mpegtsmux", "opusdec", "avdec_aac", "mpg123audiodec",
@@ -662,6 +670,76 @@ else:
             else:
                 check(f"{_leaf}: the mixer input engages on the rate asrc passes ({_me}; the transcoder {_tx}), "
                       f"why the leaf stamps by sample count", _m["eos"] and bool(_me))
+
+    # PR #878's review M1: Audio Processing with one programme source and no key feeds its encoder from
+    # the direct branch's decode mrasrc, as the transcoder did; its 302M leaf counts too. The same feed
+    # shape as 302M (a remote station's on its own clock), its output into the same mixer input.
+    def _encode302m(name, secs):
+        path = os.path.join(_tmp, name)
+        p = Gst.parse_launch(f"audiotestsrc num-buffers={secs * 100} samplesperbuffer=480 wave=sine freq=1000 ! "
+                             f"audio/x-raw,format=S16LE,rate=48000,channels=2 ! avenc_s302m strict=experimental ! "
+                             f"mpegtsmux ! filesink location={path}")
+        p.set_state(Gst.State.PLAYING)
+        p.get_bus().timed_pop_filtered(60 * Gst.SECOND, Gst.MessageType.EOS | Gst.MessageType.ERROR)
+        p.set_state(Gst.State.NULL)
+        return path
+
+    def _aproc_run(desc, path):
+        """The Audio Processing string on `path`, its bus egress a file, to EOS: its decode mrasrc's
+        events and labels, and its 302M PES PTS."""
+        out = os.path.join(_tmp, "aproc-out.ts")
+        p = Gst.parse_launch(re.sub(r"tee name=busout_\d+ allow-not-linked=true", f"filesink location={out}",
+                                    on_file(desc, path)))
+        asrc = p.get_by_name("progmix_asrc0")
+        labels = _Labels(asrc.get_static_pad("src"))
+        events, errors, eos = run(p, secs=120)
+        r = {"events": [(n, e) for n, e in events if n == "progmix_asrc0"], "errors": errors, "eos": eos,
+             "labels": labels.bufs, "asrc_out": _caps_of(asrc.get_static_pad("src")), "file": out}
+        p.set_state(Gst.State.NULL)
+        r["egress"] = {"pcm": _dump_pts(out)[1]} if eos else {}
+        return r
+
+    _long = os.path.join(_tmp, "aproc-28.ts")
+    _resp = subprocess.run([_GEN, "--respace", "28", "-i", _encode302m("aproc-raw.ts", 150), "-o", _long],
+                           capture_output=True, text=True)
+    _apid = _dump_pts(_long)[0] if _resp.returncode == 0 else None
+    _mid = _pid_packets(_long, _apid) // 2 if _apid else 0
+    _cut = os.path.join(_tmp, "aproc-28-cut.ts")
+    _drop = subprocess.run([_GEN, "--drop", ",".join(f"{_apid}@{_mid + i}" for i in range(7)), "-i", _long,
+                            "-o", _cut], capture_output=True, text=True) if _apid else _resp
+    print("\n--- audio-processing into a mixer input: 150 s of 302M +28 ppm, 7 TS packets lost at 75 s ---")
+    if _branch is None or _resp.returncode != 0 or _drop.returncode != 0:
+        check(f"the mixer arm's decode branch ({_branch is not None}), fixture_gen --respace 28 and --drop "
+              f"({_resp.returncode}, {_drop.returncode}: {(_resp.stderr + _drop.stderr).strip()[:80]})", False)
+    else:
+        _src = rebased(_cut, _tmp, "aproc-28-in.ts")
+        check("audio-processing, one programme source, every stage off: the direct branch's decode mrasrc into "
+              "the encoder, no aggregator, the encoder counting",
+              " ! mrasrc name=progmix_asrc0 bypass-below-ppm=0.5 out-rate=48000 ! " in PIPELINES["aproc"]
+              and not re.search(r"\b(audiomixer|audiointerleave)\b", PIPELINES["aproc"])
+              and " avenc_s302m strict=experimental perfect-timestamp=true tolerance=2000000 ! " in PIPELINES["aproc"])
+        for _leaf, _count in (("stamped by sample count", True), ("the stamps followed (the leaf before)", False)):
+            _desc = PIPELINES["aproc"]
+            if not _count:
+                _desc = _desc.replace(" perfect-timestamp=true tolerance=2000000", "")
+            _r = _aproc_run(_desc, _src)
+            _tx = [(round((e["house-ns"] - _r["labels"][0][0]) / S, 1), e["reason"]) for e in _engaged(_r)] \
+                if _r.get("labels") else []
+            _m = _mix_input(_r["file"]) if _r["eos"] else {"events": [], "errors": ["no output"], "eos": False,
+                                                            "asrc": {}, "in": [], "out": []}
+            _me = [(e["reason"], e.get("source-ppb")) for _, e in _m["events"] if e["kind"] == "engaged"]
+            if _count:
+                check(f"audio-processing, {_leaf}: its decode mrasrc engages on the source's rate ({_tx}); the mixer "
+                      f"input never engages ({_me}): mode {_m['asrc'].get('mode')}, every buffer passed unchanged "
+                      f"({len(_m['out'])} of {len(_m['in'])}), no error ({(_r['errors'] + _m['errors'])[:1]})",
+                      _r["eos"] and _m["eos"] and not _r["errors"] and not _m["errors"] and len(_tx) >= 1
+                      and not _me and _m["asrc"].get("mode") == "bypass" and len(_m["in"]) > 10000
+                      and _m["out"] == _m["in"])
+                # No leaf queue flushed at EOS on this path: at most the last buffer may lack its AU.
+                atx_302m_check("audio-processing, +28 ppm, a loss", _r, eos_queue_ns=0)
+            else:
+                check(f"audio-processing, {_leaf}: the mixer input engages on the rate its mrasrc passes ({_me}; "
+                      f"audio-processing {_tx}), why the encoder counts", _m["eos"] and bool(_me))
 
     print("\n--- audio-transcoder, atx_aac: an 8 s AAC encode at 44.1 kHz ---")
     _src = rebased(_encode("aac441-raw.ts", 8, 44100), _tmp, "aac441.ts")

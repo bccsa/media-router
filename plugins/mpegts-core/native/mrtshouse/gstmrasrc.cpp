@@ -1772,8 +1772,8 @@ static void gst_mrasrc_class_init(GstMrAsrcClass* klass) {
                             "clock measures within this many ppm of house time and its phase "
                             "within 1 ms, resampled to house rate from the buffer that crosses "
                             "either until a DISCONT, a GAP or a step back of the PTS, or (at equal "
-                            "rates, no device-sink, engaged 2 ppm or more off) until it measures on "
-                            "house rate again for 60 s; "
+                            "rates, no device-sink, engaged 2 ppm or more off or before its rate was "
+                            "measured) until it measures on house rate again for 60 s; "
                             "a PTS hole is lost time. 0: capture mode, or with device-sink the device term "
                             "alone. Applies at the next start or caps change.",
                             0.0, BYPASS_MAX_PPM, 0.0, at_start));

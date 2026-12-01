@@ -105,6 +105,33 @@ describe('buildProcessingPipeline', () => {
         expect(result.pipeline).not.toContain('identity');
     });
 
+    it('the encoder counts its stamps only where the direct branch feeds it (#876)', () => {
+        // The direct branch's decode mrasrc passes a source's rate in its PTS; a mixer or the
+        // interleave stamps by sample count already.
+        const counted = ' perfect-timestamp=true tolerance=2000000';
+        const two = buildProcessingPipeline({
+            programSources: [mkSource(0), mkSource(1)],
+            sidechainSources: [],
+            outputPort: 40200,
+            config: {},
+            stages: stages(),
+        })!;
+        const ducker = build({ dynMode: 'ducker', duckerKey: true }, {}, [mkSource(1)])!;
+        const keyed = build(
+            { dynElement: SC_GATE_EL, dynMode: 'gate', keyedGate: true },
+            { gateKey: 'sidechain' },
+            [mkSource(1)],
+        )!;
+        // A key wired but unused keeps the direct branch.
+        const unkeyed = build({ dynElement: GATE_EL, dynMode: 'gate' }, {}, [mkSource(1)])!;
+        expect(build()!.pipeline).toContain(`avenc_s302m strict=experimental${counted} !`);
+        expect(unkeyed.pipeline).toContain(`avenc_s302m strict=experimental${counted} !`);
+        for (const r of [two, ducker, keyed]) {
+            expect(r.pipeline).toContain('avenc_s302m strict=experimental !');
+            expect(r.pipeline).not.toContain(counted);
+        }
+    });
+
     it('builds the full stage order: hpf → eq → dynamics → limiter → VU', () => {
         const result = build(
             {

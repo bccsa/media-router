@@ -15,7 +15,8 @@ Draft: Phase 5 is being built. Lines are added as its parts land.
   CPU on a busy box.
 - **The transcoder's PCM output** now timestamps by sample count, as its Opus
   and AAC outputs do, so the mixer input no longer sees the feed's clock and
-  stays on "none (house rate)".
+  stays on "none (house rate)". So does Audio Processing's output when one
+  source feeds its Program input and nothing keys it.
 - **As a backstop**, an input that starts resampling audio that is on house rate
   returns to "none (house rate)" after about a minute of measuring it, and the
   log says "Input …: source clock back on house rate: passing unchanged". At that

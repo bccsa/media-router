@@ -723,7 +723,9 @@ describe('build302mEncodeBranch', () => {
         );
         // Off by default: every other caller's string is unchanged.
         expect(build302mEncodeBranch()).not.toContain('perfect-timestamp');
-        expect(build302mEncodeBranch({ asrc: true, countStamps: false })).not.toContain('perfect-timestamp');
+        expect(build302mEncodeBranch({ asrc: true, countStamps: false })).not.toContain(
+            'perfect-timestamp',
+        );
     });
 
     it('a PCM capture resamples once, in mrasrc, and ends in its restamp (WI-P1-11)', () => {
