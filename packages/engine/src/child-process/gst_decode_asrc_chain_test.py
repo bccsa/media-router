@@ -492,22 +492,28 @@ def atx_egress_checks(key, r, first_pts):
     atx_302m_check(key, r)
 
 
-def atx_302m_check(key, r):
-    """The 302M rendition on its sample count, run by run."""
+def atx_302m_check(key, r, eos_queue_ns=500 * MS):
+    """The 302M rendition on its sample count, run by run. `eos_queue_ns`: what the leaf queue before
+    the encoder may still hold at EOS (the transcoder's 500 ms, `flush-on-eos=true`), lost from the tail."""
     pcm = r["egress"].get("pcm", [])
     # avenc_s302m perfect-timestamp=true tolerance=2000000 (#876's follow-up; without it the encoder
     # re-syncs to each input stamp past half a sample, a source's rate passed by asrc included): each
     # AU at its run's first stamp plus its sample count, a run starting at a DISCONT or a stamp 2 ms off.
-    lab, d, runs, t0, n, k0 = r["labels"], collections.Counter(), 0, None, 0, 0
+    # Each AU is placed from the first AU, so one missing anywhere but the tail moves every one after it.
+    lab, d, runs, t0, n = r["labels"], collections.Counter(), 0, None, 0
     for k in range(min(len(pcm), len(lab))):
         pts, frames, disc = lab[k]
         if t0 is None or disc or abs(pts - (t0 + n * S // 48000)) > 2 * MS:
-            t0, n, k0, runs = pts, 0, k, runs + 1
-        d[pcm[k] - pcm[k0] - (_ticks(t0 + n * S // 48000) - _ticks(t0))] += 1
+            t0, n, runs = pts, 0, runs + 1
+        d[pcm[k] - pcm[0] - (_ticks(t0 + n * S // 48000) - _ticks(lab[0][0]))] += 1
         n += frames
-    check(f"{key}: 302M, one AU per PCM buffer ({len(pcm)} for {len(lab)}), each within one tick of its run's first "
-          f"stamp plus its sample count ({dict(d)}; {runs} run(s): a DISCONT or a stamp 2 ms off the count starts one)",
-          len(pcm) > 50 and len(pcm) >= len(lab) - 1 and set(d) <= {-1, 0, 1})
+    rate = r["asrc_out"].get_value("rate") if r.get("asrc_out") else 48000
+    tail = sum(f for _, f, _ in lab[len(pcm):]) * S // rate
+    longest = max((f for _, f, _ in lab), default=0) * S // rate
+    check(f"{key}: 302M, one AU per PCM buffer ({len(pcm)} for {len(lab)}; the tail short by {tail / MS:.1f} ms, at "
+          f"most {eos_queue_ns / MS:.0f} ms and a buffer), each within one tick of its run's first stamp plus its "
+          f"sample count ({dict(d)}; {runs} run(s): a DISCONT or a stamp 2 ms off the count starts one)",
+          len(pcm) > 50 and len(pcm) <= len(lab) and tail <= eos_queue_ns + longest and set(d) <= {-1, 0, 1})
 
 
 _ENCODERS = ("opusenc", "avenc_aac", "avenc_s302m", "mpegtsmux", "opusdec", "avdec_aac", "mpg123audiodec",
