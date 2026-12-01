@@ -134,6 +134,20 @@ describe('XrefNode', () => {
         expect(plain.classes()).not.toContain('animate-pulse');
         expect(plain.attributes('style')).toContain('opacity: 1');
     });
+
+    it("glows steadily in its colour while its cross-reference is open; a jump's glow wins", () => {
+        const open = mountTag({ label: '#3 Program' }, { grouped: true });
+        expect(open.attributes('data-grouped')).toBe('true');
+        expect(open.classes()).not.toContain('animate-pulse');
+        // jsdom reports the colour as rgb().
+        expect(open.attributes('style')).toMatch(
+            /drop-shadow\(0 0 4px (#06b6d4|rgb\(6, 182, 212\))\)/,
+        );
+        expect(open.get('[data-test="label"]').text()).toBe('#3 Program');
+        const both = mountTag({}, { grouped: true, highlighted: true });
+        expect(both.attributes('style')).toContain('var(--accent)');
+        expect(mountTag().attributes('data-grouped')).toBeUndefined();
+    });
 });
 
 describe('XrefNode inside Vue Flow', () => {

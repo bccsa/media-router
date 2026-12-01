@@ -78,7 +78,8 @@ describe('buildXrefMenuItems', () => {
             'link',
             'settings',
         ]);
-        expect(items[0].label).toBe('#2 · Studio · SRT out/ts');
+        // No tag label: the far tag shows the same cross-reference.
+        expect(items[0].label).toBe('Studio · SRT out/ts');
         // Worded as a wire's menu words it.
         expect(items.find((i) => i.action === 'label:c1')?.label).toBe('Edit Label');
         expect(items.find((i) => i.action === 'unlink:c1')).toMatchObject({
@@ -87,14 +88,14 @@ describe('buildXrefMenuItems', () => {
         });
     });
 
-    it('names the far port by its label when given, and uses the far tag name', () => {
+    it('names the far port by its label when given', () => {
         const named = { ...far, name: 'To studio', label: 'To studio' };
         const out = tag();
         const items = buildXrefMenuItems(
             out,
             ctx([out, named], { portLabels: { [portLabelKey('srt', 'ts')]: 'TS In' } }),
         );
-        expect(items[0].label).toBe('To studio · Studio · SRT out/TS In');
+        expect(items[0].label).toBe('Studio · SRT out/TS In');
     });
 
     it('offers a channel map on audio links only', () => {
@@ -154,7 +155,7 @@ describe('buildXrefMenuItems', () => {
         const items = buildXrefMenuItems(input, ctx([input, tag()]));
         expect(items[0]).toMatchObject({
             action: 'goto:out:enc:ts',
-            label: '#1 · Ingest · Encoder/ts',
+            label: 'Ingest · Encoder/ts',
         });
     });
 
@@ -216,8 +217,8 @@ describe('counterpartOf / counterpartLabel', () => {
     });
 
     it('falls back to ids for unknown names', () => {
-        expect(
-            counterpartLabel({ kind: 'out' }, link(), { refs: {}, pageNames: {}, moduleNames: {} }),
-        ).toBe('srt/ts');
+        expect(counterpartLabel({ kind: 'out' }, link(), { pageNames: {}, moduleNames: {} })).toBe(
+            'srt/ts',
+        );
     });
 });

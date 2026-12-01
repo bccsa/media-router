@@ -37,6 +37,7 @@ function setup() {
     const derived = computed<DerivedRefs>(() => ({
         directConnectionIds: [],
         links: [],
+        groups: {},
         refs: Object.fromEntries(
             [
                 tag('in:dec:in', 'pg-2', { pos: { x: 500, y: 60 } }),

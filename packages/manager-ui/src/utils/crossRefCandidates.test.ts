@@ -119,7 +119,7 @@ describe('linkCandidates', () => {
             portId: 'out',
             direction: 'output',
         }).find((c) => c.moduleId === 'ret');
-        expect(ret?.existingRefLabel).toBe('Back feed');
+        expect(ret?.existingRefLabel).toBe('#7 Back feed');
     });
 
     it('from an input, lists outputs on other pages', () => {

@@ -2,7 +2,8 @@
 /**
  * The routing editor's page tabs (ADR-0030), a strip under the canvas: pick a
  * page, add one, rename it (double-click, or right-click / long-press →
- * Rename), reorder it (drag, or Move left/right) and delete it. Props in,
+ * Rename), reorder it (drag, or Move left/right) and delete it. A dot marks
+ * the pages holding tags of the open cross-reference. Props in,
  * emits out. Names are checked live with the rule the manager applies; ids
  * are never shown.
  */
@@ -187,6 +188,13 @@ watch(
                     @touchend.passive="longPress.onTouchEnd"
                     @touchmove.passive="longPress.onTouchMove"
                 >
+                    <span
+                        v-if="marked?.includes(tab.id)"
+                        data-test="marked"
+                        role="img"
+                        aria-label="Holds tags of the open cross-reference"
+                        class="w-1.5 h-1.5 rounded-full bg-accent"
+                    />
                     <span>{{ tab.name }}</span>
                     <span data-test="count" class="text-[10px] text-muted">{{
                         tab.moduleCount

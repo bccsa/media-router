@@ -166,7 +166,7 @@ describe('RoutingEditor cross-reference tags', () => {
         await tabs(w)[1].trigger('click');
         await flushPromises();
         expect(w.find('[data-kind="in"]').attributes('aria-label')).toBe(
-            'Input reference #5 ← Page 1',
+            'Input reference #4 ← Page 1',
         );
     });
 });

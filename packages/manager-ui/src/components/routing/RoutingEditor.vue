@@ -214,6 +214,7 @@ function dismissAll() {
         <PageTabs
             :pages="pageTabs"
             :current-id="currentPage"
+            :marked="xref.groupPages"
             @select="pages.selectPage"
             @add="pages.addPage"
             @rename="pages.renamePage"

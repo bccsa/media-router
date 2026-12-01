@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { computed, nextTick, ref } from 'vue';
 import { emptyEditorLayout, type EditorLayout } from '@media-router/shared-types';
-import type { DerivedRefs, RefNode } from '@/utils/crossRefTypes';
+import type { DerivedRefs, RefGroup, RefNode } from '@/utils/crossRefTypes';
 
 const m = vi.hoisted(() => ({ write: vi.fn(), toast: vi.fn() }));
 vi.mock('@/stores/socket', () => ({
@@ -14,11 +14,24 @@ import { REF_PASS_DELAY_MS, useRefRecords } from './useRefRecords';
 const tag = (key: string, extra: Partial<RefNode> = {}) =>
     ({ key, readOnly: false, links: [], ...extra }) as unknown as RefNode;
 
+/** Each tag its own cross-reference (read-only tags are in none). */
+const derivedOf = (tags: RefNode[]): Pick<DerivedRefs, 'refs' | 'groups'> => ({
+    refs: Object.fromEntries(tags.map((t) => [t.key, t])),
+    groups: Object.fromEntries(
+        tags
+            .filter((t) => !t.readOnly)
+            .map((t): [string, RefGroup] => [
+                t.key,
+                { id: t.key, keys: [t.key], links: [], n: t.n, named: [] },
+            ]),
+    ),
+});
+
 function setup(tags: RefNode[], stored: EditorLayout['refs'] = {}) {
     const state = ref<DerivedRefs>({
         directConnectionIds: [],
         links: [],
-        refs: Object.fromEntries(tags.map((t) => [t.key, t])),
+        ...derivedOf(tags),
     });
     const editor = ref<EditorLayout>({ ...emptyEditorLayout(), refs: stored });
     const engineId = ref('eng-1');
@@ -29,7 +42,7 @@ function setup(tags: RefNode[], stored: EditorLayout['refs'] = {}) {
     );
     /** Replace the tags (a new derivation, as deriveRefs makes). */
     const setTags = async (next: RefNode[]) => {
-        state.value = { ...state.value, refs: Object.fromEntries(next.map((t) => [t.key, t])) };
+        state.value = { ...state.value, ...derivedOf(next) };
         await nextTick();
     };
     return { numbering, setTags, engineId };

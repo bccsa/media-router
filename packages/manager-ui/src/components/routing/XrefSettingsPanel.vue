@@ -1,17 +1,20 @@
 <script setup lang="ts">
 /**
- * Side panel of one cross-reference tag (ADR-0030): its name, and what it is
- * bound to and linked with. Same shell as ModuleSettingsPanel, and its name is
- * edited the same way, in the header (empty shows the number again); props
- * in, emits out.
+ * Side panel of a cross-reference (ADR-0030), opened from any of its tags:
+ * its name, edited in the header as a module's is (empty shows the number
+ * again); the tag it was opened from; its outputs and inputs, each a jump to
+ * its tag; and its wires, each with its channel map, label and delete. Same
+ * shell as ModuleSettingsPanel; props in, emits out. A read-only tag is in no
+ * cross-reference: the panel says why and lists its own wires.
  */
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 // shared-types is CJS: a namespace import is the safe interop (see stores/engines.ts).
 import * as shared from '@media-router/shared-types';
 import MrButton from '@/components/common/MrButton.vue';
-import { counterpartLabel, counterpartOf, portLabelKey } from '@/utils/xrefMenuItems';
+import XrefEndList from './XrefEndList.vue';
+import { portLabelKey } from '@/utils/xrefMenuItems';
+import { xrefRows } from '@/utils/xrefPanelRows';
 import type {
-    RefLink,
     RefNode,
     XrefSettingsPanelEmits,
     XrefSettingsPanelProps,
@@ -23,7 +26,7 @@ const props = defineProps<
     XrefSettingsPanelProps & {
         /** `portLabelKey(moduleId, portId)` → port label; the port id when missing. */
         portLabels?: Record<string, string>;
-        /** Every tag, so a linked row shows the far tag's label. */
+        /** Every tag, so a wire knows its feed's type. */
         refs?: Record<string, RefNode>;
     }
 >();
@@ -36,18 +39,17 @@ onMounted(() => document.addEventListener('keydown', onKeydown));
 onUnmounted(() => document.removeEventListener('keydown', onKeydown));
 
 const tag = computed(() => props.refNode);
-const kindLabel = computed(() =>
-    tag.value.kind === 'out' ? 'Output reference' : 'Input reference',
-);
 const number = computed(() => {
     if (tag.value.n !== undefined) return `#${tag.value.n}`;
     return tag.value.readOnly ? 'None' : 'Assigning…';
 });
+const subtitle = computed(() => (tag.value.readOnly ? 'Read-only reference' : 'Cross-reference'));
 const boundPort = computed(() => {
     const { moduleId, portId } = tag.value;
     const port = props.portLabels?.[portLabelKey(moduleId, portId)] ?? portId;
     return `${props.moduleNames[moduleId] ?? moduleId}/${port}`;
 });
+const rows = computed(() => xrefRows(tag.value, props.group, props.refs ?? {}, props));
 
 // Committed on Enter or leaving the box, as a module's name is.
 const editName = ref('');
@@ -62,9 +64,6 @@ function saveName() {
     if (name === (tag.value.name ?? '')) return;
     emit('rename', tag.value.key, name || null);
 }
-
-const canDelete = (link: RefLink) => !link.readOnly && !tag.value.readOnly;
-const linkLabel = (link: RefLink) => counterpartLabel(tag.value, link, props);
 </script>
 
 <template>
@@ -84,7 +83,9 @@ const linkLabel = (link: RefLink) => counterpartLabel(tag.value, link, props);
                     @keydown.enter="($event.target as HTMLInputElement).blur()"
                     @blur="saveName"
                 />
-                <div class="text-[11px] mt-0.5 truncate text-muted">{{ kindLabel }}</div>
+                <div data-test="subtitle" class="text-[11px] mt-0.5 truncate text-muted">
+                    {{ subtitle }}
+                </div>
             </div>
             <button
                 data-test="close"
@@ -109,11 +110,9 @@ const linkLabel = (link: RefLink) => counterpartLabel(tag.value, link, props);
             </p>
 
             <dl class="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1.5 text-xs">
-                <dt class="text-muted">Type</dt>
-                <dd class="text-foreground">{{ kindLabel }}</dd>
                 <dt class="text-muted">Number</dt>
                 <dd data-test="number" class="text-foreground">{{ number }}</dd>
-                <dt class="text-muted">{{ tag.kind === 'out' ? 'From' : 'To' }}</dt>
+                <dt class="text-muted">{{ tag.kind === 'out' ? 'Output at' : 'Input at' }}</dt>
                 <dd>
                     <button
                         data-test="module"
@@ -122,43 +121,74 @@ const linkLabel = (link: RefLink) => counterpartLabel(tag.value, link, props);
                     >
                         {{ boundPort }}
                     </button>
+                    <span class="text-muted"> · {{ pageNames[tag.page] ?? '' }}</span>
                 </dd>
-                <dt class="text-muted">Page</dt>
-                <dd class="text-foreground break-words">{{ pageNames[tag.page] ?? '' }}</dd>
                 <dt class="text-muted">Stream</dt>
                 <dd class="text-foreground">{{ tag.streamType ?? 'Unknown' }}</dd>
             </dl>
 
+            <XrefEndList
+                data-test="outputs"
+                title="Outputs"
+                :ends="rows.outputs"
+                :current-key="tag.key"
+                @goto="(key) => emit('goto', key)"
+            />
+            <XrefEndList
+                data-test="inputs"
+                title="Inputs"
+                :ends="rows.inputs"
+                :current-key="tag.key"
+                @goto="(key) => emit('goto', key)"
+            />
+
             <section>
                 <h4 class="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-muted">
-                    Linked references
+                    Wires ({{ rows.wires.length }})
                 </h4>
-                <p v-if="tag.links.length === 0" class="text-xs text-muted">No links</p>
-                <ul class="space-y-1">
+                <ul class="space-y-2">
                     <li
-                        v-for="link in tag.links"
-                        :key="link.connectionId"
-                        data-test="link"
-                        class="flex items-start gap-2"
+                        v-for="wire in rows.wires"
+                        :key="wire.connectionId"
+                        data-test="wire"
+                        class="text-xs"
                     >
-                        <button
-                            data-test="goto"
-                            class="flex-1 min-w-0 text-left text-xs text-accent hover:underline break-words"
-                            @click="emit('goto', counterpartOf(tag, link).key)"
+                        <div class="text-foreground break-words">
+                            {{ wire.from }} → {{ wire.to }}
+                        </div>
+                        <div
+                            v-if="wire.label"
+                            data-test="wire-label"
+                            class="text-muted break-words"
                         >
-                            {{ linkLabel(link) }}
-                        </button>
-                        <MrButton
-                            v-if="canDelete(link)"
-                            data-test="unlink"
-                            size="sm"
-                            variant="danger"
-                            class="shrink-0"
-                            :aria-label="`Delete connection to ${linkLabel(link)}`"
-                            @click="emit('unlink', link.connectionId)"
-                        >
-                            Delete…
-                        </MrButton>
+                            {{ wire.label }}
+                        </div>
+                        <div class="mt-1 flex flex-wrap gap-1">
+                            <MrButton
+                                v-if="wire.audio"
+                                data-test="chmap"
+                                size="sm"
+                                variant="secondary"
+                                @click="emit('channelMap', wire.connectionId)"
+                                >Channel Map</MrButton
+                            >
+                            <MrButton
+                                data-test="label"
+                                size="sm"
+                                variant="secondary"
+                                @click="emit('editLabel', wire.connectionId)"
+                                >Edit Label</MrButton
+                            >
+                            <MrButton
+                                v-if="wire.canDelete"
+                                data-test="unlink"
+                                size="sm"
+                                variant="danger"
+                                :aria-label="`Delete connection ${wire.from} to ${wire.to}`"
+                                @click="emit('unlink', wire.connectionId)"
+                                >Delete…</MrButton
+                            >
+                        </div>
                     </li>
                 </ul>
             </section>

@@ -12,7 +12,9 @@ export const XREF_DBLCLICK_MS = 250;
  * A cross-reference tag on the routing canvas (ADR-0030): a rectangle with a
  * point on the right and softly rounded corners, outlined in the feed's stream
  * colour (grey when read-only) and filled like the canvas, so it marks the
- * line without shouting. Its links' labels are drawn on its stub edge. Its
+ * line without shouting. It shows its cross-reference's number and name, as
+ * every tag linked with it does, and glows in its colour while that
+ * cross-reference is open. Its links' labels are drawn on its stub edge. Its
  * handle is not connectable, so wires never start from or snap onto it.
  */
 import { computed, onMounted, onUnmounted, ref } from 'vue';
@@ -30,6 +32,11 @@ const STROKE = 1.5;
 const HIGHLIGHT = 'drop-shadow(0 0 2px #fff) drop-shadow(0 0 6px var(--accent))';
 
 const tag = computed(() => props.data.ref);
+/** The jump glow wins over the open cross-reference's. */
+const glow = computed(() => {
+    if (props.data.highlighted) return HIGHLIGHT;
+    return props.data.grouped ? `drop-shadow(0 0 4px ${tag.value.color})` : undefined;
+});
 const kindLabel = computed(() => (tag.value.kind === 'out' ? 'Output' : 'Input'));
 
 // The outline follows the tag's width, which its text sets.
@@ -74,15 +81,16 @@ function onDblClick() {
 <template>
     <div
         ref="root"
-        class="relative cursor-pointer select-none transition-[opacity] duration-200 ease-in-out"
+        class="relative cursor-pointer select-none transition-[opacity,filter] duration-200 ease-in-out"
         :class="{ 'animate-pulse': data.highlighted }"
         :style="{
             opacity: data.dimmed ? 0.15 : 1,
-            filter: data.highlighted ? HIGHLIGHT : undefined,
+            filter: glow,
         }"
         role="button"
         :aria-label="`${kindLabel} reference ${tag.label} ${tag.hint}`"
         :data-kind="tag.kind"
+        :data-grouped="data.grouped || undefined"
         @click="onClick"
         @dblclick="onDblClick"
     >

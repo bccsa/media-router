@@ -39,22 +39,22 @@ export function counterpartOf(
           };
 }
 
-type Names = Pick<XrefMenuContext, 'pageNames' | 'moduleNames' | 'portLabels'> & {
-    refs?: Record<string, RefNode>;
-};
+type Names = Pick<XrefMenuContext, 'pageNames' | 'moduleNames' | 'portLabels'>;
 
-/** '<tag label> · <page name> · <module>/<port>' for the far end of `link`; unknown parts are left out. */
+/**
+ * '<page name> · <module>/<port>' for the far end of `link`; an unknown page
+ * is left out. No tag label: the far tag is of the same cross-reference.
+ */
 export function counterpartLabel(ref: Pick<RefNode, 'kind'>, link: RefLink, names: Names): string {
     const far = counterpartOf(ref, link);
-    const tag = names.refs?.[far.key]?.label;
     const page = names.pageNames[far.page];
     const module = names.moduleNames[far.moduleId] ?? far.moduleId;
     const port = names.portLabels?.[portLabelKey(far.moduleId, far.portId)] ?? far.portId;
-    return [tag, page, `${module}/${port}`].filter(Boolean).join(' · ');
+    return [page, `${module}/${port}`].filter(Boolean).join(' · ');
 }
 
 // Channel maps apply to both audio transports (as on the wire menu, useEdgeMenu).
-const isAudio = (streamType: string | null | undefined) =>
+export const isAudio = (streamType: string | null | undefined) =>
     streamType === PCM || streamType === 'audio/302m';
 
 const divider: MenuItem = { label: '', action: '', divider: true };

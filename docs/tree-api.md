@@ -492,7 +492,9 @@ patch gets the same rules as a browser.
   exist yet, is stored as a whole record with `n = nextRef`; any `n` sent is
   ignored. The writer's echo carries the number, and `replace …/editor/nextRef`
   follows as an ordinary op. Numbers are never handed out twice, rollbacks
-  included. A whole replace keeps what of the value is valid, drops entries
+  included. The editor shows linked tags as one cross-reference with the
+  lowest number among their records (ADR-0030); the manager numbers records,
+  not cross-references. A whole replace keeps what of the value is valid, drops entries
   for modules and connections that aren't there, and never lowers `nextRef`.
   A rollback sends it last, after the restored graph.
 - **Seeding.** A profile without `editor` gets `add …/editor` with the

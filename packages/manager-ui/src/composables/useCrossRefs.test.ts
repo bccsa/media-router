@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { computed, ref } from 'vue';
+import { computed, nextTick, ref } from 'vue';
 import type { EngineState } from '@/stores/engines';
 
 const m = vi.hoisted(() => ({
@@ -127,15 +127,31 @@ describe('useCrossRefs', () => {
         expect(x.pageRefs.value.map((r) => r.key).sort()).toEqual(['in:dec:in', 'in:spk:in']);
     });
 
-    it('numbers the missing tags of every page in one quiet write, never the read-only ones', () => {
+    it('numbers a new cross-reference once, on its smallest tag key, never a read-only tag', async () => {
         setup();
+        vi.advanceTimersByTime(REF_PASS_DELAY_MS);
+        // enc → dec is numbered through the input tag's record: nothing to do.
+        expect(m.write).not.toHaveBeenCalled();
+        m.engine.value.editor!.refs = {};
+        await nextTick();
         vi.advanceTimersByTime(REF_PASS_DELAY_MS);
         expect(m.write).toHaveBeenCalledTimes(1);
         expect(m.write.mock.calls[0][0]).toEqual([
-            { op: 'add', path: '/engines/eng-1/editor/refs/out:enc:out', value: {} },
+            { op: 'add', path: '/engines/eng-1/editor/refs/in:dec:in', value: {} },
         ]);
         expect(m.editor).not.toHaveBeenCalled();
         expect(m.toast).not.toHaveBeenCalled();
+    });
+
+    it('the open cross-reference: its tags, and the other pages holding them', () => {
+        const { x } = setup();
+        expect(x.groupPages.value).toEqual([]);
+        x.activeTag.value = 'out:enc:out';
+        expect(x.inActiveGroup('in:dec:in')).toBe(true);
+        expect(x.inActiveGroup('out:mic:out')).toBe(false);
+        expect(x.groupPages.value).toEqual(['pg-2']);
+        x.activeTag.value = 'out:mic:out';
+        expect(x.activeGroup.value).toBeUndefined();
     });
 
     it('goToRef jumps to a tag of the derived set, on its page', () => {
@@ -221,7 +237,9 @@ describe('useCrossRefs', () => {
         const { x, current } = setup();
         x.setTagged('enc:out-loc:in', true);
         x.setTagged('enc:out-loc:in', false);
-        x.renameRef('in:dec:in', 'Main');
+        // From either tag, the name goes on the record holding the number.
+        x.renameRef('out:enc:out', 'Main');
+        m.engine.value.editor!.refs['in:dec:in'].name = 'Main';
         x.renameRef('in:dec:in', null);
         x.renameRef('in:spk:in', 'grey tags have no record');
         x.saveRefPositions([
