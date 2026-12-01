@@ -715,6 +715,17 @@ describe('build302mEncodeBranch', () => {
         );
     });
 
+    it("countStamps stamps each AU by sample count with a 2 ms re-sync tolerance (#876's follow-up)", () => {
+        expect(build302mEncodeBranch({ format: 'S16LE', countStamps: true })).toBe(
+            'audioconvert ! audioresample ! audio/x-raw,format=S16LE,rate=48000,channels=2' +
+                ' ! avenc_s302m strict=experimental perfect-timestamp=true tolerance=2000000' +
+                ' ! mpegtsmux latency=0 alignment=7',
+        );
+        // Off by default: every other caller's string is unchanged.
+        expect(build302mEncodeBranch()).not.toContain('perfect-timestamp');
+        expect(build302mEncodeBranch({ asrc: true, countStamps: false })).not.toContain('perfect-timestamp');
+    });
+
     it('a PCM capture resamples once, in mrasrc, and ends in its restamp (WI-P1-11)', () => {
         const restamp = 'mrtsrestamp name=restamp clock-mode=fixed offset-ns=-40000000';
         expect(build302mEncodeBranch({ format: 'S16LE', channels: 4, asrc: true, restamp })).toBe(

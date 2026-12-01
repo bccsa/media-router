@@ -169,7 +169,8 @@ describe('AudioTranscoderModule.buildPipeline', () => {
         expect(p).toContain(
             ' tee name=t t. ! queue leaky=0 max-size-time=500000000 max-size-buffers=0 max-size-bytes=0 flush-on-eos=true' +
                 ' ! audioconvert ! audioresample ! audio/x-raw,format=S32LE,rate=48000,channels=2' +
-                ' ! avenc_s302m strict=experimental ! mpegtsmux latency=0 alignment=7 ! capssetter',
+                ' ! avenc_s302m strict=experimental perfect-timestamp=true tolerance=2000000' +
+                ' ! mpegtsmux latency=0 alignment=7 ! capssetter',
         );
         expect(p.match(/\bmrasrc\b/g)).toHaveLength(1);
     });

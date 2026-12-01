@@ -3070,22 +3070,29 @@ its 40 corrections of chapter 7 (S1 to S40).
   pass, the lock relocks, and the buffer passes (`relock` `house-rate`).
   The gate keeps the release from cycling. On 90 kHz ticks the band cannot
   tell a source up to about 0.56 ppm from house rate, while the lock's short
-  fits read a source from about 0.4 ppm past the bound and the phase rule
+  fits can read a source as little as 0.05 ppm off as past the bound
+  (0.53 to 0.66 ppm) and the phase rule
   engages any slower drift at 1 ms: released, those would engage again,
   without end. Under the gate they stay engaged, as before. An engage
   before the rate is measured read none: at a start the upstream ASRC and
   the one behind it engage on the phase together, and the lock reads 0
-  there. Its release opens an epoch whose engages come measured, so such a
-  source is released at most once an epoch. Not on the lock:
+  there. Its release opens an epoch, unmeasured again until the lock's first
+  fit (about 10 s): a disturbance of 1 ms or more in that time engages it
+  unmeasured again, so it releases once per such disturbance, never on its
+  own. Not on the lock:
   after an input's rate changes, its rate and fit keep the old one for
   minutes, and the labels drift off the content by as much (44 ms after a
   2,000 ppm slew), which the seam test waits out. A decode ASRC behind
   another (an Audio Mixer input behind an Audio Transcoder's 302M) measures
   the same passed rate while the upstream one does, and so engages with it
   on the same buffer; without the release it stayed engaged at 0.0 ppm and
-  resampled the house-rate output a second time. With it, that ends 60 to
-  140 s after the upstream engages, and starts again at each break that
-  makes the upstream measure afresh.
+  resampled the house-rate output a second time. With the release that
+  ended 60 to 140 s after the upstream engaged, again at each break that
+  reached the downstream as a DISCONT; a break that reached it as lost time
+  left its lock to read the passed rate diluted, under the gate, and it
+  stayed engaged. So the cure is upstream: the Audio Transcoder's 302M
+  rendition stamps by sample count (below), and the downstream never sees
+  the passed rate. The release remains the backstop.
 - **Unflagged steps are content time (B-148).** Decode modes hold each
   buffer's PTS against the end of the last. Past the bound, max(1 ms, 2000
   ppm of the last buffer's span: an upstream mapping's acquire slew across
@@ -3226,8 +3233,15 @@ carries a timing declaration, and the field is gone (below).
   a rendition's PES PTS sit on its sample ladder from its first AU (S40):
   the first AU at the input's first PES PTS, Opus at 0 ticks, AAC within a
   tick of the ladder (one or two AUs in three a tick low, by the first PTS's
-  residue mod 9), 302M within a tick of its PCM's stamps (B-129); at an
-  input hole the encoders re-sync past their 40 ms tolerance (B-142).
+  residue mod 9), 302M within a tick of its sample count too
+  (`perfect-timestamp=true tolerance=2000000`, B-262; until then it
+  re-synced to its PCM's stamps, B-129, and those carried a source's rate
+  while `asrc` measured it to the decode ASRC of a mixer input behind); at
+  an input hole the Opus and AAC encoders re-sync past their 40 ms
+  tolerance (B-142), the 302M one past 2 ms. One case still engages that
+  input: an `asrc` that engages early on the phase rule resamples into
+  959–961-frame buffers, and their count stamps floor to ticks unevenly, a
+  remainder the input's first fit can read as up to about 0.6 ppm.
 - **Both audio outputs** (Audio Output (302M), Audio Decoder) are on custom
   slaving: `SLAVE_METHOD_CUSTOM = 3` replaces `SLAVE_METHOD_SKEW`, and the
   sink is never asked to skew. `sync=true`, `ts-offset`, `buffer-time`,

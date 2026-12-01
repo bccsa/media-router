@@ -373,8 +373,10 @@ class AsrcServo:
         the bound, a phase engage on a slow drift) the engage holds as before: the band could not tell
         such a source from house rate, and the ratio or phase rule would engage it again. An engage
         before the lock measured a rate read none, and may release: a start's race (an upstream ASRC
-        and its downstream engaging on the phase together) reads 0 there. Its release starts an epoch
-        whose engages, if any, come measured, so such a source is released at most once an epoch."""
+        and its downstream engaging on the phase together) reads 0 there. Its release starts an epoch,
+        unmeasured again until the lock's first fit (about 10 s): only a disturbance of 1 ms or more in
+        that time engages it unmeasured again, so it releases once per such disturbance, never on its own
+        (a step or ramp that size engages measured, on its rate, past the gate as well)."""
         return self.RELEASE_MIN_X * self.cfg.bypass_ppb
 
     def _releasable(self):

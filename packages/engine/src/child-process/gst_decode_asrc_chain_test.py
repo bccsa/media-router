@@ -403,7 +403,7 @@ def _dump_pts(path, pid=None):
 
 
 class _Labels:
-    """`asrc`'s output: (PTS, frames) per buffer."""
+    """`asrc`'s output: (PTS, frames, DISCONT) per buffer."""
 
     def __init__(self, pad):
         self.bufs = []
@@ -413,7 +413,7 @@ class _Labels:
         b = info.get_buffer()
         caps = pad.get_current_caps()
         bpf = GstAudio.AudioInfo.new_from_caps(caps).bpf if caps else 0
-        self.bufs.append((b.pts, b.get_size() // bpf if bpf else 0))
+        self.bufs.append((b.pts, b.get_size() // bpf if bpf else 0, bool(b.get_flags() & Gst.BufferFlags.DISCONT)))
         return Gst.PadProbeReturn.OK
 
 
@@ -446,6 +446,7 @@ def atx_run(desc, path):
              if asrc else {"in": [], "out": [], "labels": [], "asrc": {}, "asrc_in": None, "asrc_out": None})
     p.set_state(Gst.State.NULL)
     r["egress"] = dict(zip(_RENDITIONS, (_dump_pts(f)[1] for f in files))) if eos else {}
+    r["files"] = dict(zip(_RENDITIONS, files))
     return r
 
 
@@ -467,7 +468,7 @@ def _off_count(r):
     from the first puts it (ns)."""
     rate = r["asrc_out"].get_value("rate")
     t0, n, out = r["labels"][0][0], 0, []
-    for pts, frames in r["labels"]:
+    for pts, frames, _ in r["labels"]:
         out.append(pts - (t0 + n * S // rate))
         n += frames
     return out
@@ -475,7 +476,7 @@ def _off_count(r):
 
 def atx_egress_checks(key, r, first_pts):
     """S40's criterion on each rendition: the first AU at the input's first PES PTS; Opus on its
-    sample count, 0 ticks; AAC within one tick under its ladder; 302M at its PCM's stamps."""
+    sample count, 0 ticks; AAC within one tick under its ladder; 302M on its sample count."""
     eg = r["egress"]
     check(f"{key}: each rendition's first AU at the input's first PES PTS, 0 ticks "
           f"({ {k: (v[0] - first_pts) if v else None for k, v in eg.items()} })",
@@ -488,11 +489,24 @@ def atx_egress_checks(key, r, first_pts):
     check(f"{key}: AAC within one tick under its 1,920-tick sample ladder from the first AU "
           f"({dict(_ladder(a, _AAC_AU))})",
           len(a) > 50 and set(_ladder(a, _AAC_AU)) <= {0, -1})
-    # avenc_s302m has no perfect-timestamp: it re-syncs to its input's stamps past half a sample.
-    lab = r["labels"]
-    d = collections.Counter(pcm[k] - pcm[0] - (_ticks(lab[k][0]) - _ticks(lab[0][0]))
-                            for k in range(min(len(pcm), len(lab))))
-    check(f"{key}: 302M, one AU per PCM buffer, each within one tick of that buffer's stamp ({dict(d)})",
+    atx_302m_check(key, r)
+
+
+def atx_302m_check(key, r):
+    """The 302M rendition on its sample count, run by run."""
+    pcm = r["egress"].get("pcm", [])
+    # avenc_s302m perfect-timestamp=true tolerance=2000000 (#876's follow-up; without it the encoder
+    # re-syncs to each input stamp past half a sample, a source's rate passed by asrc included): each
+    # AU at its run's first stamp plus its sample count, a run starting at a DISCONT or a stamp 2 ms off.
+    lab, d, runs, t0, n, k0 = r["labels"], collections.Counter(), 0, None, 0, 0
+    for k in range(min(len(pcm), len(lab))):
+        pts, frames, disc = lab[k]
+        if t0 is None or disc or abs(pts - (t0 + n * S // 48000)) > 2 * MS:
+            t0, n, k0, runs = pts, 0, k, runs + 1
+        d[pcm[k] - pcm[k0] - (_ticks(t0 + n * S // 48000) - _ticks(t0))] += 1
+        n += frames
+    check(f"{key}: 302M, one AU per PCM buffer ({len(pcm)} for {len(lab)}), each within one tick of its run's first "
+          f"stamp plus its sample count ({dict(d)}; {runs} run(s): a DISCONT or a stamp 2 ms off the count starts one)",
           len(pcm) > 50 and len(pcm) >= len(lab) - 1 and set(d) <= {-1, 0, 1})
 
 
@@ -574,7 +588,7 @@ else:
         _eng = _engaged(_r)
         _at = (_eng[0]["house-ns"] - _r["labels"][0][0]) / S if _eng and _r.get("labels") else -1
         _off = _off_count(_r) if _r.get("labels") else [S]
-        _k = next((i for i, (t, _) in enumerate(_r.get("labels", [])) if _eng and t >= _eng[0]["house-ns"]), 0)
+        _k = next((i for i, (t, *_) in enumerate(_r.get("labels", [])) if _eng and t >= _eng[0]["house-ns"]), 0)
         _after = _off[_k:] or [S]
         check(f"+40 ppm: engages within 30 s ({_at:.2f} s, {_eng[0]['reason'] if _eng else None}; the source "
               f"{_eng[0]['source-ppb'] / 1000 if _eng else 0:+.3f} ppm, its PTS 40 ppm long), mode "
@@ -587,6 +601,67 @@ else:
               f"({min(_after) / 1000:.1f}..{max(_after) / 1000:.1f} us)",
               max(map(abs, _off)) <= MS + 2000 and max(_after) - min(_after) <= _TICK_NS)
         atx_egress_checks("+40 ppm", _r, _inp[0])
+
+    # #876's follow-up: the PCM rendition of a source on its own clock into an Audio Mixer input's decode
+    # branch (the audio-output-302m mixer arm's, as build302mMixBranch writes it). While asrc measures it
+    # passes the source's rate in its PTS; stamped by sample count, the rendition does not carry it, so the
+    # mixer input never engages. With the stamps followed (the leaf before) it engaged with asrc, on the
+    # same content, and resampled house-rate PCM a second time.
+    _branch = re.search(r"mrtsdemux name=mixin_demux_\w+ select=audio/x-smpte-302m ! avdec_s302m ! "
+                        r"mrasrc name=(mixin_asrc_\w+) [^!]*! audioconvert ! audio/x-raw,rate=48000,channels=2",
+                        PIPELINES["aout2"])
+
+    def _mix_input(path):
+        p = Gst.parse_launch(f"filesrc location={path} ! {_branch.group(0)} ! fakesink sync=false")
+        asrc = p.get_by_name(_branch.group(1))
+        pin, pout = Probe(asrc.get_static_pad("sink")), Probe(asrc.get_static_pad("src"))
+        events, errors, eos = run(p)
+        st = sdict(asrc.get_property("stats"))
+        p.set_state(Gst.State.NULL)
+        return {"events": [(n, e) for n, e in events if n == _branch.group(1)], "errors": errors, "eos": eos,
+                "asrc": st, "in": pin.bufs, "out": pout.bufs}
+
+    def _pid_packets(path, pid):
+        data = open(path, "rb").read()
+        return sum(1 for o in range(0, len(data) - 187, 188) if ((data[o + 1] & 0x1F) << 8 | data[o + 2]) == pid)
+
+    _long = os.path.join(_tmp, "long-28.ts")
+    _resp = subprocess.run([_GEN, "--respace", "28", "-i", _encode("long-raw.ts", 150, 48000), "-o", _long],
+                           capture_output=True, text=True)
+    _apid = _dump_pts(_long)[0] if _resp.returncode == 0 else None
+    _mid = _pid_packets(_long, _apid) // 2 if _apid else 0
+    _cut = os.path.join(_tmp, "long-28-cut.ts")
+    _drop = subprocess.run([_GEN, "--drop", ",".join(f"{_apid}@{_mid + i}" for i in range(7)), "-i", _long,
+                            "-o", _cut], capture_output=True, text=True) if _apid else _resp
+    print("\n--- audio-transcoder, atx_aac into a mixer input: 150 s +28 ppm, 7 TS packets lost at 75 s ---")
+    if _branch is None or _resp.returncode != 0 or _drop.returncode != 0:
+        check(f"the mixer arm's decode branch ({_branch is not None}), fixture_gen --respace 28 and --drop "
+              f"({_resp.returncode}, {_drop.returncode}: {(_resp.stderr + _drop.stderr).strip()[:80]})", False)
+    else:
+        _src = rebased(_cut, _tmp, "long-28-in.ts")
+        for _leaf, _count in (("stamped by sample count", True), ("the stamps followed (the leaf before)", False)):
+            _desc = PIPELINES["atx_aac"]
+            if not _count:
+                _desc = _desc.replace(" perfect-timestamp=true tolerance=2000000", "")
+            _r = atx_run(_desc, _src)
+            _tx = [(round((e["house-ns"] - _r["labels"][0][0]) / S, 1), e["reason"]) for e in _engaged(_r)] \
+                if _r.get("labels") else []
+            _relocks = [e["reason"] for _, e in _r["events"] if e["kind"] == "relock"]
+            _m = _mix_input(_r["files"]["pcm"]) if _r["eos"] else {"events": [], "errors": ["no rendition"],
+                                                                     "eos": False, "asrc": {}, "in": [], "out": []}
+            _me = [(e["reason"], e.get("source-ppb")) for _, e in _m["events"] if e["kind"] == "engaged"]
+            if _count:
+                check(f"{_leaf}: the transcoder engages on the source's rate twice, at the start and after the loss "
+                      f"({_tx}; relocks {_relocks}); the mixer input never engages ({_me}): mode "
+                      f"{_m['asrc'].get('mode')}, every buffer passed unchanged ({len(_m['out'])} of {len(_m['in'])}), "
+                      f"no error ({(_r['errors'] + _m['errors'])[:1]})",
+                      _r["eos"] and _m["eos"] and not _r["errors"] and not _m["errors"] and len(_tx) == 2
+                      and not _me and _m["asrc"].get("mode") == "bypass" and len(_m["in"]) > 5000
+                      and _m["out"] == _m["in"])
+                atx_302m_check("+28 ppm, a loss", _r)
+            else:
+                check(f"{_leaf}: the mixer input engages on the rate asrc passes ({_me}; the transcoder {_tx}), "
+                      f"why the leaf stamps by sample count", _m["eos"] and bool(_me))
 
     print("\n--- audio-transcoder, atx_aac: an 8 s AAC encode at 44.1 kHz ---")
     _src = rebased(_encode("aac441-raw.ts", 8, 44100), _tmp, "aac441.ts")

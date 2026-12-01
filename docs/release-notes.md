@@ -7,19 +7,22 @@ what to expect, what to do. Engineering detail is in `docs/adr/`.
 
 Draft: Phase 5 is being built. Lines are added as its parts land.
 
-**Mixer inputs behind an Audio Transcoder stop resampling twice once it settles**
+**Mixer inputs behind an Audio Transcoder no longer resample twice**
 
-- **An Audio Mixer input** fed by an Audio Transcoder of a network feed on its
-  own clock showed "Clock correction 0.0 ppm (source)" for good: it resampled
-  audio the transcoder had already put on house rate, costing CPU on a busy box.
-  It now returns to "none (house rate)" one to two minutes after the transcoder
-  takes the feed's rate, or after a start, and passes the audio unchanged. A
-  break in the feed that makes the transcoder measure again costs another one
-  to two minutes.
-- **The log says** "Input …: source clock back on house rate: passing unchanged".
-  At the switch the audio may skip by up to about one sample.
-- **Unchanged:** an input whose source is off its rate, or was within 2 ppm of
-  house rate when its correction started, stays resampled.
+- **An Audio Mixer input** fed by an Audio Transcoder's PCM (302M) output of a
+  network feed on its own clock showed "Clock correction 0.0 ppm (source)" for
+  good: it resampled audio the transcoder had already put on house rate, costing
+  CPU on a busy box.
+- **The transcoder's PCM output** now timestamps by sample count, as its Opus
+  and AAC outputs do, so the mixer input no longer sees the feed's clock and
+  stays on "none (house rate)".
+- **As a backstop**, an input that starts resampling audio that is on house rate
+  returns to "none (house rate)" after about a minute of measuring it, and the
+  log says "Input …: source clock back on house rate: passing unchanged". At that
+  switch the audio may skip by up to about one sample.
+- **Unchanged:** an input whose source is off its rate stays resampled. Rarely,
+  after an engine restart, an input behind a transcoder can still start
+  resampling at under 1 ppm and keep it.
 
 **SRT Output, RIST Output and MPEG-TS IP Output put house time on the wire**
 

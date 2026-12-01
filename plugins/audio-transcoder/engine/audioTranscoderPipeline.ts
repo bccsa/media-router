@@ -96,12 +96,15 @@ export function decoderChainFor(codec: string | undefined): string {
     }
 }
 
-/** Opus/AAC encode tail for one rendition (same element settings as the
- *  audio-encoder — see issue #676 for the aac-is/aac-ms integer form).
+/** Opus/AAC/302M encode tail for one rendition (Opus and AAC: the audio-encoder's element settings —
+ *  see issue #676 for the aac-is/aac-ms integer form).
  *
  *  `perfect-timestamp=true`: the first input PTS plus the sample count, floored to ns, so on the
  *  house-rate PCM from `asrc` sample count and PES PTS agree (P7); a DISCONT restarts the count.
- *  The mux floors to ticks: Opus AUs keep theirs, up to two in three AAC AUs land a tick low (S40). */
+ *  The mux floors to ticks: Opus AUs keep theirs, up to two in three AAC AUs land a tick low (S40).
+ *  302M alike (`countStamps`, #876's follow-up): while `asrc` measures a source on its own clock it
+ *  passes that rate in its PTS, and a 302M rendition that kept those stamps made the decode ASRC
+ *  of an Audio Mixer input behind it engage too, resampling the house-rate PCM a second time. */
 function encodeTail(
     r: AudioTranscoderOutput['rendition'],
     tsAlignment: number,
@@ -111,7 +114,7 @@ function encodeTail(
         return `audioconvert ! avenc_aac perfect-timestamp=true bitrate=${r.bitrate * 1000} aac-is=0 aac-ms=0 ! mpegtsmux latency=0 alignment=${tsAlignment}`;
     }
     if (r.codec === 'pcm') {
-        return build302mEncodeBranch({ format: pcmFormat });
+        return build302mEncodeBranch({ format: pcmFormat, countStamps: true });
     }
     const frameSize = r.frameSize ?? 20;
     const inbandFec = r.inbandFec ?? false;
