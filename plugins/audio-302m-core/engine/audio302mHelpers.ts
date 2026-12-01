@@ -450,6 +450,14 @@ export interface Audio302mEncodeOpts {
     cycleInput?: boolean;
     /** Appended after the mux: the capture's `buildRestamp({ mode: 'fixed', … })`. */
     restamp?: string;
+    /** Each AU stamped by sample count, as the Opus and AAC encoders' `perfect-timestamp` (#876's
+     *  follow-up): `avenc_s302m perfect-timestamp=true tolerance=2000000`. The count runs from the
+     *  first buffer's PTS and starts again at a DISCONT, or where a buffer's PTS strays past 2 ms
+     *  (an unflagged hole; the default 40 ms would count through one). For an encoder fed straight
+     *  from a decode `mrasrc` (the Audio Transcoder): while that ASRC measures it passes its source's
+     *  rate in the PTS, and stamps that carried it would make a decode ASRC downstream engage on it
+     *  too. The other callers stamp by counter ahead of the encoder already. */
+    countStamps?: boolean;
 }
 
 /**
@@ -476,7 +484,8 @@ export function build302mEncodeBranch(opts: Audio302mEncodeOpts = {}): string {
     return (
         `audioconvert ! ${resample}` +
         ` ! audio/x-raw,format=${format},rate=48000,channels=${channels}` +
-        ' ! avenc_s302m strict=experimental ! mpegtsmux latency=0 alignment=7' +
+        ` ! avenc_s302m strict=experimental${opts.countStamps ? ' perfect-timestamp=true tolerance=2000000' : ''}` +
+        ' ! mpegtsmux latency=0 alignment=7' +
         (opts.restamp ? ` ! ${opts.restamp}` : '')
     );
 }

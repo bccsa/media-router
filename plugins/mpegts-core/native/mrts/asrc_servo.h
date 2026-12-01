@@ -4,6 +4,7 @@
 #pragma once
 #include <cstdint>
 #include <deque>
+#include <utility>
 #include <vector>
 
 #include "ts_stc.h"
@@ -28,6 +29,10 @@ struct AsrcServoConfig {
     int64_t bypass_ppb = 0;
     int64_t bypass_phase_ns = 1000000;
     int64_t bypass_hold_ns = 10000000000LL;
+    // Decode mode, engaged at equal rates without a device term (B-262): released once the drift band (PTS
+    // less input position) over this window is within release_bound_ns() and the seam within a tenth of
+    // bypass_phase_ns: its source is back on house rate (a decode ASRC behind another took its rate).
+    int64_t release_window_ns = 60000000000LL;
     bool device = false;   // the ratio carries a device term (push's device_ppb), labels device time
     // Capture mode, one buffer per graph cycle stamped with the cycle's time (pipewiresrc, B-180): whole cycles
     // missing at a steady cycle size are lost samples, and so is a rise the lock would relock on (its driver
@@ -46,7 +51,8 @@ struct AsrcEvent {
     // gap: lost cycles or time, the output jumps their length; shift: the stamps moved, the samples did not.
     enum class Kind { relock, ratio_out_of_bounds, engaged, gap, shift };
     Kind kind;
-    // relock: "discont" or "envelope-step" (decode and device modes also "gap"; decode "jump", B-148); engaged:
+    // relock: "discont" or "envelope-step" (decode and device modes also "gap"; decode "jump", B-148, and
+    // "house-rate", a release, B-262); engaged:
     // "ratio" or "phase"; gap: "lost-cycle", "lost-time" or "reverted"; shift: "cycle-size"; static, "" otherwise.
     const char* reason;
     int64_t house_ns;     // relock: the new T0; gap: the next output's PTS; else the buffer's PTS
@@ -86,6 +92,8 @@ class AsrcServo {
         // the resampler with what passed (reset, then the history fed, as many outputs dropped as
         // frames fed); drain: end_epoch() ran here, so drain the tail first (tail_pts_at), reset.
         bool pass = false, engage = false, drain = false;
+        // drain at a release (B-262): the content goes on in this buffer, so its head is the tail's lookahead.
+        bool ahead = false;
     };
     struct Stats {
         State state = State::acquiring;
@@ -118,6 +126,13 @@ class AsrcServo {
     static constexpr int64_t OOB_HOLD_NS = 30 * DROP_MAX_NS;
     // The drain's own clamp (B-179): 0.5 %.
     static constexpr int64_t DRAIN_MAX_PPB = 5000000;
+    // A 90 kHz tick, rounded up: a formula demux's PTS quantisation (S12), in the release's band (B-262).
+    static constexpr int64_t TICK_NS = 11112;
+    // B-262: an engage this many bypass bounds off house rate, or more, may release (release_min_ppb()), and
+    // one before the lock measured a rate (a start's race reads 0 there): its release starts an epoch, unmeasured
+    // again until the lock's first fit (about 10 s), so only a disturbance of 1 ms or more in that time engages
+    // it unmeasured again: one release per such disturbance, never on its own.
+    static constexpr int64_t RELEASE_MIN_X = 4;
 
     // Rates in Hz, clamped to [1000, 768000] so every product fits 64 bits.
     AsrcServo(int32_t in_hz, int32_t out_hz, const AsrcServoConfig& cfg = AsrcServoConfig());
@@ -150,6 +165,12 @@ class AsrcServo {
     State state() const;
     Mode mode() const;
     bool passing() const { return passing_; }   // no resampler in the path: nothing held back
+    // B-262: the drift band a released source stays within (half the bound over the window, plus a tick),
+    // and a release at a buffer with this PTS: its PTS less where the drained tail ends (the jump).
+    int64_t release_bound_ns() const;
+    int64_t seam_ns(int64_t pts_ns) const;
+    // B-262: the least rate an engage measured for a release to follow it; under it the engage holds.
+    int64_t release_min_ppb() const { return RELEASE_MIN_X * cfg_.bypass_ppb; }
     Stats stats() const;
     std::vector<AsrcEvent> take_events();
     const ClockLock& lock() const { return lock_; }
@@ -170,6 +191,12 @@ class AsrcServo {
     void open_epoch(const char* why);
     void new_epoch(int64_t pts, const char* why);
     void step_epoch(int64_t pts);
+    bool can_pass() const;   // decode at equal rates without a device term: bypassed, buffers pass unchanged
+    bool releasable() const;   // engaged where it could pass, on a rate release_min_ppb() off or more or unmeasured
+    int64_t observed_ns() const;   // the input time the buffers brought, lost time not counted
+    void band_reset();
+    void band_feed(int64_t pts_ns);
+    bool release_due(int64_t pts_ns) const;
     void engage(int64_t pts, const char* why, Command* cmd);
     void check_bounds(int64_t h);
     bool check_cycle(int64_t pts_ns, uint32_t frames, int64_t dur_ns);
@@ -212,6 +239,15 @@ class AsrcServo {
     bool passing_ = false;       // ... bypassed at equal rates without a device term: no resampler
     bool over_ = false;          // |ε| past the bound while locked, since over_since_
     int64_t over_since_ = 0;
+    // B-262: engaged where it could pass on a rate RELEASE_MIN_X bounds off house rate or more (engage_ppb_,
+    // the lock's at the engage) or before the lock measured one (!engage_known_), the drift band since
+    // band_since_ (banding_), both on the input time observed: its window's lowest and highest PTS less input
+    // position, as (observed, drift) runs whose drifts rise (lo) or fall (hi) from the oldest.
+    int64_t engage_ppb_ = 0;
+    bool engage_known_ = false;
+    bool banding_ = false;
+    int64_t band_since_ = 0;
+    std::deque<std::pair<int64_t, int64_t>> band_lo_, band_hi_;
     bool ended_ = false;         // end_epoch() since the last push
     int64_t tail_t0_ = 0;
     uint64_t tail_m_ = 0;

@@ -206,14 +206,17 @@ describe('buildPipeline — the formula demux and the decode ASRC (house-clock W
         expect(front).not.toContain('audioresample');
     });
 
-    it("the 302M rendition's leaf is build302mEncodeBranch's, behind the trunk", () => {
+    it("the 302M rendition's leaf is build302mEncodeBranch's, behind the trunk, stamped by sample count", () => {
         // Its `audioresample` passes 48 kHz through: the leaf's caps lead the trunk's negotiation,
-        // so `asrc` converts a source of another rate (one resampler on the path).
+        // so `asrc` converts a source of another rate (one resampler on the path). `perfect-timestamp`
+        // as the Opus and AAC leaves: stamps that followed `asrc`'s passed PTS carried a source's rate
+        // to the decode ASRC of a mixer input behind it (#876's follow-up).
         const leaf = build('s302m', 'pcm').split(' t. ! ')[1];
         expect(leaf).toBe(
             'queue leaky=0 max-size-time=500000000 max-size-buffers=0 max-size-bytes=0 flush-on-eos=true' +
                 ' ! audioconvert ! audioresample ! audio/x-raw,format=S16LE,rate=48000,channels=2' +
-                ' ! avenc_s302m strict=experimental ! mpegtsmux latency=0 alignment=7' +
+                ' ! avenc_s302m strict=experimental perfect-timestamp=true tolerance=2000000' +
+                ' ! mpegtsmux latency=0 alignment=7' +
                 ' ! capssetter caps="video/mpegts, systemstream=(boolean)true, packetsize=(int)188" replace=true' +
                 ' ! capsfilter caps="video/mpegts, systemstream=(boolean)true, packetsize=(int)188"' +
                 ' ! mrlateness name=lat_busout_41000 reference=running-time ! tee name=busout_41000 allow-not-linked=true',

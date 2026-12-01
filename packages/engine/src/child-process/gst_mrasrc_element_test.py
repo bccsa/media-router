@@ -23,7 +23,8 @@ known PTS jitter, so the capture time of every input frame is known:
   - decode mode (WI-P3-5, part 4.4): a source 10 ppm fast through formula PTS engages and then
     counts 48,000 frames per house second; real decoders (avdec_aac, opusdec) pass their input PTS
     through and a house-rate stream passes mrasrc unchanged, the same memory (zero copy), while a
-    foreign one engages; device mode into tests/libgstmrtest.so's mrtestaudiosink on a sync=false
+    foreign one engages; a source back on house rate is released (B-262), the passing buffer the drained
+    tail's lookahead; device mode into tests/libgstmrtest.so's mrtestaudiosink on a sync=false
     sink, its clock read on a timer (B-166): lost cycles on the device timeline, no skew, no
     realign after the start; a tone into a device 100 ppm off for 30 min with the render lateness
     flat and THD+N within Phase 1's bound; a 3 s device stall skipped and live again, a restart's
@@ -1081,6 +1082,50 @@ check(f"the next buffer opens an epoch at its PTS: one relock, reason gap ({[e['
       f"its first output that buffer itself (bypassed until the lock engages again)",
       [e["reason"] for e in _rl] == ["gap"] and _rl[0]["house-ns"] == _after[0][0]
       and h.out[_n1]["mem"] == h.in_mem[len(h.in_mem) - len(_after)] and h.out[_n1]["pts"] == _after[0][0])
+h.stop()
+
+print("\n--- B-262: a 1 kHz tone +3 ppm for 40 s, then house rate, 130 s: engaged, then released, the "
+      "passing buffer the tail's lookahead ---")
+
+
+def _off_then_house(n, ppb=3000, secs=40):
+    c = n * S // FS
+    return H0 + (c * S // (S + ppb) if c < secs * S else secs * S * S // (S + ppb) + c - secs * S)
+
+
+_amp, _w = 0.5, 2 * np.pi * 1000.0 / FS
+_bufs = []
+for _k in range(130 * FS // BUF):
+    _x = (_amp * np.sin(_w * np.arange(_k * BUF, (_k + 1) * BUF))).astype(np.float32)
+    _p = _off_then_house(_k * BUF)
+    _bufs.append((-((-(_p * 9 // 100000) * 100000) // 9), _x.tobytes(), _k == 0))
+h = Harness(f"audio/x-raw,format=F32LE,rate={FS},channels=1,layout=interleaved", bypass_below_ppm=0.5)
+h.drive(_bufs)
+_ev = [(e["kind"], e["reason"]) for e in h.messages("mrasrc-event")]
+_in = set(h.in_mem)
+_ti = max((i for i, o in enumerate(h.out) if o["mem"] not in _in), default=-1)   # the drained tail
+_ok = 0 <= _ti < len(h.out) - 1
+_tail, _first = (h.out[_ti], h.out[_ti + 1]) if _ok else ({}, {})
+_k1 = h.in_pts.index(_first["pts"]) if _ok and _first["pts"] in h.in_pts else -1
+check(f"engaged, then released as the source came back on house rate ({_ev}), "
+      f"{(_first['pts'] - H0) / S if _ok else 0:.1f} s in; every output after the tail is its input buffer itself",
+      _ev == [("engaged", "ratio"), ("relock", "house-rate")] and _k1 >= 0
+      and all(o["mem"] in _in for o in h.out[_ti + 1:]) and _first["data"] == _bufs[_k1][1])
+if _ok:
+    _y = np.frombuffer(b"".join(o["data"] for o in h.out), dtype=np.float32).astype(np.float64)
+    _seam = sum(len(o["data"]) for o in h.out[:_ti + 1]) // 4
+    _tn = len(_tail["data"]) // 4
+    # The resampled stream's own continuation, fitted well before the tail; its last frames against it.
+    _kk = np.arange(_seam - 700, _seam - 100)
+    (_a, _b), *_r = np.linalg.lstsq(np.stack([np.sin(_w * _kk), np.cos(_w * _kk)], axis=1), _y[_kk], rcond=None)
+    _fit = np.hypot(_a, _b) * np.sin(_w * np.arange(_seam - 40, _seam) + np.arctan2(_b, _a))
+    _err = float(np.max(np.abs(_y[_seam - 40:_seam] - _fit)) / _amp)
+    _jump = _first["pts"] - (_tail["pts"] + _tail["dur"])
+    check(f"the join: the tail ({_tn} frames, the filter's lookahead) on the old counter, no DISCONT on the passed "
+          f"buffer, labels {_jump / 1000:+.1f} us apart; its last 40 frames within {100 * _err:.2f} % of the tone's "
+          f"continuation (a lookahead of zeros left 6 to 13 %)",
+          abs(_tn - DELAY) <= 1 and not (_first["flags"] & int(Gst.BufferFlags.DISCONT)) and abs(_jump) <= 100 * US
+          and _err < 0.01)
 h.stop()
 
 # --- WI-P3-5: real decoders --------------------------------------------------------------------

@@ -1115,6 +1115,30 @@ describe('demuxes and consumer ASRCs (WI-P3-6)', () => {
         expect(t.publication.data.timing).toMatchObject({ clockCorrection: 'measuring' });
         t.stop(false);
     });
+
+    it('a release back to bypass is logged in words and reads none (house rate) (B-262)', () => {
+        const { t, host } = make(
+            [A],
+            undefined,
+            'avdec_aac ! mrasrc name=asrc bypass-below-ppm=0.5 ! fakesink',
+        );
+        const engaged = { mode: 'decode', state: 'locked', 'rate-known': true, 'source-ppb': 0, 'in-frames': 10 };
+        expect(t.onEvent('mrasrc-stats:asrc', engaged)).toBe(false);
+        t.tick();
+        expect(t.publication.data.timing).toMatchObject({ clockCorrection: '0.0 ppm (source)' });
+        const release = { kind: 'relock', reason: 'house-rate', 'jump-ns': 666_667, 'dropped-ns': 0 };
+        expect(t.onEvent('mrasrc-event:asrc', release)).toBe(false);
+        expect(host.log).toHaveBeenCalledWith(
+            'info',
+            { asrcEvent: { name: 'asrc', ...release } },
+            'Source clock back on house rate: passing unchanged',
+        );
+        const bypass = { mode: 'bypass', state: 'acquiring', 'rate-known': false, 'in-frames': 20, relocks: 1 };
+        expect(t.onEvent('mrasrc-stats:asrc', bypass)).toBe(false);
+        t.tick();
+        expect(t.publication.data.timing).toMatchObject({ clockCorrection: 'none (house rate)' });
+        t.stop(false);
+    });
 });
 
 describe('the queue-full warning and the display log (WI-P4-12)', () => {

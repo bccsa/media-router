@@ -2648,7 +2648,13 @@ and the phase within 1 ms. Past the bound for 10 s, or past the phase, it
 engages from that buffer: a house-rate counter from its PTS, the resampler
 primed with what passed, so nothing is dropped or repeated (`mrasrc-event`
 `engaged`). A DISCONT or GAP ends it: the resampler's tail leaves first, and
-what follows is measured afresh. An unflagged PTS hole past 1 ms (or 2000 ppm
+what follows is measured afresh. So does its source back on house rate where
+it could pass (equal rates, no `device-sink`; B-262) after an engage 2 ppm or
+more off, or one before the rate was measured (as at a start): its PTS less its
+input position within half the bound plus a 90 kHz
+tick over the last 60 s of input, and the seam within 0.1 ms, release it
+(`relock` `house-rate`), as a decode ASRC behind another is once the upstream
+one takes the rate. An unflagged PTS hole past 1 ms (or 2000 ppm
 of the last buffer's span) is lost time, the output jumping it (`gap`
 `lost-time`), and a step back past it a break (`relock` `jump`), each judged
 after a buffer that continued its own (B-148). With `device-sink=<name>` the named

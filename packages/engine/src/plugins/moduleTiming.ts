@@ -568,13 +568,15 @@ export class ModuleTiming {
         const who = e.label ? `Input ${e.label}: ` : '';
         const source = e.label ? `${who}source clock` : 'Source clock';
         const timeline = e.label ? `${who}source timeline` : 'Source timeline';
-        // An engage before the rate is measured is no 0.0 ppm source (B-148).
+        // An engage before the rate is measured is no 0.0 ppm source (B-148); a release, its end (B-262).
         const text =
             kind === 'engaged' && offMs !== undefined
                 ? `${timeline} ${offMs.toFixed(1)} ms off its sample count: resampling (rate not measured yet)`
                 : kind === 'engaged' && sourcePpm !== undefined
                   ? `${source} ${signedPpm(sourcePpm)}: resampling`
-                  : `${who}mrasrc-event ${kind}${reason ? ` (${reason})` : ''}`;
+                  : kind === 'relock' && reason === 'house-rate'
+                    ? `${source} back on house rate: passing unchanged`
+                    : `${who}mrasrc-event ${kind}${reason ? ` (${reason})` : ''}`;
         this.host.log?.(
             kind === 'ratio-out-of-bounds' ? 'warn' : 'info',
             { asrcEvent: { name: e.event.name, ...payload } },
