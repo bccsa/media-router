@@ -7,6 +7,7 @@
  * LATENCY non-live. A plain GstElement: lists stay lists, every push leaves from the src task,
  * in order. */
 #include <gst/audio/audio.h>
+#include <gst/base/gstaggregator.h>
 
 #include <algorithm>
 #include <atomic>
@@ -54,6 +55,7 @@ enum {
     PROP_PASSES,
     PROP_FADES,
     PROP_ANCHOR,
+    PROP_BACKLOG_WINDOW,
 };
 
 #define DEFAULT_SILENCE_FACTOR 3.0
@@ -82,6 +84,20 @@ static const gint64 TAIL_MIN_NS = GST_MSECOND;
 /* A task wake this late is our own process standing still (a stop, a starved box): held, not
  * silence, and what comes after it is a burst (p4-20). */
 static const gint64 FREEZE_NS = mrts::PaceGroup::FREEZE_NS;
+/* A video input absent < REJOIN_SHORT_NS: for REJOIN_BACKLOG_NS of running time its stale arrivals
+ * are a stall's in-flight backlog, no lateness of its own (MR-065, B-258); one window that kept
+ * any out per REJOIN_REARM_NS, else B-81. */
+static const gint64 REJOIN_SHORT_NS = 500 * GST_MSECOND;
+static const gint64 REJOIN_BACKLOG_NS = GST_SECOND;
+static const gint64 REJOIN_REARM_NS = 10 * GST_SECOND;
+/* A present input's content this far past what went out is a hole (a splice): toward a non-audio
+ * aggregator it is gapped up to its queued next data, else waited out there (MR-065, B-259). */
+static const gint64 HOLE_GAP_NS = 50 * GST_MSECOND;
+/* ...toward no aggregator (a decoder chain held by frame count: the burn-in), data past a hole up
+ * to this long goes out on its predecessor's step, so the chain never stalls; that lead is given
+ * back by HOLE_PULL_SLEW of each step after (B-259). */
+static const gint64 HOLE_PULL_MAX_NS = 500 * GST_MSECOND;
+static const gint64 HOLE_PULL_SLEW = 50;
 /* Untimed buffers add no time level: past this many items the FIFO is full anyway (R9). */
 static const size_t ITEMS_MAX = 32768;
 
@@ -134,6 +150,7 @@ struct Snap {
     guint64 absences = 0, stale_buffers = 0, stale_time = 0, gaps = 0, level_time = 0,
             level_bytes = 0, full_count = 0, passes = 0, fall_after = 0, fades = 0;
     gint64 anchor = 0, anchor_was = 0;
+    bool backlog_window = false;
 };
 
 /* The run's state, under `lock`; reset at each start (READY -> PAUSED). */
@@ -156,6 +173,11 @@ struct Run {
      * move of its anchor until its first timed data that is kept goes out: the others never wait
      * for content behind the gaps (B-80, B-205). */
     bool catching_up = false;
+    /* MR-065: video caps; an absence that may open a backlog window, from when; the window's end
+     * (0: none), whether it kept anything out yet, and when the last one that did. */
+    bool video = false;
+    bool backlog_armed = false, backlog_used = false;
+    gint64 absent_at = 0, backlog_until = 0, backlog_at = -REJOIN_REARM_NS - 1;
     /* What the group re-anchored this input by (B-205): its arrivals are timed past it, and the
      * segment downstream is upstream's moved by it. 0: on the house timeline. */
     gint64 anchor = 0;
@@ -211,9 +233,13 @@ struct Run {
     guint64 absences = 0, stale_buffers = 0, stale_time = 0, gaps = 0, full_count = 0, passes = 0;
     guint64 fades = 0;              // fade-outs and fade-ins (B-83)
     gint64 unit_ns = 0;             // the last data buffer's duration, a gap piece's toward audio
-    /* What the src pad feeds (task thread only): an audio aggregator takes a GAP whole at the
-     * start of its output block, mpegtsmux takes only a GAP's start (WI-P2-1 F2). */
-    enum class Down { unknown, audio, other } down = Down::unknown;
+    gint64 out_start = -1, out_step = 0;   // the last data out's start, its step (B-259)
+    gint64 out_end = -1;            // ...and its end: a hole is measured in content (B-259)
+    gint64 pull_ns = 0;             // how far ahead of start + pace its data goes out (B-259)
+    /* What the src pad feeds, learnt by the task thread and written under the lock (the sink
+     * thread reads it): an audio aggregator takes a GAP whole at the start of its output block,
+     * mpegtsmux takes only a GAP's start (WI-P2-1 F2). */
+    enum class Down { unknown, audio, mux, other } down = Down::unknown;
     gint64 block_ns = 0;            // the audio aggregator's output block
     /* PCM out (B-83, task thread only): the caps' rate and the last FADE_NS of sound out; the next
      * edge fades that out while `sounding`, and data after silence fades in over `fade_in_left`. */
@@ -222,6 +248,13 @@ struct Run {
     mrts::PcmTail tail;
     gsize fade_in_left = 0, fade_in_total = 0;
 };
+
+/* Under the lock: what B-259 learnt of the data out is void (an absence, a flush, a re-anchor). */
+static void aw_pull_reset(Run& r) {
+    r.out_start = r.out_end = -1;
+    r.out_step = 0;
+    r.pull_ns = 0;
+}
 
 #define GST_TYPE_MRALIGNWATCH (gst_mralignwatch_get_type())
 G_DECLARE_FINAL_TYPE(GstMrAlignWatch, gst_mralignwatch, GST, MRALIGNWATCH, GstElement)
@@ -263,6 +296,9 @@ static void aw_loop(gpointer data);
 static bool aw_gapped(const Run& r);
 static bool aw_paced_gaps(const Run& r);
 static gint64 aw_piece(const Run& r);
+static gint64 aw_due(const Run& r, const Item& h);
+static gint64 aw_pull_hole(const Run& r, const Item& h);
+static const Item* aw_hole(const Run& r);
 
 /* --- time ------------------------------------------------------------------------------- */
 
@@ -413,6 +449,7 @@ static Snap aw_snap(GstMrAlignWatch* self) {
     s.fall_after = r.fall_after;
     s.silence_limit = aw_limit(self);
     s.absences = r.absences;
+    s.backlog_window = r.backlog_until != 0;
     s.stale_buffers = r.stale_buffers;
     s.stale_time = r.stale_time;
     s.gaps = r.gaps;
@@ -518,13 +555,16 @@ static void aw_wake(GstMrAlignWatch* self) {
 static void aw_enqueue(GstMrAlignWatch* self, Item&& it, gint64 pace) {
     Run& r = *self->run;
     const bool was_empty = r.fifo.empty();
-    const bool armed = r.sleeping && it.timed && it.start + pace - RELEASE_SLACK_NS >= r.wake_at;
+    const gint64 pulled = was_empty ? r.pull_ns + aw_pull_hole(r, it) : 0;   // B-259
+    const bool armed =
+        r.sleeping && it.timed && it.start + pace - pulled - RELEASE_SLACK_NS >= r.wake_at;
     if (it.timed && aw_data(it))
         r.tail_end = aw_first_data(r) ? std::max(r.tail_end, it.end) : it.end;
     if (aw_gap_item(it)) r.gap_items++;
     r.level_bytes += it.bytes;
     r.fifo.push_back(std::move(it));
-    if (was_empty && !armed) aw_wake(self);
+    /* A hole it closes may be due before it: the task gaps it then (B-259). */
+    if (was_empty && (!armed || aw_hole(r))) aw_wake(self);
 }
 
 /* Under the lock: an item left. A full episode ends once the queue drained to half, so a
@@ -574,8 +614,8 @@ static void aw_burst_check(Run& r, const Item& it, gint64 now) {
     if (now >= r.burst_until || caught_up || own) r.burst = false;
 }
 
-/* Under the lock: an arrival (data or a GAP) at `now`. */
-static void aw_arrival(GstMrAlignWatch* self, gint64 now, guint* pending) {
+/* Under the lock: an arrival (data, or a GAP with `gap`) at `now`. */
+static void aw_arrival(GstMrAlignWatch* self, gint64 now, guint* pending, bool gap = false) {
     Run& r = *self->run;
     if (r.stall_hold) aw_burst(r, now);   // the common stall it was held over ends
     r.stall_hold = false;
@@ -595,7 +635,18 @@ static void aw_arrival(GstMrAlignWatch* self, gint64 now, guint* pending) {
     if (r.upstream_blocked) r.blocked_since = now;
     r.eos_held = false;   // data after a held EOS: the stream started again, a rejoin
     if (r.state == AwState::present) return;
-    if (r.state == AwState::absent) r.discont = true;   // a rejoin is placed by PTS
+    if (r.state == AwState::absent) {
+        r.discont = true;   // a rejoin is placed by PTS
+        /* Back from a short stall on data: its backlog window opens; any other rejoin closes an
+         * open one (MR-065). */
+        if (r.backlog_armed && !gap && now - r.absent_at < REJOIN_SHORT_NS) {
+            r.backlog_until = now + REJOIN_BACKLOG_NS;
+            r.backlog_used = false;
+        } else {
+            r.backlog_until = 0;
+        }
+        r.backlog_armed = false;
+    }
     r.state = AwState::present;
     *pending |= MSG_STATE;
     GST_INFO_OBJECT(self, "input %s present", r.input.c_str());
@@ -677,6 +728,7 @@ static void aw_reanchor(GstMrAlignWatch* self, gint64 anchor, guint* pending, It
     if (cur && cur->timed) aw_shift(*cur, delta);   // timed as what comes next
     r.catching_up = true;
     r.discont = true;
+    aw_pull_reset(r);   // its content moved: no step or lead carries over (B-259)
     aw_wake(self);   // what it queued is due at its new time
     *pending |= MSG_ANCHOR;
     if (was == 0)
@@ -762,6 +814,19 @@ static GstFlowReturn aw_discard(GstMrAlignWatch* self, GstMiniObject* obj, guint
     return GST_FLOW_OK;
 }
 
+/* Under the lock: a stale arrival in its rejoin's backlog window (running time, so with or without
+ * durations), within the pace ceiling (B-205): a stall's in-flight backlog (MR-065). The first one
+ * kept out uses the window up for REJOIN_REARM_NS. */
+static bool aw_rejoin_backlog(Run& r, gint64 now, gint64 lateness) {
+    if (r.backlog_until && now >= r.backlog_until) r.backlog_until = 0;
+    if (!r.backlog_until || !r.catching_up || aw_past(lateness)) return false;
+    if (!r.backlog_used) {
+        r.backlog_used = true;
+        r.backlog_at = now;
+    }
+    return true;
+}
+
 /* Data in. Takes `obj` (a buffer, or a list with `is_list`). */
 static GstFlowReturn aw_take_data(GstMrAlignWatch* self, GstMiniObject* obj, bool is_list) {
     guint pending = 0;
@@ -828,10 +893,12 @@ static GstFlowReturn aw_take_data(GstMrAlignWatch* self, GstMiniObject* obj, boo
             r.stale_time += (guint64)(e - s);
             stale_spans.emplace_back(s, e);
         }
-        /* Observed all the same, oldest first, each at its own lateness (B-81). */
+        /* Observed all the same, oldest first, each at its own lateness (B-81); a rejoin's
+         * in-flight backlog is not (MR-065). */
         if (clocked)
             for (auto s = stale_spans.rbegin(); s != stale_spans.rend(); ++s)
-                aw_observe(self, now, now - s->first, &pending);
+                if (!aw_rejoin_backlog(r, now, now - s->first))
+                    aw_observe(self, now, now - s->first, &pending);
         it.obj = GST_MINI_OBJECT_CAST(l);
         if (dropped) {
             r.discont = true;
@@ -851,8 +918,11 @@ static GstFlowReturn aw_take_data(GstMrAlignWatch* self, GstMiniObject* obj, boo
         }
         if (clocked && it.timed) aw_observe(self, now, it.lateness, &pending, &it);
     } else {
-        /* Observed all the same (B-81), before its stale test: a move of the anchor places it. */
-        if (clocked && it.timed) aw_observe(self, now, it.lateness, &pending, &it);
+        /* Observed all the same (B-81), before its stale test: a move of the anchor places it.
+         * A rejoin's in-flight backlog is discarded unobserved (MR-065). */
+        const bool backlog = it.timed && clocked && r.planner.stale(it.start, it.end) &&
+                             aw_rejoin_backlog(r, now, it.lateness);
+        if (clocked && it.timed && !backlog) aw_observe(self, now, it.lateness, &pending, &it);
         /* The one drop (R21): what ends before the horizon, whose time already went out as
          * silence or this input's own content: a rejoin's backlog, a move's overlap (B-205). */
         if (it.timed && r.planner.stale(it.start, it.end)) {
@@ -864,6 +934,7 @@ static GstFlowReturn aw_take_data(GstMrAlignWatch* self, GstMiniObject* obj, boo
             return aw_discard(self, obj, pending);
         }
     }
+    if (it.timed) r.backlog_until = 0;   // kept: the rejoin's backlog is over (MR-065)
     if (!is_list && it.timed && it.end > it.start) r.unit_ns = it.end - it.start;
     it.bytes = is_list ? gst_buffer_list_calculate_size(GST_BUFFER_LIST_CAST(it.obj))
                        : gst_buffer_get_size(GST_BUFFER_CAST(it.obj));
@@ -980,7 +1051,7 @@ static gboolean aw_take_event(GstMrAlignWatch* self, GstEvent* event) {
             if (clocked) {
                 it.arrived = now;
                 aw_thaw(self, now);
-                aw_arrival(self, now, &pending);
+                aw_arrival(self, now, &pending, true);
                 aw_burst_check(r, it, now);
             }
             if (r.sparse) {
@@ -1034,6 +1105,9 @@ static gboolean aw_sink_event(GstPad* pad, GstObject* parent, GstEvent* event) {
             r.fade_in_left = 0;
             r.tail.reset();
             r.catching_up = false;   // nothing is stale after a flush
+            aw_pull_reset(r);
+            r.backlog_armed = false;
+            r.backlog_until = 0;
             r.pace_run = false;
             r.burst = r.resume_next = r.stall_hold = false;
             r.quiet_started = false;
@@ -1183,7 +1257,15 @@ static void aw_sync_segment(GstMrAlignWatch* self, gint64 anchor) {
         aw_push_moved(self, anchor);
 }
 
-/* The element our src pad feeds, through ghost pads (a live branch's bin); NULL: unlinked. */
+/* An element that passes every buffer and event on unchanged, one pad each way. */
+static bool aw_passes_through(GstElement* el) {
+    GstElementFactory* f = gst_element_get_factory(el);
+    const gchar* name = f ? gst_plugin_feature_get_name(GST_PLUGIN_FEATURE(f)) : NULL;
+    return name && (g_str_equal(name, "taginject") || g_str_equal(name, "identity"));
+}
+
+/* The element our src pad feeds, through ghost pads (a live branch's bin) and pass-through
+ * elements; NULL: unlinked. */
 static GstElement* aw_downstream(GstMrAlignWatch* self) {
     GstPad* pad = gst_pad_get_peer(self->srcpad);
     for (int hop = 0; pad && hop < 16; hop++) {
@@ -1197,8 +1279,16 @@ static GstElement* aw_downstream(GstMrAlignWatch* self) {
             }
         } else {
             GstElement* el = gst_pad_get_parent_element(pad);
-            gst_object_unref(pad);
-            return el;
+            if (!el || !aw_passes_through(el)) {
+                gst_object_unref(pad);
+                return el;
+            }
+            /* A pass-through (a language route's taginject): what it feeds. */
+            if (GstPad* src = gst_element_get_static_pad(el, "src")) {
+                next = gst_pad_get_peer(src);
+                gst_object_unref(src);
+            }
+            gst_object_unref(el);
         }
         gst_object_unref(pad);
         pad = next;
@@ -1207,22 +1297,31 @@ static GstElement* aw_downstream(GstMrAlignWatch* self) {
     return NULL;
 }
 
-/* Task thread, not under the lock: what the src pad feeds, learnt once it feeds something. */
+/* Task thread: what the src pad feeds, learnt once it feeds something. Found outside the lock,
+ * set under it (the only writer is this thread, so its unlocked read here is safe). */
 static void aw_learn_downstream(GstMrAlignWatch* self) {
     Run& r = *self->run;
     if (r.down != Run::Down::unknown) return;
     GstElement* el = aw_downstream(self);
     if (!el) return;
+    Run::Down down = Run::Down::other;
+    gint64 block_ns = 0;
     if (GST_IS_AUDIO_AGGREGATOR(el)) {
         guint64 block = 0;
         g_object_get(el, "output-buffer-duration", &block, NULL);
-        r.block_ns = std::max<gint64>(block ? (gint64)block : DEFAULT_AUDIO_BLOCK, GST_MSECOND);
-        r.down = Run::Down::audio;
-    } else {
-        r.down = Run::Down::other;
+        block_ns = std::max<gint64>(block ? (gint64)block : DEFAULT_AUDIO_BLOCK, GST_MSECOND);
+        down = Run::Down::audio;
+    } else if (GST_IS_AGGREGATOR(el)) {
+        down = Run::Down::mux;
     }
+    g_mutex_lock(&self->lock);
+    if (down == Run::Down::audio) r.block_ns = block_ns;
+    r.down = down;
+    g_mutex_unlock(&self->lock);
     GST_DEBUG_OBJECT(self, "feeds %s%s", GST_ELEMENT_NAME(el),
-                     r.down == Run::Down::audio ? ", an audio aggregator" : "");
+                     down == Run::Down::audio ? ", an audio aggregator"
+                     : down == Run::Down::mux  ? ", an aggregator"
+                                               : "");
     gst_object_unref(el);
 }
 
@@ -1509,6 +1608,11 @@ static void aw_release(GstMrAlignWatch* self, gint64 now, bool clocked, guint* p
                 GstCaps* caps = NULL;
                 gst_event_parse_caps(ev, &caps);
                 aw_pcm_caps(self, caps);
+                {
+                    const GstStructure* st =
+                        caps && gst_caps_get_size(caps) ? gst_caps_get_structure(caps, 0) : nullptr;
+                    r.video = st && g_str_has_prefix(gst_structure_get_name(st), "video/");
+                }
                 if (r.caps_primed) {
                     /* The first caps after primed ones go only if they differ: on a pad with a
                      * stream, mpegtsmux answers a CAPS by resending PAT and PMT. */
@@ -1564,6 +1668,17 @@ static void aw_release(GstMrAlignWatch* self, gint64 now, bool clocked, guint* p
     const bool hole = pcm && it.timed && has_h && it.start >= h0 + HOLE_MIN_NS;
     if (hole) r.discont = true;
     if (it.timed) {
+        if (aw_data(it)) {
+            const gint64 pulled = aw_pull_hole(r, it);
+            r.pull_ns = pulled ? r.pull_ns + pulled
+                               : std::max<gint64>(r.pull_ns - r.out_step / HOLE_PULL_SLEW, 0);
+            /* The step is not learnt across a hole it closed up, so the next hole is too. */
+            if (!pulled && r.out_start >= 0 && it.start > r.out_start &&
+                it.start - r.out_start < GST_SECOND)
+                r.out_step = it.start - r.out_start;
+            r.out_start = it.start;
+            r.out_end = it.end;
+        }
         r.planner.emitted(it.end);
         /* Kept timed data from a present input: caught up, its gaps end (B-80). What an absent
          * one still had queued is no catch-up, nor a move's unmoved prefix (B-209): the gaps
@@ -1644,6 +1759,18 @@ static const Item* aw_next_timed(const Run& r) {
     return nullptr;
 }
 
+/* Under the lock: a present input toward a non-audio aggregator whose next data, queued, starts
+ * past a hole after what went out: its gap goes once the hole is due (MR-065). */
+static const Item* aw_hole(const Run& r) {
+    if (r.down != Run::Down::mux || r.sparse || r.state != AwState::present || r.eos_out ||
+        !r.planner.has_horizon())
+        return nullptr;
+    const Item* next = aw_next_timed(r);
+    if (!next || !aw_data(*next) || next->start - r.planner.horizon_ns() <= HOLE_GAP_NS)
+        return nullptr;
+    return next;
+}
+
 /* Under the lock: silence can make the input absent. An input whose EOS is queued ended, it is
  * not silent; a held EOS turns absent on its pop. */
 static bool aw_silence_counts(const Run& r) {
@@ -1697,6 +1824,10 @@ static bool aw_watch(GstMrAlignWatch* self, gint64 now, guint* pending,
             PaceRegistry::global().mute(r.member);
             r.state = AwState::absent;
             r.catching_up = true;
+            /* A video input that was in the pace, no window lately: a stall may follow (MR-065). */
+            r.backlog_armed = r.video && r.pace_run && now - r.backlog_at > REJOIN_REARM_NS;
+            aw_pull_reset(r);
+            r.absent_at = now;
             r.pace_run = false;
             r.absences++;
             *pending |= MSG_STATE;
@@ -1705,7 +1836,16 @@ static bool aw_watch(GstMrAlignWatch* self, gint64 now, guint* pending,
                             w / GST_MSECOND);
         }
     }
-    if (!aw_gapped(r)) return false;
+    if (!aw_gapped(r)) {
+        /* A hole in present data: one gap to its next data, at the hole's own time. */
+        const Item* hole = aw_hole(r);
+        if (!hole || now + RELEASE_SLACK_NS < r.planner.horizon_ns() + r.pace) return false;
+        const gint64 to = hole->start;
+        if (!r.planner.take(to + r.pace, r.pace, &to, gap)) return false;
+        r.gaps++;
+        r.discont = true;
+        return true;
+    }
     const Item* next = aw_next_timed(r);
     if (next && aw_unplaced(r, *next, now)) next = nullptr;   // gapped, behind the gaps (B-80)
     const gint64 next_start = next ? next->start : 0;
@@ -1720,6 +1860,23 @@ static bool aw_watch(GstMrAlignWatch* self, gint64 now, guint* pending,
     return true;
 }
 
+/* Under the lock: data toward no aggregator past a content hole it may close up (B-259): the
+ * hole, else 0. */
+static gint64 aw_pull_hole(const Run& r, const Item& h) {
+    if (!h.timed || !aw_data(h) || r.down != Run::Down::other || r.sparse ||
+        r.state != AwState::present || r.out_start < 0 || r.out_step <= 0)
+        return 0;
+    /* Content only: after a catch-up the horizon runs on with the gaps (B-259 review). */
+    const gint64 hole = h.start - std::max(r.out_start + r.out_step, r.out_end);
+    return hole > HOLE_GAP_NS && r.pull_ns + hole <= HOLE_PULL_MAX_NS ? hole : 0;
+}
+
+/* Under the lock: when the head is due, start + pace less what the input is pulled ahead by
+ * (B-259). */
+static gint64 aw_due(const Run& r, const Item& h) {
+    return h.start + r.pace - r.pull_ns - aw_pull_hole(r, h);
+}
+
 /* Under the lock, clocked: the task's next run, the earliest of the head's release, the next gap
  * piece, the W deadline while silence counts, the tick while gapped otherwise, the next report and
  * a held input's next release; an arrival due before it wakes the task earlier (aw_enqueue). */
@@ -1730,7 +1887,7 @@ static gint64 aw_deadline(GstMrAlignWatch* self, gint64 now) {
         const Item& h = r.fifo.front();
         if (!h.timed) return now;   // it came in while we posted: due at once
         at = std::min(at, aw_unplaced(r, h, now) ? h.arrived + PLACE_WAIT_NS
-                                                  : h.start + r.pace - RELEASE_SLACK_NS);
+                                                  : aw_due(r, h) - RELEASE_SLACK_NS);
     }
     /* Silence stops while the sink thread is held in us and the queue keeps the pace; its unblock
      * wakes us (aw_block_end). Behind the pace it runs on (B-204). W not taken since the last
@@ -1764,6 +1921,9 @@ static gint64 aw_deadline(GstMrAlignWatch* self, gint64 now) {
             if (!next || next->start > h) at = std::min(at, h + r.pace - RELEASE_SLACK_NS);
         }
     }
+    /* A hole in present data is gapped at its own time (MR-065). */
+    if (!aw_gapped(r) && aw_hole(r))
+        at = std::min(at, r.planner.horizon_ns() + r.pace - RELEASE_SLACK_NS);
     /* From then on time alone may lower the pace (a rotation, a skip): the group ticks (B-82). */
     if (r.member.member) at = std::min(at, r.snap.next_at);
     return at;
@@ -1830,7 +1990,7 @@ static void aw_loop(gpointer data) {
      * clock): at once, as from a queue, so a non-live upstream can preroll. */
     while (self->srcresult == GST_FLOW_OK && !r.fifo.empty()) {
         const Item& h = r.fifo.front();
-        if (h.timed && clocked && now < h.start + r.pace - RELEASE_SLACK_NS) break;
+        if (h.timed && clocked && now < aw_due(r, h) - RELEASE_SLACK_NS) break;
         if (clocked && aw_unplaced(r, h, now)) break;
         Snap late_snap;
         LateCue late;
@@ -2043,6 +2203,8 @@ static GstStateChangeReturn aw_change_state(GstElement* element, GstStateChange 
             g_mutex_lock(&self->lock);
             self->run->quiet_started = false;
             self->run->pace_run = false;   // the clock stops: no stretch spans the pause
+            self->run->backlog_armed = false;   // no stall spans it either (MR-065)
+            self->run->backlog_until = 0;
             aw_wake(self);
             g_mutex_unlock(&self->lock);
             break;
@@ -2149,6 +2311,7 @@ static void aw_get_property(GObject* object, guint prop_id, GValue* value, GPara
             case PROP_PASSES: g_value_set_uint64(value, s.passes); break;
             case PROP_FADES: g_value_set_uint64(value, s.fades); break;
             case PROP_ANCHOR: g_value_set_int64(value, s.anchor); break;
+            case PROP_BACKLOG_WINDOW: g_value_set_boolean(value, s.backlog_window); break;
             default: G_OBJECT_WARN_INVALID_PROPERTY_ID(object, prop_id, pspec); break;
         }
         return;
@@ -2415,6 +2578,11 @@ static void gst_mralignwatch_class_init(GstMrAlignWatchClass* klass) {
                            "ceiling: its running time moved this much later (less than 0: "
                            "earlier), so it plays late; 0 once within 3 s of house time.",
                            G_MININT64, G_MAXINT64, 0, ro));
+    g_object_class_install_property(
+        gobject_class, PROP_BACKLOG_WINDOW,
+        g_param_spec_boolean("backlog-window", "Backlog window",
+                             "A rejoin's backlog window is open (MR-065): until kept data, its 1 s, "
+                             "a flush or a pause.", FALSE, ro));
     /* After our own: the common ids are clear of these (MrtsHouseCommon::PROP_BASE). */
     MrtsHouseCommon::install(gobject_class);
 

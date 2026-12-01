@@ -317,8 +317,9 @@ class Rig:
         return probe
 
     def add(self, spec, live=False):
-        """One input; `chain`: elements between its appsrc and the element; `live`: added while
-        PLAYING, as bus_input_add does (link first, then run)."""
+        """One input; `chain`: elements between its appsrc and the element; `after`: between the
+        element and the aggregator; `live`: added while PLAYING, as bus_input_add does (link
+        first, then run)."""
         i = len(self.srcs)
         src = Gst.ElementFactory.make("appsrc", f"src{i}")
         for prop, v in (("is-live", True), ("format", Gst.Format.TIME), ("max-bytes", 0)):
@@ -347,12 +348,18 @@ class Rig:
             src.link(aw)
         tmpl = self.agg.get_pad_template("sink_%d" if self.mux else "sink_%u")
         pad = self.agg.request_pad(tmpl, f"sink_{PID0 + i}" if self.mux else f"sink_{i}", None)
-        aw.get_static_pad("src").link(pad)
+        after = Gst.parse_bin_from_description(spec["after"], True) if "after" in spec else None
+        if after is not None:
+            self.pipe.add(after)
+            aw.link(after)
+            after.get_static_pad("src").link(pad)
+        else:
+            aw.get_static_pad("src").link(pad)
         self.srcs.append(src)
         self.aws.append(aw)
         self.pads.append(pad)
         if live:
-            for el in (aw, chain, src):
+            for el in (after, aw, chain, src):
                 if el is not None:
                     el.sync_state_with_parent()
 
@@ -2367,9 +2374,10 @@ check(f"hole doubling: the pace stays at the late input's 3.5 s, never doubling 
       f"{max(late_paces, default=0) / MS:.0f} ms from 5 s on)",
       late_paces and max(late_paces) <= 3500 * MS + 300 * MS)
 check(f"hole doubling: the mux keeps sending (longest wait between outputs {in_ms(gap)} ms, "
-      f"content 8-24 s), the held input gapped across each of its holes (absent "
-      f"{r.prop(0, 'absences')} times), EOS, no error",
-      gap is not None and gap <= 500 * MS and r.prop(0, "absences") >= 5 and eos and not r.errors)
+      f"content 8-24 s), the held input gapped across each of its holes ({r.prop(0, 'gaps')} gaps, "
+      f"absent {r.prop(0, 'absences')} times: a hole before queued data is gapped present, "
+      f"B-259), EOS, no error",
+      gap is not None and gap <= 500 * MS and r.prop(0, "gaps") >= 5 and eos and not r.errors)
 r.stop()
 
 print("\n--- mpegtsmux: (B4) a held input with a hole at its head is silent, so gapped ---")
@@ -2390,8 +2398,9 @@ r.run({0: [("call", _jump), ("eos",)], 1: [("rt", 0, 600, 1000), ("eos",)]})
 eos = r.wait(lambda: r.eos_at is not None, 8.0)
 gap = out_gap(r, 1500, 4000)
 check(f"held hole: the mux never waits through it (longest wait between outputs {in_ms(gap)} ms, "
-      f"content 1.5-4 s), input 0 absent over it ({r.prop(0, 'absences')})",
-      gap is not None and gap <= 600 * MS and r.prop(0, "absences") >= 1)
+      f"content 1.5-4 s), input 0 gapped over it ({r.prop(0, 'gaps')} gaps, absent "
+      f"{r.prop(0, 'absences')}: B-259)",
+      gap is not None and gap <= 600 * MS and r.prop(0, "gaps") >= 1)
 check("held hole: both inputs' buffers all written at their PTS, EOS, no error",
       r.pes_ok(0, list(range(100)) + list(range(300, 600))) and r.pes_ok(1, range(600))
       and eos and not r.errors)
@@ -3104,6 +3113,398 @@ if GstCheck is not None:
     # A push held downstream is no freeze, a gap's as a buffer's (B-56).
     check(f"a gap push held 400 ms downstream, the input absent: no freeze ({stops[:1]})",
           held and not stops)
+
+# (M) MR-065: a burn-in transcoder's video into mpegtsmux, 40 ms access units with no duration (as
+# mrtsdemux's video pads), beside a 302M input on time. A short stall's in-flight backlog is
+# discarded without lifting the pace; a later return, a long absence or audio still lift it (B-81).
+H264_AU = "video/x-h264,stream-format=(string)byte-stream,alignment=(string)au"
+
+
+def _video(i, plan, dur=None):
+    """Input i's 40 ms access units: plan [(k0, k1, lag_ms)], unit k at content k x 40 ms + lag; a
+    callable in the plan runs there."""
+    def go():
+        for step in plan:
+            if callable(step):
+                step()
+                continue
+            k0, k1, lag = step
+            for k in range(k0, k1):
+                r.sleep_until(r.at(k * 40 + lag))
+                b = Gst.Buffer.new_wrapped(b"\x00\x00\x00\x01\x09\xf0" + k.to_bytes(4, "big") * 8)
+                b.pts = r.at(k * 40)
+                if dur is not None:
+                    b.duration = dur
+                r.srcs[i].emit("push-buffer", b)
+    return go
+
+
+def _run_video(plan, end_ms=6000):
+    """Input 0 the video by `plan`, input 1 302M on time to `end_ms`: (EOS seen, pace reads)."""
+    global r
+    r = Rig("mpegtsmux", [{"caps": H264_AU}, {}])
+    poll = Poller(r, 0)
+    r.run({0: [("call", _video(0, plan)), ("eos",)], 1: [("rt", 0, end_ms // 10, 0), ("eos",)]})
+    eos = r.wait(lambda: r.eos_at is not None)
+    return eos, poll.stop()
+
+
+def _kept_from(i, ms):
+    return [x for x in r.released(i) if x[2] >= r.at(ms)]
+
+
+def _reached(reads, ns, from_ms):
+    """Content ms at which the pace first read `ns` or more, from content `from_ms` on."""
+    t = [c for c, p in reads if c >= r.at(from_ms) and p >= ns]
+    return in_ms(t[0] - r.t0) if t else None
+
+
+print("\n--- mpegtsmux: (M1) a short stall of a video without durations: its backlog lifts no pace ---")
+# 300 ms late; at content 3 s its producer's 600 ms in flight come 200 ms later (silent 240 ms,
+# absent past W 120 ms), then a 200 ms hole in its content and on at 300 ms again (the gate's splice).
+eos, reads = _run_video([(0, 75, 300), (75, 90, 500), (95, 150, 300)])
+check(f"short stall: absent once, its in-flight backlog stale ({r.prop(0, 'stale-buffers')} units), "
+      f"the pace stays at its 300 ms (max {in_ms(max(p for _c, p in reads))} ms, target "
+      f"{in_ms(r.prop(0, 'pace-target'))} ms)",
+      r.prop(0, "absences") == 1 and r.prop(0, "stale-buffers") >= 10
+      and max(p for _c, p in reads) <= 300 * MS + SLACK and r.prop(0, "pace-target") <= 300 * MS + SLACK)
+check(f"short stall: what follows the hole goes out ({len(_kept_from(0, 3800))} of 55 units); EOS, no error",
+      len(_kept_from(0, 3800)) >= 50 and eos and not r.errors)
+r.stop()
+
+print("\n--- mpegtsmux: (M2) back steadily 300 ms later after a short stall, no durations: the pace follows ---")
+# The HIGH case of the review: a duration-less input must not stay discarded. The window is 1 s
+# of running time, so the pace starts rising then, and slews (B-80).
+eos, reads = _run_video([(0, 75, 300), (75, 200, 600)], end_ms=8000)
+up = _reached(reads, 570 * MS, 3000)
+check(f"later after a short stall: the pace reaches its 600 ms (at content {up} ms, by 6.5 s); "
+      f"absent once", up is not None and up <= 6500 and r.prop(0, "absences") == 1)
+check(f"later after a short stall: released again ({len(_kept_from(0, 6000))} of 50 units from 6 s); "
+      f"EOS, no error", len(_kept_from(0, 6000)) >= 45 and eos and not r.errors)
+r.stop()
+
+print("\n--- mpegtsmux: (M3) a video 300 ms late from its start: no window, the pace as before ---")
+eos, reads = _run_video([(0, 100, 300)], end_ms=4000)
+up = _reached(reads, 270 * MS, 0)
+check(f"start: the pace reaches its 300 ms by content 1.5 s (at {up} ms); EOS, no error",
+      up is not None and up <= 1500 and eos and not r.errors)
+r.stop()
+
+print("\n--- mpegtsmux: (M4) the same stall twice within 10 s: the second backlog counts ---")
+# A flapping input gets one window: the second stall's 200 ms is its lateness (B-81).
+eos, reads = _run_video([(0, 50, 300), (50, 65, 500), (70, 100, 300), (100, 115, 500), (120, 200, 300)],
+                        end_ms=8000)
+check(f"two stalls 2 s apart: absent twice, the first moves no pace, the second lifts it toward "
+      f"500 ms (target {in_ms(r.prop(0, 'pace-target'))} ms)",
+      r.prop(0, "absences") == 2 and max(p for c, p in reads if c < r.at(3900)) <= 300 * MS + SLACK
+      and r.prop(0, "pace-target") >= 450 * MS)
+check("two stalls: EOS, no error", eos and not r.errors)
+r.stop()
+
+print("\n--- mpegtsmux: (M5) the same stall on a 302M input: its replay counts as before (B-81) ---")
+r = Rig("mpegtsmux", [{}, {}])
+r.run({0: [("rt", 0, 300, 300), ("rt", 300, 360, 500), ("rt", 380, 600, 300), ("eos",)],
+       1: [("rt", 0, 600, 0), ("eos",)]})
+eos = r.wait(lambda: r.eos_at is not None)
+check(f"302M stall: absent once, the target takes its 500 ms (got {in_ms(r.prop(0, 'pace-target'))} ms); "
+      f"EOS, no error", r.prop(0, "absences") == 1 and r.prop(0, "pace-target") >= 450 * MS
+      and eos and not r.errors)
+r.stop()
+
+print("\n--- mpegtsmux: (M6) a blip that keeps nothing out, then a stall 7 s later: no pace either time ---")
+# The blip: 200 ms of content missing, back early (nothing stale): its window keeps nothing out and
+# so leaves the next one free (B-258); the stall 7 s on is the gate's splice.
+eos, reads = _run_video([(0, 25, 300), (30, 50, 250), (50, 200, 300), (200, 215, 500), (220, 260, 300)],
+                        end_ms=10400)
+check(f"blip then stall: absent twice, the pace stays at its 300 ms (max {in_ms(max(p for _c, p in reads))} "
+      f"ms, target {in_ms(r.prop(0, 'pace-target'))} ms); EOS, no error",
+      r.prop(0, "absences") == 2 and max(p for _c, p in reads) <= 300 * MS + SLACK
+      and r.prop(0, "pace-target") <= 300 * MS + SLACK and eos and not r.errors)
+r.stop()
+
+_seen = {}
+
+
+def _note(key):
+    def go():
+        _seen[key] = r.prop(0, "backlog-window")
+    return go
+
+
+def _sink_event(make):
+    """Sends make() into input 0's watch, made then: the rig is the case's own."""
+    def go():
+        r.aws[0].get_static_pad("sink").send_event(make())
+    return go
+
+
+print("\n--- mpegtsmux: (M7) a short absence ended by a GAP: no window, its backlog counts (B-81) ---")
+_seen.clear()
+eos, reads = _run_video([(0, 75, 300), lambda: r.sleep_until(r.at(3000 + 500)),
+                         _sink_event(lambda: Gst.Event.new_gap(r.at(3000), 40 * MS)), _note("gap"),
+                         (76, 90, 500), (95, 150, 300)])
+check(f"GAP rejoin: no window after it ({_seen.get('gap')}), the target takes its 500 ms "
+      f"({in_ms(r.prop(0, 'pace-target'))} ms); EOS, no error",
+      _seen.get("gap") is False and r.prop(0, "pace-target") >= 450 * MS and eos and not r.errors)
+r.stop()
+
+print("\n--- mpegtsmux: (M8) a flush ends an open window ---")
+_seen.clear()
+eos, reads = _run_video([(0, 75, 300), (75, 80, 500), _note("open"),
+                         _sink_event(Gst.Event.new_flush_start),
+                         _sink_event(lambda: Gst.Event.new_flush_stop(True)), _note("flushed")], end_ms=3400)
+check(f"flush: the window open on the rejoin ({_seen.get('open')}), closed by the flush "
+      f"({_seen.get('flushed')})", _seen.get("open") is True and _seen.get("flushed") is False)
+r.stop()
+
+
+def _pause_play():
+    r.pipe.set_state(Gst.State.PAUSED)
+    r.pipe.get_state(2 * S)
+    _seen["paused"] = r.prop(0, "backlog-window")
+    r.pipe.set_state(Gst.State.PLAYING)
+
+
+print("\n--- mpegtsmux: (M9) PLAYING -> PAUSED ends an open window ---")
+_seen.clear()
+eos, reads = _run_video([(0, 75, 300), (75, 80, 500), _note("open"), _pause_play], end_ms=3400)
+check(f"pause: the window open on the rejoin ({_seen.get('open')}), closed by the pause "
+      f"({_seen.get('paused')})", _seen.get("open") is True and _seen.get("paused") is False)
+r.stop()
+
+print("\n--- mpegtsmux: (M10) a GAP rejoin while a used window is open closes it ---")
+# The window opened at 3.5 s and kept the backlog out; a second absence ended by a GAP at 3.9 s
+# must close it, so the 680 ms of stale content that follows counts (B-81; over the 0.5 s span).
+_seen.clear()
+eos, reads = _run_video([(0, 75, 300), (75, 80, 500), _note("open"), lambda: r.sleep_until(r.at(3900)),
+                         _sink_event(lambda: Gst.Event.new_gap(r.at(3360), 40 * MS)), _note("gap"),
+                         (85, 102, 520), (106, 160, 300)], end_ms=6600)
+check(f"GAP rejoin in an open window: open ({_seen.get('open')}), closed by the GAP rejoin "
+      f"({_seen.get('gap')}), what follows lifts the target ({in_ms(r.prop(0, 'pace-target'))} ms); "
+      f"EOS, no error", _seen.get("open") is True and _seen.get("gap") is False
+      and r.prop(0, "pace-target") >= 450 * MS and eos and not r.errors)
+r.stop()
+
+print("\n--- mpegtsmux: (M11) an absence of 560 ms while a used window is open closes it ---")
+# Silent from 3.66 s, absent from about 3.78 s, back at about 4.34 s: inside the first window's
+# 1 s, but no stall: the window closes and the 740 ms late content counts (B-81).
+_seen.clear()
+eos, reads = _run_video([(0, 75, 300), (75, 80, 500), _note("open"), (90, 92, 740), _note("back"),
+                         (92, 110, 740), (115, 200, 300)], end_ms=8000)
+check(f"long absence in an open window: open ({_seen.get('open')}), closed on the return "
+      f"({_seen.get('back')}), absent twice, the target takes its 740 ms "
+      f"({in_ms(r.prop(0, 'pace-target'))} ms); EOS, no error",
+      _seen.get("open") is True and _seen.get("back") is False and r.prop(0, "absences") == 2
+      and r.prop(0, "pace-target") >= 650 * MS and eos and not r.errors)
+r.stop()
+
+# (S) MR-065 follow-up, B-259: a content hole (the OCC sim's splice) is no stall and no wait. The
+# burn-in's video watch (toward no aggregator, a group of its own, held 600 ms by its cues as on
+# the gate) feeds the muxer's video watch, beside a 302M input on time.
+BURNIN = "mralignwatch name=bi aligner=burnin input=video seed-lateness=600000000"
+HOLD = "queue min-threshold-buffers=16 max-size-buffers=0 max-size-time=0 max-size-bytes=0"
+
+
+def _burnin(plan, end_ms, hold=False, props=None, member=False):
+    """Input 0 the video by `plan` through the burn-in watch (and a chain held by 16 frames, as a
+    decode/encode chain is), input 1 302M on time; `member`: input 2 another burn-in member, heard
+    throughout. (EOS seen, [(clock, pts)] the burn-in pushed)."""
+    global r
+    chain = BURNIN + (" ! " + HOLD if hold else "")
+    inputs = [{"caps": H264_AU, "chain": chain, "props": props or {}}, {}]
+    if member:
+        inputs.append({"chain": "mralignwatch name=bi2 aligner=burnin input=cue seed-lateness=600000000"})
+    r = Rig("mpegtsmux", inputs)
+    out = []
+
+    def probe(_pad, info):
+        out.append((r.now(), info.get_buffer().pts))
+        return Gst.PadProbeReturn.OK
+    r.pipe.get_by_name("bi").get_static_pad("src").add_probe(Gst.PadProbeType.BUFFER, probe)
+    plans = {0: [("call", _video(0, plan)), ("eos",)], 1: [("rt", 0, end_ms // 10, 0), ("eos",)]}
+    if member:
+        plans[2] = [("rt", 0, end_ms // 10, 100), ("eos",)]
+    r.run(plans)
+    eos = r.wait(lambda: r.eos_at is not None)
+    return eos, out
+
+
+def _late(out, a_ms, b_ms):
+    """Median of how late the burn-in pushed its units of content a..b ms (ns)."""
+    return median([t - p for t, p in out if r.at(a_ms) <= p < r.at(b_ms)])
+
+
+def _first_late(out, ms):
+    return next((t - p for t, p in out if p == r.at(ms)), None)
+
+
+def _wait(out, a_ms, b_ms):
+    """The longest wait between two of the burn-in's pushes of content a..b ms (ns)."""
+    ts = [t for t, p in out if r.at(a_ms) <= p < r.at(b_ms)]
+    return max((b - a for a, b in zip(ts, ts[1:])), default=None)
+
+
+print("\n--- burn-in: (S1) a 200 ms hole keeps the frame step, and the lead is given back ---")
+# The gate's splice: units 75-79 (content 3.0-3.2 s) never come. The unit after the hole goes out
+# one step after the last, 200 ms ahead of its pace; that lead falls by 1/50 of each step, ~10 s.
+eos, out = _burnin([(0, 75, 100), (80, 350, 100)], 14000)
+warm, first = _late(out, 1000, 2960), _first_late(out, 3200)
+mid, end = _late(out, 7800, 8200), _late(out, 13400, 14000)
+check(f"200 ms hole: no pause (longest wait {in_ms(_wait(out, 2500, 4000))} ms), the unit after it "
+      f"out 200 ms ahead ({in_ms(first)} ms late against {in_ms(warm)} ms)",
+      _wait(out, 2500, 4000) <= 100 * MS and first is not None and first <= warm - 150 * MS)
+check(f"200 ms hole: the lead given back, ~100 ms at 5 s ({in_ms(mid)} ms late), none at 10 s "
+      f"({in_ms(end)} ms late)",
+      mid is not None and abs(mid - (warm - 100 * MS)) <= 25 * MS
+      and end is not None and abs(end - warm) <= 15 * MS)
+check(f"200 ms hole: the muxer's video never absent ({r.prop(0, 'absences')}), nothing stale "
+      f"({r.prop(0, 'stale-buffers')}); EOS, no error",
+      r.prop(0, "absences") == 0 and r.prop(0, "stale-buffers") == 0 and eos and not r.errors)
+r.stop()
+
+print("\n--- burn-in: (S2) a 600 ms hole waits as before ---")
+eos, out = _burnin([(0, 75, 100), (90, 200, 100)], 8000)
+warm, first = _late(out, 1000, 2960), _first_late(out, 3600)
+check(f"600 ms hole: waited out (longest wait {in_ms(_wait(out, 2500, 4500))} ms), the unit after "
+      f"it at its pace ({in_ms(first)} ms late against {in_ms(warm)} ms); EOS, no error",
+      _wait(out, 2500, 4500) >= 600 * MS and first is not None and abs(first - warm) <= 15 * MS
+      and eos and not r.errors)
+r.stop()
+
+print("\n--- burn-in: (S2b) two holes within 10 s add up to 500 ms at most ---")
+# 280 ms at 2.0 s is closed up; 320 ms at 4.28 s with ~235 ms of lead left would make 555: waited
+# out, the lead it still has kept.
+eos, out = _burnin([(0, 50, 100), (57, 107, 100), (115, 200, 100)], 8000)
+warm, second = _late(out, 1000, 1960), _first_late(out, 4600)
+check(f"two holes: the first closed up (longest wait {in_ms(_wait(out, 1500, 2500))} ms), the "
+      f"second waited out ({in_ms(_wait(out, 4000, 5000))} ms), the lead kept "
+      f"({in_ms(second)} ms late against {in_ms(warm)} ms); EOS, no error",
+      _wait(out, 1500, 2500) <= 100 * MS and _wait(out, 4000, 5000) >= 320 * MS
+      and second is not None and abs(second - (warm - 235 * MS)) <= 25 * MS and eos and not r.errors)
+r.stop()
+
+print("\n--- mpegtsmux: (S3) a present input's hole is gapped at its own time, the mux never waits ---")
+# Input 0 100 ms late under a 600 ms pace, content 3.0-3.2 s missing: its next data is queued, so
+# the hole goes as a GAP at 3.0 s + pace, not after W (250 ms here, as the gate's 121-233 ms).
+r = Rig("mpegtsmux", [{"props": {"silence-floor": 250 * MS}}, {"props": {"seed-lateness": 600 * MS}}])
+r.run({0: [("rt", 0, 300, 100), ("rt", 320, 600, 100), ("eos",)], 1: [("rt", 0, 600, 0), ("eos",)]})
+eos = r.wait(lambda: r.eos_at is not None)
+hole = [g for g in r.released(0, "gap") if r.at(2990) <= g[2] <= r.at(3010)]
+gap = out_gap(r, 2500, 4500)
+check(f"present hole: a GAP from 3.0 s ({len(hole)}) pushed at the pace "
+      f"({in_ms(hole[0][1] - hole[0][2]) if hole else None} ms after its time), never absent "
+      f"({r.prop(0, 'absences')})",
+      hole and abs(hole[0][1] - hole[0][2] - 600 * MS) <= SLACK and r.prop(0, "absences") == 0)
+check(f"present hole: the mux never waits (longest wait between outputs {in_ms(gap)} ms); both "
+      f"inputs' buffers written at their PTS, EOS, no error",
+      gap is not None and gap <= 120 * MS and r.pes_ok(0, list(range(300)) + list(range(320, 600)))
+      and r.pes_ok(1, range(600)) and eos and not r.errors)
+r.stop()
+
+
+def _pes_late(r, i, a_ms, b_ms):
+    """(content ms, how late it left the mux, ns) of input i's PES of content a..b ms."""
+    with r.lock:
+        out = list(r.out)
+    res = []
+    for t, _p, _n, data, _c in out:
+        for off in range(0, len(data) - 187, 188):
+            p = data[off:off + 188]
+            pid, afc = ((p[1] & 0x1F) << 8) | p[2], (p[3] >> 4) & 3
+            if pid != PID0 + i or not p[1] & 0x40 or not afc & 1:
+                continue
+            h = (p[5 + p[4]:] if afc == 3 else p[4:])[9:14]
+            pts = ((h[0] >> 1) & 7) << 30 | h[1] << 22 | (h[2] >> 1) << 15 | h[3] << 7 | h[4] >> 1
+            rt = r.t0 + (pts - pts90(r.t0)) % WRAP * S // 90000
+            if r.at(a_ms) <= rt < r.at(b_ms):
+                res.append(((rt - r.t0) / MS, t - rt))
+    return res
+
+
+print("\n--- mpegtsmux: (S4) a splice through the burn-in and a 16-frame chain: D_e does not rise ---")
+# The gate's chain: the burn-in watch, a chain held by frame count, the muxer's video watch (W at
+# least 230 ms, as muy0d6's 228) and a 302M input. Before B-259 the burn-in paused for the hole,
+# the chain stopped, and the mux held the 302M input for W: RIST D_e rose (1020 -> 1230).
+_PY = os.path.normpath(os.path.join(_HERE, "..", "..", "..", "..", "plugins", "mpegts-core", "py"))
+sys.path.insert(0, _PY)
+import egress_core as ec  # noqa: E402
+
+eos, out = _burnin([(0, 100, 100), (105, 250, 100)], 10000, hold=True,
+                   props={"silence-floor": 230 * MS})
+late = _pes_late(r, 1, 2000, 9000)
+delay = ec.EgressDelay(ec.EgressConfig())
+raises = [e for _c, lam in late for e in delay.on_pes(lam, ec.EgressDelay.eps_ns(1200))
+          if e[0] == "d-e-raise"]
+# The chain is 640 ms deep: the video's hole at 4.0 s meets the 302M input's content near 3.3 s.
+before = max((lam for c, lam in late if c < 3000), default=None)
+after = max((lam for c, lam in late if 3000 <= c < 5000), default=None)
+check(f"splice: the 302M input's take at the splice (content 3-5 s) {in_ms(after)} ms against "
+      f"{in_ms(before)} ms before, D_e {in_ms(delay.d_e)} ms with no raise ({len(raises)})",
+      before is not None and after is not None and after <= before + 40 * MS and not raises)
+check(f"splice: the muxer's video never absent ({r.prop(0, 'absences')}), nothing stale "
+      f"({r.prop(0, 'stale-buffers')}); EOS, no error",
+      r.prop(0, "absences") == 0 and r.prop(0, "stale-buffers") == 0 and eos and not r.errors)
+r.stop()
+
+print("\n--- burn-in: (S5) back after a 4.6 s outage: at its pace, nothing pulled ---")
+# The hole is measured in content, not from the horizon the gaps moved on; an absence ends
+# what the watch learnt of its step and lead.
+eos, out = _burnin([(0, 75, 100), (190, 300, 100)], 12000)
+bi = r.pipe.get_by_name("bi")
+warm, first, later = _late(out, 1000, 2960), _first_late(out, 7600), _first_late(out, 8600)
+check(f"4.6 s outage: absent ({bi.get_property('absences')}), back at its pace ({in_ms(first)} ms, "
+      f"{in_ms(later)} ms 1 s on, against {in_ms(warm)} ms); EOS, no error",
+      bi.get_property("absences") >= 1 and first is not None and abs(first - warm) <= 15 * MS
+      and later is not None and abs(later - warm) <= 15 * MS and eos and not r.errors)
+r.stop()
+
+print("\n--- burn-in: (S5b) a 600 ms hole while another member is heard: absent, back at its pace ---")
+eos, out = _burnin([(0, 75, 100), (90, 200, 100)], 8000, member=True)
+bi = r.pipe.get_by_name("bi")
+warm, first = _late(out, 1000, 2960), _first_late(out, 3600)
+check(f"600 ms hole, a member heard: absent ({bi.get_property('absences')}), back at its pace "
+      f"({in_ms(first)} ms against {in_ms(warm)} ms); EOS, no error",
+      bi.get_property("absences") >= 1 and first is not None and abs(first - warm) <= 15 * MS
+      and eos and not r.errors)
+r.stop()
+
+print("\n--- mpegtsmux: (S6) S3 through a language route's taginject: gapped, nothing pulled ---")
+# The muxer builds `mralignwatch ! taginject ! mpegtsmux` for a language: the watch feeds the mux.
+r = Rig("mpegtsmux", [{"props": {"silence-floor": 250 * MS}, "after": "taginject tags=language-code=nor"},
+                      {"props": {"seed-lateness": 600 * MS}}])
+r.run({0: [("rt", 0, 300, 100), ("rt", 320, 600, 100), ("eos",)], 1: [("rt", 0, 600, 0), ("eos",)]})
+eos = r.wait(lambda: r.eos_at is not None)
+hole = [g for g in r.released(0, "gap") if r.at(2990) <= g[2] <= r.at(3010)]
+back = next((t - p for _k, t, p, _f in r.released(0) if p == r.at(3200)), None)
+gap = out_gap(r, 2500, 4500)
+check(f"language route: a GAP from 3.0 s ({len(hole)}), what follows at the pace ({in_ms(back)} ms "
+      f"after its time, not 200 ms ahead), the mux never waits ({in_ms(gap)} ms); PES at their PTS, "
+      f"EOS, no error",
+      hole and back is not None and abs(back - 600 * MS) <= SLACK and gap is not None
+      and gap <= 120 * MS and r.pes_ok(0, list(range(300)) + list(range(320, 600)))
+      and r.pes_ok(1, range(600)) and eos and not r.errors)
+r.stop()
+
+print("\n--- burn-in: (S7) a lone unit between two 200 ms holes: both closed up ---")
+# The step is not learnt across the first hole, so the second is a hole too.
+eos, out = _burnin([(0, 75, 100), (80, 81, 100), (86, 200, 100)], 8000)
+warm, second = _late(out, 1000, 2960), _first_late(out, 3440)
+check(f"lone unit: no pause (longest wait {in_ms(_wait(out, 2500, 4000))} ms), the unit after the "
+      f"second hole 400 ms ahead ({in_ms(second)} ms late against {in_ms(warm)} ms); EOS, no error",
+      _wait(out, 2500, 4000) <= 100 * MS and second is not None
+      and abs(second - (warm - 400 * MS)) <= 25 * MS and eos and not r.errors)
+r.stop()
+
+print("\n--- burn-in: (S8) two 200 ms holes 2 s apart fit under the cap: both closed up ---")
+# 200 ms, ~35 ms given back over 44 steps, then 200 ms more: ~365 ms of lead, under 500.
+eos, out = _burnin([(0, 75, 100), (80, 125, 100), (130, 250, 100)], 10000)
+warm, second = _late(out, 1000, 2960), _first_late(out, 5200)
+check(f"two holes under the cap: no pause (longest waits {in_ms(_wait(out, 2500, 4000))}, "
+      f"{in_ms(_wait(out, 4500, 6000))} ms), the lead ~365 ms ({in_ms(second)} ms late against "
+      f"{in_ms(warm)} ms); EOS, no error",
+      _wait(out, 2500, 4000) <= 100 * MS and _wait(out, 4500, 6000) <= 100 * MS
+      and second is not None and abs(second - (warm - 365 * MS)) <= 25 * MS and eos and not r.errors)
+r.stop()
 
 print()
 if _failures:
