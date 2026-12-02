@@ -506,7 +506,8 @@ cross-references, a tag's `x` and `nextRef` are the manager's own.
   moves to its feed's cross-reference, or the feed joins its own; one input fed
   from two merges them into the older; a link folded back onto one page takes
   its tags out, as does a port that is gone; a tag whose links turned read-only
-  keeps its cross-reference; a cross-reference with no tags left is removed. A tag record a
+  keeps its cross-reference; a link whose tag key can't be a key (a port id
+  with `/` or `~`) is read-only too; a cross-reference with no tags left is removed. A tag record a
   sender adds keeps only its place. Numbers are never handed out twice,
   rollbacks included. A whole replace keeps what of the value is valid, drops
   entries for modules and connections that aren't there, and never lowers
@@ -523,7 +524,8 @@ cross-references, a tag's `x` and `nextRef` are the manager's own.
   are swallowed and its wire removes refused (the wires are gone). A page, ref or
   `tagged` write about a module or connection that does not exist, or a name
   for a cross-reference that does not (deleted or merged meanwhile from another
-  browser), is swallowed the same way.
+  browser), is swallowed the same way, as is a `modulePages` write for a module
+  id with `/`, `~` or `:`: that module stays on the default page.
 - **Refused batches.** When the batch's result breaks a rule above, all its
   editor ops are rejected, each with the rule's message (`Another page already
   has this name`, `At most 40 characters`, …), and the batch's other ops still

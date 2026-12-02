@@ -3,6 +3,7 @@ import {
     EditorLayoutSchema,
     EditorPageSchema,
     EditorPosSchema,
+    MODULE_KEY_PATTERN,
     applyJsonPatch,
     createLogger,
     emptyEditorLayout,
@@ -161,6 +162,14 @@ export class EditorBatch {
         }
         const entries = (this.working as unknown as Record<string, unknown>)[record];
         if (key === undefined || !isPlainObject(entries)) return pass;
+        // A module id with '/', '~' or ':' can't be a layout key: it stays on the default page.
+        if (record === 'modulePages' && !MODULE_KEY_PATTERN.test(key)) {
+            log.warn(
+                { moduleId: key },
+                'Module id not usable in the page layout: left on the default page',
+            );
+            return 'swallowed';
+        }
         // About a module or connection deleted meanwhile (another browser): the writer snaps back.
         if (op.op !== 'remove' && !this.fitsGraph(record, key, hasConnection)) return 'swallowed';
         const entry = Object.hasOwn(entries, key) ? entries[key] : undefined;

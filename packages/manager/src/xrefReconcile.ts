@@ -3,6 +3,7 @@ import {
     classifyConnections,
     foldedBack,
     isPlainObject,
+    isRefKey,
     isWholeLayout,
     parseRefKey,
     parseStoredEditorLayout,
@@ -184,7 +185,8 @@ export function reconcileLayout(
     hasPort: (moduleId: string, portId: string) => boolean,
 ): PatchOp[] {
     const w = new LayoutWriter(layout);
-    const live = links.filter((l) => !l.readOnly);
+    // A tag key no patch path can carry (a port id with '/' or '~') is read-only too: else it never settles.
+    const live = links.filter((l) => !l.readOnly && isRefKey(l.outKey) && isRefKey(l.inKey));
     const before = new Map(Object.entries(layout.refs).map(([key, r]) => [key, r.x]));
 
     // Every set of tags joined by live links is in one cross-reference.

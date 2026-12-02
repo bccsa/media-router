@@ -150,3 +150,42 @@ describe('EditorBatch: writes about modules or connections that are gone', () =>
         );
     });
 });
+
+describe('EditorBatch: ids no layout key can carry', () => {
+    it("a module id with ':' stays on the default page; the page and the other modules land", () => {
+        const config = profile(layout());
+        (config.modules as Record<string, unknown>)['a:b'] = { pluginId: 'p', settings: {} };
+        const h = harness(config);
+        const out = h.write([
+            { op: 'add', path: '/editor/pages/pg-1', value: page('Page 1') },
+            { op: 'add', path: '/editor/modulePages/m1', value: 'pg-1' },
+            { op: 'add', path: '/editor/modulePages/a:b', value: 'pg-1' },
+            { op: 'add', path: '/editor/modulePages/m2', value: 'pg-1' },
+            { op: 'add', path: '/editor/pages/pg-2', value: page('Page 2', 1) },
+        ]);
+        expect(out).toEqual({ dropped: [], swallowed: [2], reasons: {} });
+        expect(h.editor().pages).toEqual({ 'pg-1': page('Page 1'), 'pg-2': page('Page 2', 1) });
+        expect(h.editor().modulePages).toEqual({ m1: 'pg-1', m2: 'pg-1' });
+    });
+
+    it("a link on a port id with '/' never sends a layout op or burns a number", () => {
+        const config = profile(layout({ pages: { 'pg-a': page('A'), 'pg-b': page('B', 1) } }));
+        const modules = config.modules as Record<string, { ports: unknown[] }>;
+        modules.m1.ports.push({ id: 'a/b', direction: 'output', streamType: 'audio/302m' });
+        const h = harness(config);
+        h.write([{ op: 'add', path: '/editor/modulePages/m2', value: 'pg-b' }]);
+        const nextRef = h.editor().nextRef;
+        const link = (id: string) => ({
+            id,
+            sourceModuleId: 'm1',
+            sourcePortId: 'a/b',
+            sinkModuleId: 'm2',
+            sinkPortId: 'in-0',
+        });
+        for (const id of ['c2', 'c3']) {
+            h.write([{ op: 'add', path: '/connections/-', value: link(id) }]);
+            expect(h.sent.flat().filter((op) => op.path.startsWith('/editor'))).toEqual([]);
+        }
+        expect(h.editor().nextRef).toBe(nextRef);
+    });
+});
