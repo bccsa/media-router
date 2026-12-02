@@ -2292,7 +2292,9 @@ the aligners' `input-absent` and `aligner-full` warnings
   (B-240); a Video Player's late frame never raises it, and is counted the
   same way (B-256). The engine groups the
   running outputs of one bus origin (`plugins/drainGroups.ts`: Video Players
-  anchor, audio outputs join, one touching two programmes joins neither) and
+  anchor, audio outputs join, one touching two programmes joins neither, one
+  whose Follow Video is off, `followsVideo()` false, joins none and keeps its
+  own target, B-261) and
   every 2 s calls `applyLatencyGroupTarget(ns)`, which sets `group-target-ns`
   on those elements: P = the largest published target (below 0 too: an
   output fed from a network input plays early), a member below it playing up

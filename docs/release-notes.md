@@ -32,9 +32,15 @@ Draft: Phase 5 is being built. Lines are added as its parts land.
   Video Player on the box is held in step with it, up to 1 s above its own
   latency. Switched off, the output keeps its own, lowest latency instead:
   for simultaneous interpretation and other listening where latency matters
-  more than lip sync with the screen. It takes effect at once, no restart.
+  more than lip sync with the screen. No restart: the regroup is at once;
+  the output plays down to its own target at 0.5 % (minutes).
 - **The Timing section** of such an output shows "its own target (Follow
   Video off)" on its Latency target row.
+- **Known:** where one sender reaches the box over two links (SRT and RIST,
+  say) with a Video Player on each, Follow Video off takes the output's link
+  out of the per-link split of that sender's group, so the Video Player on
+  that link may run up to 1 s later. A station with one ingest is not
+  affected.
 
 **SRT Output, RIST Output and MPEG-TS IP Output put house time on the wire**
 
