@@ -30,9 +30,7 @@ const MEDIA_CHIP_CLASSES: Record<string, string> = {
 const DEFAULT_CHIP_CLASSES = 'bg-white/10 text-muted';
 
 /** Space-saving codec chip for a port, or null when the codec is unknown. */
-export function codecChip(
-    port: Pick<PortInfo, 'streamInfo'>,
-): CodecChip | null {
+export function codecChip(port: Pick<PortInfo, 'streamInfo'>): CodecChip | null {
     const codec = port.streamInfo?.codec?.trim();
     if (!codec) return null;
     return {

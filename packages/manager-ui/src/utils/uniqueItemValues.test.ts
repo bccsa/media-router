@@ -43,7 +43,13 @@ describe('uniqueValueError', () => {
 });
 
 describe('fillAutoAssigned', () => {
-    const field = { key: 'pid', autoAssign: { start: 256, step: 8 }, reserved: [496], minimum: 32, maximum: 8190 };
+    const field = {
+        key: 'pid',
+        autoAssign: { start: 256, step: 8 },
+        reserved: [496],
+        minimum: 32,
+        maximum: 8190,
+    };
 
     it('fills blank / 0 / out-of-range values in list order after every assigned value is taken', () => {
         expect(fillAutoAssigned([{ pid: 0 }, { pid: 256 }, {}, { pid: 9999 }], [field])).toEqual([

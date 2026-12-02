@@ -61,13 +61,15 @@ function onSliderInput(item: MenuItem, value: number) {
     emit('sliderChange', item.action, value);
 }
 
-function onAction(item: MenuItem) {
-    if (item.disabled) return;
+// The second click of a double-click that opened the menu, where the viewport
+// clamp moved it under the pointer: a click on a row never has one.
+function onAction(item: MenuItem, e: MouseEvent) {
+    if (item.disabled || e.detail > 1) return;
     emit('action', item.action);
     emit('close');
 }
 
-function onClickOutside(e: MouseEvent) {
+function onClickOutside(e: Event) {
     if (!menu.value || menu.value.contains(e.target as Node)) return;
     // Leaving the menu leaves a slider's typed box too: blurring it first commits it (B-104).
     const focused = document.activeElement;
@@ -76,6 +78,10 @@ function onClickOutside(e: MouseEvent) {
 }
 
 let rafId: number | null = null;
+// A press anywhere else closes the menu, the routing canvas included: Vue Flow
+// cancels pointerdown there (so no mousedown follows) and stops it bubbling,
+// hence pointerdown (mouse, touch and pen) in the capture phase.
+const OUTSIDE_EVENTS = ['pointerdown', 'contextmenu'] as const;
 
 onMounted(() => {
     // Clamp position to viewport bounds
@@ -92,14 +98,12 @@ onMounted(() => {
     // Delay listener so the opening click doesn't immediately close the menu
     rafId = requestAnimationFrame(() => {
         rafId = null;
-        document.addEventListener('mousedown', onClickOutside);
-        document.addEventListener('contextmenu', onClickOutside);
+        for (const type of OUTSIDE_EVENTS) document.addEventListener(type, onClickOutside, true);
     });
 });
 onUnmounted(() => {
     if (rafId !== null) cancelAnimationFrame(rafId);
-    document.removeEventListener('mousedown', onClickOutside);
-    document.removeEventListener('contextmenu', onClickOutside);
+    for (const type of OUTSIDE_EVENTS) document.removeEventListener(type, onClickOutside, true);
 });
 </script>
 
@@ -152,7 +156,7 @@ onUnmounted(() => {
                 <!-- Regular button -->
                 <button
                     v-else
-                    @click="onAction(item)"
+                    @click="onAction(item, $event)"
                     :disabled="item.disabled"
                     class="group/tip relative w-full text-left px-3 py-1.5 disabled:opacity-40 hover:brightness-125 transition-colors flex items-center gap-2"
                     :class="item.danger ? 'text-red-400' : 'text-foreground'"

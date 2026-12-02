@@ -296,7 +296,7 @@ describe('useContextMenu inline slider: a change is written once (B-108)', () =>
         }
         // As a browser does: a box left with changed text fires change.
         el.addEventListener('blur', () => el.dispatchEvent(new Event('change')));
-        document.body.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+        document.body.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
         vi.advanceTimersByTime(1000);
 
         expect(menu.contextMenu.value).toBeNull();

@@ -20,7 +20,9 @@ describe('engineActions', () => {
         store.ensureEngine('e1');
         engineActions.setRunning('e1', false);
         expect(store.engines.get('e1')?.running).toBe(false);
-        expect(write).toHaveBeenCalledWith([{ op: 'replace', path: '/engines/e1/info/running', value: false }]);
+        expect(write).toHaveBeenCalledWith([
+            { op: 'replace', path: '/engines/e1/info/running', value: false },
+        ]);
     });
 
     it('actions are calls on the node, ids escaped', async () => {
