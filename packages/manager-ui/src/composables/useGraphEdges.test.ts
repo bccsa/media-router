@@ -14,7 +14,7 @@ vi.mock('@vue-flow/core', () => ({
     }),
 }));
 
-import { deriveRefs, directOnPage, stubsOnPage } from '@/utils/crossRefs';
+import { IMPLICIT_PAGE_ID, deriveRefs, directOnPage, stubsOnPage } from '@/utils/crossRefs';
 import { useGraphEdges } from './useGraphEdges';
 
 const mod = (id: string) => ({
@@ -41,11 +41,14 @@ function setup() {
         connections: [conn('a', 'b')],
     } as unknown as EngineState);
     const engine = computed(() => engineRef.value);
+    // One page, no tags: every connection is a wire.
     const g = useGraphEdges(
         engine,
         ref(false),
         computed(() => new Set<string>()),
         () => false,
+        () => IMPLICIT_PAGE_ID,
+        { direct: () => engineRef.value.connections, stubs: () => [] },
     );
     return { ...g, engineRef };
 }

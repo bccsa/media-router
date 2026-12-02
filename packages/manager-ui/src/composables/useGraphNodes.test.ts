@@ -15,7 +15,7 @@ import { useGraphNodes } from './useGraphNodes';
 
 const mod = (id: string) => ({ instanceId: id, position: { x: 0, y: 0 }, ports: [] });
 
-function setup(withPage = true) {
+function setup() {
     const engineRef = ref({
         engineId: 'eng-1',
         modules: { a: mod('a'), b: mod('b'), c: mod('c') },
@@ -32,7 +32,7 @@ function setup(withPage = true) {
     const page = ref('pg-1');
     const g = useGraphNodes(
         computed(() => engineRef.value),
-        withPage ? () => page.value : undefined,
+        () => page.value,
     );
     return { ...g, engineRef, page };
 }
@@ -55,10 +55,6 @@ describe('useGraphNodes pages', () => {
     it('shows only the current page, a module with no stored page on the first one', () => {
         const { nodes } = setup();
         expect(ids(nodes)).toEqual(['a', 'c']);
-    });
-
-    it('shows every module when no page is given', () => {
-        expect(ids(setup(false).nodes)).toEqual(['a', 'b', 'c']);
     });
 
     it('swaps the nodes on a page switch and fits the view to the new page', async () => {

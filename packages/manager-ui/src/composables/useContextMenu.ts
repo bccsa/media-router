@@ -11,13 +11,13 @@ import type { Pages } from '@/composables/usePages';
 import { buildPageMoveItems, PAGE_ACTION } from '@/utils/pageMenuItems';
 import { XREF_NODE_TYPE } from '@/utils/crossRefTypes';
 
-/** Canvas multi-selection hooks; omitted = single-module menus only. */
+/** Canvas multi-selection hooks. */
 export interface MenuSelection {
     selectedIds: () => string[];
     requestDelete: (moduleIds: string[]) => void;
 }
 
-/** The editor's pages (usePages); omitted = no "Move to" items, clones stay unassigned. */
+/** The editor's pages (usePages): "Move to" items, and a clone's page. */
 export type MenuPages = Pick<
     Pages,
     'pages' | 'pageOf' | 'moveRefusal' | 'moveModules' | 'newModuleOps'
@@ -29,10 +29,10 @@ export function useContextMenu(
     engineId: () => string,
     engine: ComputedRef<EngineState | undefined>,
     focusedModules: ComputedRef<Set<string>>,
-    selection?: MenuSelection,
-    pages?: MenuPages,
+    selection: MenuSelection,
+    pages: MenuPages,
     /** Cross-reference tags (ADR-0030): stub clicks and "Show as cross-reference". */
-    refs?: EdgeMenuRefs,
+    refs: EdgeMenuRefs,
 ) {
     // `targets` = modules the menu acts on: one, or the whole selection.
     const contextMenu = ref<{ x: number; y: number; targets: string[] } | null>(null);
@@ -44,7 +44,7 @@ export function useContextMenu(
     const menuModuleId = computed(() => contextMenu.value?.targets[0] ?? '');
 
     const pageItems = (ids: string[]): MenuItem[] =>
-        pages && ids.length > 0
+        ids.length > 0
             ? buildPageMoveItems(ids, {
                   pages: pages.pages.value,
                   pageOf: pages.pageOf,
@@ -67,7 +67,7 @@ export function useContextMenu(
 
     /** Selection to act on when `id` is clicked: the group if `id` is in it. */
     function targetsFor(id: string): string[] {
-        const sel = selection?.selectedIds() ?? [];
+        const sel = selection.selectedIds();
         return sel.length > 1 && sel.includes(id) ? sel : [id];
     }
 
@@ -85,7 +85,7 @@ export function useContextMenu(
         const x = 'clientX' in e ? e.clientX : e.touches[0].clientX;
         const y = 'clientY' in e ? e.clientY : e.touches[0].clientY;
         // A cross-reference tag's right-click opens its own menu (settings, delete).
-        if (payload.node.type === XREF_NODE_TYPE) refs?.openTagMenu(payload.node.id, x, y, 'tag');
+        if (payload.node.type === XREF_NODE_TYPE) refs.openTagMenu(payload.node.id, x, y, 'tag');
         else openAt(x, y, targetsFor(payload.node.id));
     }
 
@@ -123,7 +123,7 @@ export function useContextMenu(
             const cloneId = patch.cloneModule(eid, moduleId);
             if (cloneId) {
                 // The copy lands on the page being shown.
-                const ops = pages?.newModuleOps([cloneId]) ?? [];
+                const ops = pages.newModuleOps([cloneId]);
                 if (ops.length > 0) patch.editor(eid, ops);
                 settingsPanel.value = { moduleId: cloneId };
             }
@@ -133,12 +133,12 @@ export function useContextMenu(
             patch.modulesField(eid, ids, 'focused', action === 'focus');
         } else if (action === 'delete') {
             // A picked single Delete is explicit; a group delete confirms first.
-            if (ids.length > 1 && selection) selection.requestDelete(ids);
+            if (ids.length > 1) selection.requestDelete(ids);
             else patch.removeModules(eid, ids);
         } else if (action === 'restart') {
             for (const id of ids) void engineActions.restartModule(eid, id);
         } else if (action.startsWith(PAGE_ACTION)) {
-            pages?.moveModules(ids, action.slice(PAGE_ACTION.length));
+            pages.moveModules(ids, action.slice(PAGE_ACTION.length));
         }
         contextMenu.value = null;
     }

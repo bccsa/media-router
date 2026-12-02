@@ -43,6 +43,7 @@ vi.mock('@/composables/usePatch', () => ({
 }));
 
 import { useGraphSync } from './useGraphSync';
+import { onePageGraph } from '@/testing/onePage';
 
 function makeModule(id: string, running: boolean) {
     return {
@@ -98,6 +99,7 @@ function mount(state: ReturnType<typeof makeEngine>) {
         focusMode,
         focusedModules,
         () => false,
+        onePageGraph(),
     );
     for (const cb of flow.nodesInitialized) cb();
     return { edges, engineRef, onNodeDragStart, onNodeDragStop };

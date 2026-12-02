@@ -17,6 +17,7 @@ vi.mock('@/composables/usePatch', () => ({
 vi.mock('@/stores/socket', () => ({ useSocketStore: () => ({ call: vi.fn() }) }));
 
 import { useContextMenu } from './useContextMenu';
+import { noTagHooks } from '@/testing/onePage';
 
 const mod = (id: string) => ({
     instanceId: id,
@@ -61,6 +62,7 @@ function setup(selected: string[] = []) {
         computed(() => new Set<string>()),
         { selectedIds: () => selected, requestDelete: vi.fn() },
         pages,
+        noTagHooks(),
     );
     return { menu, pages };
 }

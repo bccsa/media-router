@@ -13,11 +13,10 @@ export interface EdgeRefs {
 }
 
 /**
- * Connection edges of the routing canvas, bound to <VueFlow :edges>. With
- * pages, `refs` gives the wires drawn on the current page (both ends there,
- * not a tag link; ADR-0030) and one stub per tag on it, between the module
- * port and the tag; a port can carry both (mixed wiring). Without, every
- * connection is a wire.
+ * Connection edges of the routing canvas, bound to <VueFlow :edges>. `refs`
+ * gives the wires drawn on the current page (both ends there, not a tag link;
+ * ADR-0030) and one stub per tag on it, between the module port and the tag;
+ * a port can carry both (mixed wiring).
  *
  * n8n's pattern: built edges wait in a NON-reactive `pendingEdges` until
  * onNodesInitialized fires. Publishing edges before handles are mounted
@@ -30,8 +29,8 @@ export function useGraphEdges(
     focusMode: Ref<boolean>,
     focusedModules: ComputedRef<Set<string>>,
     isEdgeDimmed: (sourceModuleId: string, sinkModuleId: string) => boolean,
-    currentPage?: () => string,
-    refs?: EdgeRefs,
+    currentPage: () => string,
+    refs: EdgeRefs,
 ) {
     const { onNodesInitialized } = useVueFlow();
     const edges = ref<Edge[]>([]);
@@ -42,9 +41,8 @@ export function useGraphEdges(
     /** Node ids drawn on the canvas: the page's modules and tags (a tag's node id is its key). */
     function modulesShown(): Set<string> {
         const ids = Object.keys(engine.value?.modules ?? {});
-        const tags = refs?.stubs().map((s) => s.refKey) ?? [];
-        const page = currentPage?.();
-        if (page === undefined) return new Set([...ids, ...tags]);
+        const tags = refs.stubs().map((s) => s.refKey);
+        const page = currentPage();
         const pageFor = pageResolver(engine.value?.editor);
         return new Set([...ids.filter((id) => pageFor(id) === page), ...tags]);
     }
@@ -52,7 +50,7 @@ export function useGraphEdges(
     function buildEdges(): Edge[] {
         const modules = engine.value?.modules;
         if (!modules) return [];
-        const conns = refs ? refs.direct() : (engine.value?.connections ?? []);
+        const conns = refs.direct();
 
         const engineRunning = engine.value?.running === true;
 
@@ -83,7 +81,7 @@ export function useGraphEdges(
             result.push(edge);
         }
         const byId = new Map((engine.value?.connections ?? []).map((c) => [c.id, c]));
-        for (const stub of refs?.stubs() ?? []) {
+        for (const stub of refs.stubs()) {
             const dimmed = isEdgeDimmed(stub.moduleId, stub.moduleId);
             result.push(stubEdge(stub, { modules, byId, engineRunning, dimmed }));
         }
@@ -108,15 +106,14 @@ export function useGraphEdges(
                 .join(',') ?? '',
         // Every module with its page: a move or a page switch changes what is drawn.
         mods: modulesOnPages(),
-        page: currentPage?.() ?? '',
+        page: currentPage(),
         tagged: Object.keys(engine.value?.editor?.tagged ?? {})
             .sort()
             .join(','),
-        stubs:
-            refs
-                ?.stubs()
-                .map((s) => `${s.id}|${s.connectionIds.join('+')}|${s.label ?? ''}`)
-                .join(',') ?? '',
+        stubs: refs
+            .stubs()
+            .map((s) => `${s.id}|${s.connectionIds.join('+')}|${s.label ?? ''}`)
+            .join(','),
         // Edge `animated` tracks run state, so it has to be part of the
         // fingerprint — otherwise starting/stopping leaves stale animations.
         engineRunning: engine.value?.running === true,

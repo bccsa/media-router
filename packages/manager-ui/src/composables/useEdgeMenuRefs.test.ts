@@ -8,6 +8,7 @@ vi.mock('@/stores/socket', () => ({ useSocketStore: () => ({ call: vi.fn() }) })
 
 import { useEdgeMenu, type EdgeMenuRefs } from './useEdgeMenu';
 import { useContextMenu } from './useContextMenu';
+import { noSelection, onePageMenu } from '@/testing/onePage';
 
 const mod = (id: string, streamType: string) => ({
     instanceId: id,
@@ -103,8 +104,8 @@ describe('useContextMenu passes the cross-reference hooks to its edge menu', () 
             () => 'eng-1',
             engine,
             computed(() => new Set<string>()),
-            undefined,
-            undefined,
+            noSelection(),
+            onePageMenu(),
             refs,
         );
         menu.onEdgeClick(click('ref:out:t:out'));
@@ -118,8 +119,8 @@ describe('useContextMenu passes the cross-reference hooks to its edge menu', () 
             () => 'eng-1',
             engine,
             computed(() => new Set<string>()),
-            undefined,
-            undefined,
+            noSelection(),
+            onePageMenu(),
             refs,
         );
         const event = { preventDefault: vi.fn(), clientX: 7, clientY: 8 } as unknown as MouseEvent;

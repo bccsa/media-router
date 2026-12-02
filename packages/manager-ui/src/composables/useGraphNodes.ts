@@ -6,7 +6,7 @@ import { DEFAULT_MODULE_POSITION } from '@/utils/xrefCanvas';
 
 /**
  * Module nodes of the routing canvas, bound to <VueFlow :nodes>: the modules
- * on the current page (ADR-0030), or every module when no page is given.
+ * on the current page (ADR-0030).
  *
  * Position sources: `mod.position` is persistent (DB-backed); during an
  * active drag we read live position from `findNode(id).position` (Vue Flow's
@@ -18,7 +18,7 @@ import { DEFAULT_MODULE_POSITION } from '@/utils/xrefCanvas';
  */
 export function useGraphNodes(
     engine: ComputedRef<EngineState | undefined>,
-    currentPage?: () => string,
+    currentPage: () => string,
 ) {
     const { fitView, findNode } = useVueFlow();
     const hasInitialFit = ref(false);
@@ -29,7 +29,7 @@ export function useGraphNodes(
     let keepView = false;
 
     watch(
-        [() => engine.value?.modules, () => engine.value?.editor, () => currentPage?.()],
+        [() => engine.value?.modules, () => engine.value?.editor, currentPage],
         ([modules, editor, page]) => {
             if (!modules) {
                 nodes.value = [];
@@ -44,7 +44,7 @@ export function useGraphNodes(
             const pageFor = pageResolver(editor);
             const prev = new Map((nodes.value as Node[]).map((n) => [n.id, n]));
             const incoming = Object.values(modules).filter(
-                (mod) => page === undefined || pageFor(mod.instanceId) === page,
+                (mod) => pageFor(mod.instanceId) === page,
             );
             let changed = incoming.length !== nodes.value.length;
             const next: Node[] = incoming.map((mod) => {
