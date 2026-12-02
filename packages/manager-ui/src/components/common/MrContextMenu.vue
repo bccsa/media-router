@@ -61,8 +61,10 @@ function onSliderInput(item: MenuItem, value: number) {
     emit('sliderChange', item.action, value);
 }
 
-function onAction(item: MenuItem) {
-    if (item.disabled) return;
+// The second click of a double-click that opened the menu, where the viewport
+// clamp moved it under the pointer: a click on a row never has one.
+function onAction(item: MenuItem, e: MouseEvent) {
+    if (item.disabled || e.detail > 1) return;
     emit('action', item.action);
     emit('close');
 }
@@ -154,7 +156,7 @@ onUnmounted(() => {
                 <!-- Regular button -->
                 <button
                     v-else
-                    @click="onAction(item)"
+                    @click="onAction(item, $event)"
                     :disabled="item.disabled"
                     class="group/tip relative w-full text-left px-3 py-1.5 disabled:opacity-40 hover:brightness-125 transition-colors flex items-center gap-2"
                     :class="item.danger ? 'text-red-400' : 'text-foreground'"

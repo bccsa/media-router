@@ -110,6 +110,18 @@ describe('MrContextMenu', () => {
         expect(wrapper.emitted('action')).toBeFalsy();
     });
 
+    it('ignores the second click of a double-click that opened it under the pointer', () => {
+        const wrapper = mount(MrContextMenu, {
+            props: { items, x: 100, y: 100 },
+            global: { stubs: { Teleport: true } },
+        });
+        // test-utils' trigger cannot set `detail` (a getter), so dispatch a real event.
+        const second = new MouseEvent('click', { bubbles: true, detail: 2 });
+        wrapper.get('button').element.dispatchEvent(second);
+        expect(wrapper.emitted('action')).toBeFalsy();
+        expect(wrapper.emitted('close')).toBeFalsy();
+    });
+
     it('renders danger items', () => {
         const wrapper = mount(MrContextMenu, {
             props: { items, x: 100, y: 100 },
