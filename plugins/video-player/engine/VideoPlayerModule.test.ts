@@ -33,6 +33,9 @@ vi.mock('@media-router/engine', async (importOriginal) => {
                 dir ?? NO_DRM_DIR,
             ),
         ),
+        connectorHasEdid: vi.fn((name: string, dir?: string) =>
+            (actual.connectorHasEdid as (n: string, d: string) => unknown)(name, dir ?? NO_DRM_DIR),
+        ),
         // initManifest's sink and decoder probes: no gst-inspect from these tests.
         probeGstElement: vi.fn(async () => false),
     };
@@ -48,12 +51,14 @@ vi.mock('fs', async (importOriginal) => {
 });
 
 import {
+    connectorHasEdid,
     firstConnectedDisplay,
     GstInspectTimeoutError,
     listDrmConnectors,
     onKernelLogSignal,
     probeGstElement,
     probeUnixSocket,
+    resolveConnectorMode,
     type KernelLogSignalEvent,
 } from '@media-router/engine';
 import { VideoPlayerModule } from './VideoPlayerModule.js';
@@ -2557,6 +2562,65 @@ describe('VideoPlayerModule helpers', () => {
             module.buildPipeline({});
             expect(display()).not.toHaveProperty('video');
             expect(display()).not.toHaveProperty('fit');
+        });
+
+        it('on the compositor path with Display unset: the mode, scaling and EDID of the screen it renders on (#865 review)', () => {
+            const { module, display } = makeModule();
+            VideoPlayerModule.setSinkAvailability({ wayland: true, kms: true });
+            const prevRuntime = process.env.XDG_RUNTIME_DIR;
+            const tmpRuntime = fs.mkdtempSync(`${os.tmpdir()}/mr-wl-test-`);
+            fs.writeFileSync(`${tmpRuntime}/wayland-1`, '');
+            process.env.XDG_RUNTIME_DIR = tmpRuntime;
+            const modeMock = resolveConnectorMode as unknown as ReturnType<typeof vi.fn>;
+            const edidMock = connectorHasEdid as unknown as ReturnType<typeof vi.fn>;
+            const prevMode = modeMock.getMockImplementation()!;
+            const prevEdid = edidMock.getMockImplementation()!;
+            // A name no weston.ini on the test box carries: the kernel's mode stands.
+            (firstConnectedDisplay as unknown as ReturnType<typeof vi.fn>).mockReturnValue(
+                'HDMI-A-3',
+            );
+            modeMock.mockImplementation((name: string) =>
+                name === 'HDMI-A-3' ? { width: 1024, height: 768 } : undefined,
+            );
+            edidMock.mockImplementation((name: string) =>
+                name === 'HDMI-A-3' ? false : undefined,
+            );
+            try {
+                (module as any).onPluginEvent('tsprobe:videoinfo', {
+                    pid: 256,
+                    codec: 'h264',
+                    width: 1920,
+                    height: 1080,
+                });
+                expect(display()).toMatchObject({
+                    renderer: 'waylandsink',
+                    status: 'compositor',
+                    mode: '1024x768 (4:3) — no EDID from the screen (fallback mode); check the HDMI cable',
+                    video: '1920x1080 (16:9)',
+                    fit: 'scaled to fit 1024x576, black bars top and bottom',
+                });
+            } finally {
+                modeMock.mockImplementation(prevMode);
+                edidMock.mockImplementation(prevEdid);
+                fs.rmSync(tmpRuntime, { recursive: true, force: true });
+                if (prevRuntime !== undefined) process.env.XDG_RUNTIME_DIR = prevRuntime;
+                else delete process.env.XDG_RUNTIME_DIR;
+            }
+        });
+
+        it('an external stop forgets the video size: the next source reports its own (#865 review)', async () => {
+            const { module, display } = makeModule();
+            (module as any).onPluginEvent('tsprobe:videoinfo', {
+                pid: 256,
+                codec: 'h264',
+                width: 1920,
+                height: 1080,
+            });
+            expect(display()).toMatchObject({ video: '1920x1080 (16:9)' });
+            await module.onStop();
+            expect((module as any).videoSize).toBeUndefined();
+            (module as any).updateStatusData();
+            expect(display()).not.toHaveProperty('video');
         });
     });
 

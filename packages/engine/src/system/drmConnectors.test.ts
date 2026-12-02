@@ -361,9 +361,10 @@ describe('connectorHasEdid', () => {
         fs.rmSync(tmp, { recursive: true, force: true });
     });
 
-    function fixture(name: string, edid?: Buffer) {
+    function fixture(name: string, edid?: Buffer, status = 'connected') {
         const dir = path.join(tmp, name);
         fs.mkdirSync(dir);
+        fs.writeFileSync(path.join(dir, 'status'), `${status}\n`);
         if (edid) fs.writeFileSync(path.join(dir, 'edid'), edid);
     }
 
@@ -382,6 +383,20 @@ describe('connectorHasEdid', () => {
     it('is false for an all-zero EDID', () => {
         fixture('card0-HDMI-A-1', Buffer.alloc(128));
         expect(connectorHasEdid('HDMI-A-1', tmp)).toBe(false);
+    });
+
+    it('is undefined where no EDID is owed: a DSI panel, a Writeback connector, a disconnected port (#865 review)', () => {
+        fixture('card1-DSI-2', Buffer.alloc(0));
+        fixture('card1-Writeback-1', Buffer.alloc(0));
+        fixture('card0-HDMI-A-2', Buffer.alloc(0), 'disconnected');
+        expect(connectorHasEdid('DSI-2', tmp)).toBeUndefined();
+        expect(connectorHasEdid('Writeback-1', tmp)).toBeUndefined();
+        expect(connectorHasEdid('HDMI-A-2', tmp)).toBeUndefined();
+    });
+
+    it('judges a connected DisplayPort screen as an HDMI one', () => {
+        fixture('card0-DP-1', Buffer.alloc(0));
+        expect(connectorHasEdid('DP-1', tmp)).toBe(false);
     });
 
     it('is undefined for an unknown connector, an empty name or no edid file', () => {
