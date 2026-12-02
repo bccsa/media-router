@@ -156,6 +156,22 @@ export class DrainGroupLoop {
         return this.grouping;
     }
 
+    /** A module deleted, or every module with no id (destroyAll): what it was told and logged goes,
+     *  so a module made again under the same id is told afresh. */
+    forget(id?: string): void {
+        if (id === undefined) {
+            this.key = this.keys = '';
+            this.grouping = { groups: [], neither: new Map() };
+            this.alone.clear();
+            this.logged.clear();
+            this.split.clear();
+            return;
+        }
+        this.alone.delete(id);
+        this.logged.delete(id);
+        for (const sig of [...this.split]) if (sig.split(' ').includes(id)) this.split.delete(sig);
+    }
+
     tick(): void {
         const members = this.host.members();
         const edges = this.host.edges();

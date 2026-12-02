@@ -4,6 +4,8 @@ import { PluginLoader } from '../plugins/PluginLoader.js';
 import type { PluginModule } from '../plugins/PluginModule.js';
 import type { MediaRouter } from '../routing/MediaRouter.js';
 
+const ALONE = -3_600_000_000_000;
+
 // The engine's half of the A/V groups (B-179; B-177 G4-3): the running drain members, their
 // published targets, P = the max to each, refreshed every 2 s from the first start until destroyAll.
 function output(publishedMs: number, anchor: boolean) {
@@ -61,6 +63,36 @@ describe('ModuleManager: the A/V groups', () => {
         (dec.plugin as any).followsVideo = () => true;
         manager.refreshDrainGroups();
         expect(dec.apply).toHaveBeenLastCalledWith(-110_000_000, { with: ['VP'] });
+        await manager.destroyAll();
+    });
+
+    it('a start-all (destroyAll, the same ids made again) or a delete and re-create tells an own output again (#874 review)', async () => {
+        const { manager, dec } = rig();
+        (dec.plugin as any).followsVideo = () => false;
+        await manager.startModule('vp');
+        await manager.startModule('dec');
+        manager.refreshDrainGroups();
+        expect(dec.apply).toHaveBeenLastCalledWith(ALONE, { own: true });
+        // The lifecycle's start-all: destroyAll, then createModule with the same ids.
+        await manager.destroyAll();
+        const vp2 = output(-520, true);
+        const dec2 = output(-110, false);
+        (dec2.plugin as any).followsVideo = () => false;
+        manager.createModule('vp', 'video-player', {}, vp2.plugin);
+        manager.createModule('dec', 'audio-decoder', {}, dec2.plugin);
+        await manager.startModule('vp');
+        await manager.startModule('dec');
+        manager.refreshDrainGroups();
+        expect(dec2.apply).toHaveBeenCalledWith(ALONE, { own: true });
+        expect(vp2.apply).toHaveBeenCalledWith(ALONE, {});
+        // A delete and re-create of the one module, with no refresh between.
+        await manager.deleteModule('dec');
+        const dec3 = output(-110, false);
+        (dec3.plugin as any).followsVideo = () => false;
+        manager.createModule('dec', 'audio-decoder', {}, dec3.plugin);
+        await manager.startModule('dec');
+        manager.refreshDrainGroups();
+        expect(dec3.apply).toHaveBeenCalledWith(ALONE, { own: true });
         await manager.destroyAll();
     });
 
