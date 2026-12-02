@@ -18,7 +18,10 @@ import { EditorBatch } from './editorRules.js';
 import { portTypeResolver, reconcileEditor, touchesTags } from './xrefReconcile.js';
 
 /** The router announced it keeps its interlocks itself (ADR-0028); until its stats say so, the manager does. */
-export function routerKeepsInterlocks(runtime: Pick<RuntimeCache, 'getData'>, engineId: string): boolean {
+export function routerKeepsInterlocks(
+    runtime: Pick<RuntimeCache, 'getData'>,
+    engineId: string,
+): boolean {
     const features = runtime.getData(engineId, 'features');
     return Array.isArray(features) && features.includes('interlocks');
 }
@@ -81,8 +84,19 @@ export class PatchRouter {
         return this.write(senderId, engineId, ops, writeId).dropped;
     }
 
+    /** A rollback's diff: the one write that may replace the whole `/editor` (ADR-0030). */
+    restore(senderId: string, engineId: string, ops: PatchOp[]): number[] {
+        return this.write(senderId, engineId, ops, undefined, true).dropped;
+    }
+
     /** `onPatch`, telling dropped ops (with their reasons) from swallowed ones. */
-    write(senderId: string, engineId: string, ops: PatchOp[], writeId?: number): PatchOutcome {
+    write(
+        senderId: string,
+        engineId: string,
+        ops: PatchOp[],
+        writeId?: number,
+        wholeLayout = false,
+    ): PatchOutcome {
         if (!ops || ops.length === 0) return { dropped: [], swallowed: [], reasons: {} };
         const engine = this.configStore.getEngine(engineId);
         if (!engine?.active_profile) {
@@ -90,29 +104,48 @@ export class PatchRouter {
             return { dropped: ops.map((_, i) => i), swallowed: [], reasons: {} };
         }
 
-        let result: Processed = { processed: [], cascades: [], published: [], dropped: [], swallowed: [], reasons: {} };
-        this.configStore.modifyProfileConfig(engineId, engine.active_profile as string, (config) => {
-            result = this.preprocessOps(engineId, config, ops);
-            // Editor values go in as copies: a seed published ahead of the batch's
-            // later editor ops must not carry their effect.
-            const copied = result.processed.map((op) => (isEditorPath(op.path) ? { ...op, value: structuredClone(op.value) } : op));
-            applyJsonPatch(config, copied);
-            const clamps = this.clampDependents(engineId, config, result.processed);
-            applyJsonPatch(config, clamps);
-            // Then the editor's cross-references follow the graph as it now is (ADR-0030).
-            const xrefs = touchesTags(result.processed) ? reconcileEditor(config, this.portTypes(config)) : [];
-            applyJsonPatch(config, structuredClone(xrefs));
-            const after = [...clamps, ...xrefs];
-            result.processed.push(...after);
-            result.cascades.push(...after);
-            result.published.push(...after.map((op) => ({ op, fromSender: false })));
-            return config;
-        });
+        let result: Processed = {
+            processed: [],
+            cascades: [],
+            published: [],
+            dropped: [],
+            swallowed: [],
+            reasons: {},
+        };
+        this.configStore.modifyProfileConfig(
+            engineId,
+            engine.active_profile as string,
+            (config) => {
+                result = this.preprocessOps(engineId, config, ops, wholeLayout);
+                // Editor values go in as copies: a seed published ahead of the batch's
+                // later editor ops must not carry their effect.
+                const copied = result.processed.map((op) =>
+                    isEditorPath(op.path) ? { ...op, value: structuredClone(op.value) } : op,
+                );
+                applyJsonPatch(config, copied);
+                const clamps = this.clampDependents(engineId, config, result.processed);
+                applyJsonPatch(config, clamps);
+                // Then the editor's cross-references follow the graph as it now is (ADR-0030).
+                const xrefs = touchesTags(result.processed)
+                    ? reconcileEditor(config, this.portTypes(config))
+                    : [];
+                applyJsonPatch(config, structuredClone(xrefs));
+                const after = [...clamps, ...xrefs];
+                result.processed.push(...after);
+                result.cascades.push(...after);
+                result.published.push(...after.map((op) => ({ op, fromSender: false })));
+                return config;
+            },
+        );
 
         this.reconcileModuleStateCache(engineId, result.processed);
         this.sendToEngine(engineId, senderId, result);
         this.publisher.config(engineId, this.enrich(engineId, result.published), senderId, writeId);
-        if (result.processed.some((op) => /^\/(modules\/[^/]+|connections(\/[^/]+)?)$/.test(op.path))) {
+        if (
+            result.processed.some((op) =>
+                /^\/(modules\/[^/]+|connections(\/[^/]+)?)$/.test(op.path),
+            )
+        ) {
             this.publisher.info(engineId);
         }
         const { dropped, swallowed, reasons } = result;
@@ -123,11 +156,21 @@ export class PatchRouter {
      * After the batch, a stored setting above the maximum a source written in it now sets (Volume
      * Range, a codec) is brought down to it, whoever wrote the source (B-107). Added as cascades.
      */
-    private clampDependents(engineId: string, config: Record<string, unknown>, ops: PatchOp[]): PatchOp[] {
+    private clampDependents(
+        engineId: string,
+        config: Record<string, unknown>,
+        ops: PatchOp[],
+    ): PatchOp[] {
         const written = new Map<string, Set<string>>();
         for (const op of ops) {
             const [branch, id, field, key, ...deeper] = splitPath(op.path);
-            if (branch !== 'modules' || field !== 'settings' || key === undefined || deeper.length > 0) continue;
+            if (
+                branch !== 'modules' ||
+                field !== 'settings' ||
+                key === undefined ||
+                deeper.length > 0
+            )
+                continue;
             written.set(id, (written.get(id) ?? new Set<string>()).add(key));
         }
         const modules = (config.modules ?? {}) as Record<string, Record<string, unknown>>;
@@ -135,19 +178,39 @@ export class PatchRouter {
         for (const [id, sources] of written) {
             const settings = modules[id]?.settings as Record<string, unknown> | undefined;
             if (!settings) continue;
-            const over = dependentsOverMaximum(this.schemaProps(engineId, modules[id]), settings, sources);
+            const over = dependentsOverMaximum(
+                this.schemaProps(engineId, modules[id]),
+                settings,
+                sources,
+            );
             for (const [key, value] of Object.entries(over)) {
-                clamps.push({ op: 'replace', path: joinPath(['modules', id, 'settings', key]), value });
+                clamps.push({
+                    op: 'replace',
+                    path: joinPath(['modules', id, 'settings', key]),
+                    value,
+                });
             }
         }
         return clamps;
     }
 
     /** A module's settings schema as the write check reads it: the engine's reported one, else the manifest's. */
-    private schemaProps(engineId: string, stored: Record<string, unknown>): Record<string, Record<string, unknown>> {
-        const mod: Record<string, unknown> = { pluginId: stored.pluginId, configSchema: stored.configSchema };
+    private schemaProps(
+        engineId: string,
+        stored: Record<string, unknown>,
+    ): Record<string, Record<string, unknown>> {
+        const mod: Record<string, unknown> = {
+            pluginId: stored.pluginId,
+            configSchema: stored.configSchema,
+        };
         this.pluginRegistry.overlayManifest(mod, this.runtime.getPluginSchemas(engineId));
-        return (mod.configSchema as { properties?: Record<string, Record<string, unknown>> } | undefined)?.properties ?? {};
+        return (
+            (
+                mod.configSchema as
+                    | { properties?: Record<string, Record<string, unknown>> }
+                    | undefined
+            )?.properties ?? {}
+        );
     }
 
     /** Port types as the routing editor sees them: the manifest overlay. */
@@ -175,7 +238,12 @@ export class PatchRouter {
         if (!this.engineManager.isEngineOnline(engineId)) return;
         const delta = senderId === engineSenderId(engineId) ? r.cascades : r.processed;
         if (delta.length > 0) {
-            this.engineManager.sendToEngine(engineId, 'patch', { ops: delta }, { guaranteeDelivery: true });
+            this.engineManager.sendToEngine(
+                engineId,
+                'patch',
+                { ops: delta },
+                { guaranteeDelivery: true },
+            );
         }
     }
 
@@ -186,10 +254,18 @@ export class PatchRouter {
      * `/editor` ops go to the batch's `EditorBatch` instead (ADR-0030), which
      * also sees every emitted op to clean the layout up after removals.
      */
-    private preprocessOps(engineId: string, config: Record<string, unknown>, ops: PatchOp[]): Processed {
+    private preprocessOps(
+        engineId: string,
+        config: Record<string, unknown>,
+        ops: PatchOp[],
+        wholeLayout: boolean,
+    ): Processed {
         if (!Array.isArray(config.interlocks)) config.interlocks = [];
         const arrays = {
-            connections: new LiveArrayIndex<Keyed>('/connections', (config.connections ?? []) as Keyed[]),
+            connections: new LiveArrayIndex<Keyed>(
+                '/connections',
+                (config.connections ?? []) as Keyed[],
+            ),
             interlocks: new LiveArrayIndex<Keyed>('/interlocks', config.interlocks as Keyed[]),
         };
         const base = {
@@ -198,8 +274,15 @@ export class PatchRouter {
             engineSchemas: this.runtime.getPluginSchemas(engineId),
             routerInterlocks: routerKeepsInterlocks(this.runtime, engineId),
         };
-        const editor = new EditorBatch(config);
-        const out: Processed = { processed: [], cascades: [], published: [], dropped: [], swallowed: [], reasons: {} };
+        const editor = new EditorBatch(config, wholeLayout);
+        const out: Processed = {
+            processed: [],
+            cascades: [],
+            published: [],
+            dropped: [],
+            swallowed: [],
+            reasons: {},
+        };
         const emit = (op: PatchOp, fromSender: boolean) => {
             out.processed.push(op);
             if (!fromSender) out.cascades.push(op);
@@ -213,7 +296,10 @@ export class PatchRouter {
                 : dispatchRule(op, {
                       ...base,
                       connections: arrays.connections.snapshot() as Array<Record<string, unknown>>,
-                      interlocks: arrays.interlocks.snapshot() as Array<{ id: string; members: string[] }>,
+                      interlocks: arrays.interlocks.snapshot() as Array<{
+                          id: string;
+                          members: string[];
+                      }>,
                   });
             if (result === 'swallowed') {
                 out.swallowed.push(index);
@@ -238,7 +324,11 @@ export class PatchRouter {
             const { op } = entry;
             if (op.op !== 'add' || !/^\/modules\/[^/]+$/.test(op.path) || !op.value) return entry;
             const value = { ...(op.value as Record<string, unknown>) };
-            this.pluginRegistry.enrichModule(op.path.split('/')[2], value, this.runtime.getPluginSchemas(engineId));
+            this.pluginRegistry.enrichModule(
+                op.path.split('/')[2],
+                value,
+                this.runtime.getPluginSchemas(engineId),
+            );
             return { ...entry, op: { ...op, value } };
         });
     }

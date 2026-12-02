@@ -71,6 +71,30 @@ describe('EditorBatch: an engine relaying a local panel gets the same write rule
         expect(out).toEqual({ dropped: [0], swallowed: [], reasons: { 0: 'not writable' } });
         expect(h.editor().nextRef).toBe(9);
     });
+
+    it('refuses a whole layout from an engine or a browser: only a rollback replaces it', () => {
+        const stored = layout({ pages: { 'pg-a': page('A') }, nextRef: 3 });
+        const h = harness(profile(stored));
+        const forged = layout({
+            xrefs: { x1: {} },
+            refs: { 'out:m1:out-0': { x: 'x1' } },
+            nextRef: 8,
+        });
+        for (const sender of [engineSenderId('e1'), 'browser-1']) {
+            for (const op of ['add', 'replace'] as const) {
+                expect(h.write([{ op, path: '/editor', value: forged }], sender)).toEqual({
+                    dropped: [0],
+                    swallowed: [],
+                    reasons: { 0: 'not writable' },
+                });
+            }
+            expect(h.write([{ op: 'remove', path: '/editor' }], sender).dropped).toEqual([0]);
+        }
+        expect(h.sent).toEqual([]);
+        expect(h.editor()).toEqual(stored);
+        expect(h.restore([{ op: 'replace', path: '/editor', value: forged }])).toEqual([]);
+        expect(h.editor()).toEqual(forged);
+    });
 });
 
 describe('EditorBatch: writes about modules or connections that are gone', () => {
@@ -99,7 +123,7 @@ describe('EditorBatch: writes about modules or connections that are gone', () =>
         expect(h.editor().modulePages).toEqual({ m3: 'pg-a' });
     });
 
-    it('a whole replace keeps no entries for modules or connections that are not there', () => {
+    it('a rollback keeps no entries for modules or connections that are not there', () => {
         const h = harness(profile(layout()));
         const value = layout({
             pages: { 'pg-a': page('A') },
@@ -113,7 +137,7 @@ describe('EditorBatch: writes about modules or connections that are gone', () =>
             tagged: { c1: true, 'c-gone': true },
             nextRef: 3,
         });
-        h.write([{ op: 'replace', path: '/editor', value }]);
+        h.restore([{ op: 'replace', path: '/editor', value }]);
         expect(h.editor()).toEqual(
             layout({
                 pages: { 'pg-a': page('A') },

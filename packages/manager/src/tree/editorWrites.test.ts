@@ -2,13 +2,12 @@ import { describe, it, expect } from 'vitest';
 import type { PatchOp } from '@media-router/shared-types';
 import { editorOpError } from './editorWrites.js';
 
-const check = (op: PatchOp['op'], rel: string) =>
-    editorOpError({ op, path: '' }, rel ? rel.split('/') : []);
+const check = (op: PatchOp['op'], rel: string, wholeLayout = false) =>
+    editorOpError({ op, path: '' }, rel ? rel.split('/') : [], wholeLayout);
 
 describe('editorOpError', () => {
     it('accepts the whitelisted shapes', () => {
         const allowed: Array<[PatchOp['op'], string]> = [
-            ['replace', ''],
             ['add', 'pages/pg-a1'],
             ['remove', 'pages/pg-a1'],
             ['replace', 'pages/pg-a1/name'],
@@ -30,8 +29,16 @@ describe('editorOpError', () => {
         for (const [op, rel] of allowed) expect([op, rel, check(op, rel)]).toEqual([op, rel, null]);
     });
 
+    it('a whole layout: only a rollback replaces it', () => {
+        expect(check('replace', '', true)).toBeNull();
+        for (const op of ['add', 'replace', 'remove'] as const) {
+            expect(check(op, '')).toBe('not writable');
+        }
+        expect(check('add', '', true)).toBe('not writable');
+        expect(check('remove', '', true)).toBe('not writable');
+    });
+
     it('refuses everything else', () => {
-        expect(check('add', '')).toBe('not writable');
         expect(check('replace', 'nextRef')).toBe('not writable');
         expect(check('replace', 'pages/pg-a')).toBe('not writable');
         expect(check('add', 'pages/pg-a/name')).toBe('not writable');
