@@ -2025,6 +2025,27 @@ describe('VideoPlayerModule helpers', () => {
                     expect((module as any).log.warn).not.toHaveBeenCalled();
                 });
 
+                it('an unrelated pipeline error drops the latch: the next PLAYING leaves that error (#869 review)', () => {
+                    const module = makeModule();
+                    (module as any).detectedCodec = 'h264';
+                    build(module);
+                    const onError = errorHandlerFor(module);
+                    onError(REFUSAL);
+                    onError({
+                        message: 'Output window was closed',
+                        element: 'waylandsink0',
+                        debug: 'gstwaylandsink.c(1234): window closed',
+                    });
+                    (module as any).setHealth.mockClear();
+                    (module as any).onPipelinePlaying();
+                    expect((module as any).setHealth).not.toHaveBeenCalledWith('error', NOTE);
+                    expect((module as any).capsRefusal.active).toBeUndefined();
+                    // A refusal again latches again.
+                    onError(REFUSAL);
+                    (module as any).onPipelinePlaying();
+                    expect((module as any).setHealth).toHaveBeenLastCalledWith('error', NOTE);
+                });
+
                 it('stop drops the latch', () => {
                     const module = makeModule();
                     (module as any).detectedCodec = 'h264';

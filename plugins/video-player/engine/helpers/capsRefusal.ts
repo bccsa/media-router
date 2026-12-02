@@ -17,7 +17,7 @@ export const CAPS_REFUSED_CLEAR_MS = 10_000;
 /** Health/log text for a hardware decoder that refused the stream's caps. */
 export function decoderCapsRefusedNote(decoderId: string): string {
     return (
-        `Hardware decoder ${decoderId} refused the stream format (not-negotiated) — no picture. ` +
+        `Hardware decoder ${decoderId}, or an element after it, refused the stream format (not-negotiated) — no picture. ` +
         'Usual cause: an incomplete colour description (VUI) from the source encoder, e.g. ' +
         'transfer/primaries unspecified; set a full one such as BT.709 at the encoder.'
     );
@@ -58,7 +58,7 @@ export class CapsRefusalLatch {
         return this.note;
     }
 
-    /** Module stop: drop the latch and its timer. */
+    /** Module stop, or another pipeline error: drop the latch and its timer. */
     reset(): void {
         this.cancel();
         this.note = undefined;

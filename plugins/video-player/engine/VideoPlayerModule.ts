@@ -745,6 +745,8 @@ export class VideoPlayerModule extends GstPluginBase {
             detectedCodec: this.detectedCodec,
             liveDecoderCodec: this.liveDecoderCodec,
         });
+        // Any other error is the latest: the next PLAYING must not put the caps note back over it.
+        if (action.kind !== 'caps-refused') this.capsRefusal.reset();
         if (action.kind === 'ignore') return;
         if (action.kind === 'codec-changed') {
             this.log.info(
