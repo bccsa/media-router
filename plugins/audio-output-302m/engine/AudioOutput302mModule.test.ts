@@ -635,7 +635,7 @@ describe('AudioOutput302mModule.buildPipeline — plays as soon as it can (house
         expect(module.liveUpdatableParams).toEqual(['volume', 'audioEnabled', 'followVideo']);
     });
 
-    it('Follow Video (B-261): on by default; off live, the groups asked again at once, the sink untouched', async () => {
+    it('Follow Video (B-261): on by default; off and on again live, the groups asked again at once, the sink untouched', async () => {
         const { module, setElementProperty } = makeModule({ sources: 1 });
         module.config = { device: 'alsa_output.usb-foo' };
         module.buildPipeline(module.config);
@@ -649,6 +649,14 @@ describe('AudioOutput302mModule.buildPipeline — plays as soon as it can (house
         expect(setElementProperty).not.toHaveBeenCalled();
         await module.onLiveConfigUpdate({ volume: 40 });
         expect(drainChanged).toHaveBeenCalledTimes(1);
+        // On again, live: the groups asked again, the sink still untouched; a repeat asks nothing.
+        setElementProperty.mockClear();
+        await module.onLiveConfigUpdate({ followVideo: true });
+        expect(module.followsVideo()).toBe(true);
+        expect(drainChanged).toHaveBeenCalledTimes(2);
+        expect(setElementProperty).not.toHaveBeenCalled();
+        await module.onLiveConfigUpdate({ followVideo: true });
+        expect(drainChanged).toHaveBeenCalledTimes(2);
     });
 
     it('volume is still live, on the gst volume element', async () => {

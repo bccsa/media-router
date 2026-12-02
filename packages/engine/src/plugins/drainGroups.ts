@@ -258,6 +258,8 @@ export class DrainGroupLoop {
         const groups: Array<{ ids: string[]; linksMs?: number }> = [];
         const linksAlone = new Map<string, number>();
         const split = new Set<string>();
+        // Each group's spread where every member has a reading: what an ended split's log says.
+        const spreads = new Map<string, number>();
         for (const ids of this.grouping.groups) {
             const live = ids.map((id) => byId.get(id)).filter((m): m is DrainMember => !!m);
             const own = live.flatMap((m) => {
@@ -266,6 +268,7 @@ export class DrainGroupLoop {
             });
             const spread = own.length ? Math.max(...own) - Math.min(...own) : 0;
             const sig = [...ids].sort().join(' ');
+            if (own.length === live.length) spreads.set(sig, spread);
             const keyed = live.some((m) =>
                 [...busOrigins(m.id, edges)].some((o) => keyOf(o) !== o),
             );
@@ -297,19 +300,45 @@ export class DrainGroupLoop {
             for (const m of lone) linksAlone.set(m.id, linksMs);
         }
         for (const sig of split) if (!this.split.has(sig)) this.logLinks(sig, byId, true);
-        for (const sig of this.split) if (!split.has(sig)) this.logLinks(sig, byId, false);
+        // Ended: unless its members are split again in another group (their new split logs).
+        const touch = (a: string, b: string) =>
+            a.split(' ').some((id) => b.split(' ').includes(id));
+        for (const sig of this.split)
+            if (!split.has(sig) && ![...split].some((s) => touch(s, sig)))
+                this.logLinks(sig, byId, false, spreads);
         this.split = split;
         return { groups, linksAlone };
     }
 
-    private logLinks(sig: string, byId: Map<string, DrainMember>, apart: boolean): void {
-        const names = sig.split(' ').map((id) => byId.get(id)?.name ?? id);
-        this.host.log(
-            apart
-                ? `${names.join(', ')}: each link in sync on its own: one sender's links differ by more than 1 s`
-                : `${names.join(', ')}: in sync across the links again: within 1 s of each other`,
-            { members: sig.split(' ') },
-        );
+    /** A split begun or ended. Ended, the spread of the group its members are in now: back within
+     *  1 s, or still wider with no link a programme of its own (B-261: a Follow Video off). */
+    private logLinks(
+        sig: string,
+        byId: Map<string, DrainMember>,
+        apart: boolean,
+        spreads = new Map<string, number>(),
+    ): void {
+        const ids = sig.split(' ');
+        const names = ids.map((id) => byId.get(id)?.name ?? id).join(', ');
+        if (apart) {
+            this.host.log(
+                `${names}: each link in sync on its own: one sender's links differ by more than 1 s`,
+                { members: ids },
+            );
+            return;
+        }
+        const now = [...spreads].filter(([s]) => s.split(' ').some((id) => ids.includes(id)));
+        const spreadMs = now.length ? Math.round(Math.max(...now.map(([, v]) => v))) : undefined;
+        const text =
+            spreadMs === undefined
+                ? 'no longer split by link: its group changed'
+                : spreadMs <= DRAIN_RISE_CAP_MS
+                  ? 'in sync across the links again: within 1 s of each other'
+                  : `one group across the links again, ${(spreadMs / 1000).toFixed(1)} s apart: no link carries a programme of its own, a member rises at most 1 s toward the latest`;
+        this.host.log(`${names}: ${text}`, {
+            members: ids,
+            ...(spreadMs !== undefined ? { spreadMs } : {}),
+        });
     }
 
     /** A regroup an origin's key made (a Trust ingest reaching or leaving its sender's timeline):

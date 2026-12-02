@@ -200,6 +200,17 @@ describe('the Latency target row', () => {
         );
     });
 
+    it('Follow Video off while rising to its group: the rise winds down, not "rising to its group" (B-261)', () => {
+        const d = drainSummary(
+            fields({ ppm: -3000, state: 'rising', groupTargetMs: -3_600_000, excessMs: 0 }),
+            1100,
+            { own: true },
+        );
+        expect(latencyTargetText(d)).toBe(
+            '1.10 s (measured), now 1.10 s · ending its rise at 0.30 % · its own target (Follow Video off)',
+        );
+    });
+
     it('no display rate: not measured (M4); warming up: measuring', () => {
         const v = drainSummary(fields({ ppm: 0, state: 'warm-up', excessMs: 0 }), 240, undefined, {
             rateKnown: false,
