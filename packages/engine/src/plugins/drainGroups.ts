@@ -15,6 +15,9 @@ export interface DrainEdge {
 export interface DrainMemberRef {
     id: string;
     anchor: boolean;
+    /** Follow Video off (B-261): an output that keeps its own target, in no group, where latency
+     *  matters more than lip sync (simultaneous interpretation). */
+    own?: boolean;
 }
 
 /** What a member's timing section says of its group. */
@@ -30,6 +33,8 @@ export interface DrainGroupView {
     /** Its sender timeline's links spread this far (ms), past the rise cap: each link is a group of its
      *  own (fix B). */
     linksMs?: number;
+    /** Its Follow Video is off (B-261): its own target by choice. */
+    own?: true;
 }
 
 export interface DrainGrouping {
@@ -70,8 +75,8 @@ export type DrainOriginKeyOf = (moduleId: string) => string;
 
 /** The groups: Video Players sharing an origin form one (a player whose origins touch two such
  *  groups stays apart, never chaining them); each audio output joins the one group its origins
- *  touch, origins touching none ignored; one touching two joins neither. Origins compare by
- *  `keyOf` (default: the module id). */
+ *  touch, origins touching none ignored; one touching two joins neither; one whose Follow Video is
+ *  off (`own`) joins none (B-261). Origins compare by `keyOf` (default: the module id). */
 export function drainGroups(
     members: readonly DrainMemberRef[],
     edges: readonly DrainEdge[],
@@ -81,7 +86,7 @@ export function drainGroups(
         members.map((m) => [m.id, new Set([...busOrigins(m.id, edges)].map(keyOf))]),
     );
     const built: Array<{ ids: string[]; origins: Set<string> }> = [];
-    const anchors = members.filter((m) => m.anchor && origins.get(m.id)!.size > 0);
+    const anchors = members.filter((m) => m.anchor && !m.own && origins.get(m.id)!.size > 0);
     // Fewest origins first: the programmes; a player of several joins the one group it touches,
     // its other origins left out (no chaining); one touching two stays apart, joined by nothing.
     for (const a of [...anchors].sort(
@@ -94,7 +99,7 @@ export function drainGroups(
     }
     const neither = new Map<string, string[]>();
     for (const m of members) {
-        if (m.anchor) continue;
+        if (m.anchor || m.own) continue;
         const own = origins.get(m.id)!;
         if (!own.size) continue;
         const hit = built.filter((g) => touches(g.origins, own));
@@ -156,7 +161,7 @@ export class DrainGroupLoop {
         const edges = this.host.edges();
         const keyOf = this.host.keyOf ?? ((id: string) => id);
         const key = JSON.stringify([
-            members.map((m) => [m.id, m.anchor]).sort(),
+            members.map((m) => [m.id, m.anchor, !!m.own]).sort(),
             edges.map((e) => [e.sourceModuleId, e.sinkModuleId, e.streamType]).sort(),
         ]);
         // Only the keys that differ from their module id: a Trust ingest on a sender timeline.
@@ -199,7 +204,7 @@ export class DrainGroupLoop {
         for (const m of members) {
             if (grouped.has(m.id)) continue;
             const linksMs = linksAlone.get(m.id);
-            const told = `${linksMs ?? ''}`;
+            const told = `${linksMs ?? ''}${m.own ? ' own' : ''}`;
             if (this.alone.get(m.id) === told) continue;
             this.alone.set(m.id, told);
             const two = this.grouping.neither.get(m.id);
@@ -216,6 +221,7 @@ export class DrainGroupLoop {
             }
             const view: DrainGroupView = names ? { neither: names } : {};
             if (linksMs !== undefined) view.linksMs = linksMs;
+            if (m.own) view.own = true;
             m.apply(DRAIN_GROUP_ALONE_NS, view);
         }
         for (const id of [...this.alone.keys()]) if (!byId.has(id)) this.alone.delete(id);

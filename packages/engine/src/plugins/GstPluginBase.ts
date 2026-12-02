@@ -178,6 +178,26 @@ export abstract class GstPluginBase extends EventEmitter implements PluginModule
         return false;
     }
 
+    /** Follow Video (`followVideo`, default on; B-261): off, this output keeps its own target, in no
+     *  A/V group: the lowest latency it can play at, for simultaneous interpretation and other
+     *  listening where latency matters more than lip sync with a Video Player of the same source. */
+    followsVideo(): boolean {
+        return this.config.followVideo !== false;
+    }
+
+    /** A Follow Video change regroups within the engine's coalescing delay (B-261); no restart. */
+    protected applyFollowVideoLiveUpdate(changes: Record<string, unknown>): void {
+        if (!('followVideo' in changes)) return;
+        Object.assign(this.config, { followVideo: changes.followVideo });
+        this.log.info(
+            { followVideo: changes.followVideo !== false },
+            changes.followVideo === false
+                ? 'Follow Video off: its own target, out of its A/V group'
+                : 'Follow Video on: back in its A/V group',
+        );
+        this.services?.drainChanged?.();
+    }
+
     /** The engine's group target (ns, below 0 too; DRAIN_GROUP_ALONE_NS: alone) on every drain
      *  element, refreshed every 2 s while grouped; the group, for the Latency target row. */
     async applyLatencyGroupTarget(targetNs: number, group?: DrainGroupView): Promise<void> {

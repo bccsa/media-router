@@ -75,6 +75,13 @@
                     "x-live": true,
                     "x-contextMenu": true
                 },
+                "followVideo": {
+                    "type": "boolean",
+                    "default": true,
+                    "title": "Follow Video",
+                    "description": "Play in step with a Video Player of the same source. Off: lowest latency, e.g. for interpretation",
+                    "x-live": true
+                },
                 "lcpVisible": {
                     "type": "boolean",
                     "default": true,

@@ -48,6 +48,22 @@ function rig() {
 afterEach(() => vi.useRealTimers());
 
 describe('ModuleManager: the A/V groups', () => {
+    it('an output whose followsVideo() is false keeps its own target: alone, told so (B-261)', async () => {
+        const { manager, vp, dec } = rig();
+        (dec.plugin as any).followsVideo = () => false;
+        // A player's own answer is not asked: it anchors.
+        (vp.plugin as any).followsVideo = () => false;
+        await manager.startModule('vp');
+        await manager.startModule('dec');
+        manager.refreshDrainGroups();
+        expect(dec.apply).toHaveBeenLastCalledWith(-3_600_000_000_000, { own: true });
+        expect(vp.apply).toHaveBeenLastCalledWith(-3_600_000_000_000, {});
+        (dec.plugin as any).followsVideo = () => true;
+        manager.refreshDrainGroups();
+        expect(dec.apply).toHaveBeenLastCalledWith(-110_000_000, { with: ['VP'] });
+        await manager.destroyAll();
+    });
+
     it("P = the max of the running members' published targets, to each, with the others named", async () => {
         const { manager, vp, dec } = rig();
         await manager.startModule('vp');

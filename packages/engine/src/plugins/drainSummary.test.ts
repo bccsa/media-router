@@ -191,6 +191,15 @@ describe('the Latency target row', () => {
         expect(latencyTargetText(live)).toBe('2 ms (measured), now 2 ms');
     });
 
+    it('Follow Video off: its own target, said so, never "in sync" (B-261)', () => {
+        const d = drainSummary(fields({ groupTargetMs: -3_600_000 }), 2410, { own: true });
+        expect(d.ownTarget).toBe(true);
+        expect(d.targetMs).toBe(95);
+        expect(latencyTargetText(d)).toBe(
+            '95 ms (measured), now 2.41 s · draining at 0.50 % (about 8 min) · its own target (Follow Video off)',
+        );
+    });
+
     it('no display rate: not measured (M4); warming up: measuring', () => {
         const v = drainSummary(fields({ ppm: 0, state: 'warm-up', excessMs: 0 }), 240, undefined, {
             rateKnown: false,

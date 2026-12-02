@@ -45,6 +45,7 @@ export function drainSummary(
     if (grouped && group!.spreadMs !== undefined) d.groupSpreadMs = group!.spreadMs;
     if (group?.neither?.length) d.neither = true;
     if (group?.linksMs !== undefined) d.groupLinksMs = group.linksMs;
+    if (group?.own) d.ownTarget = true;
     if (video?.drainDropsPerMin !== undefined) d.drainDropsPerMin = video.drainDropsPerMin;
     return d;
 }
@@ -133,6 +134,7 @@ export function latencyTargetText(d: DrainSummary): string {
             `${d.groupUnjudged ? 'grouped with' : 'in sync with'} ${d.groupWith.join(', ')}`,
         );
     if (links && d.groupWith?.length && !d.neither) parts.push(links);
+    if (d.ownTarget) parts.push('its own target (Follow Video off)');
     return parts.join(' · ');
 }
 
