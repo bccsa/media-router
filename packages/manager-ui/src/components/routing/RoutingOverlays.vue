@@ -158,7 +158,11 @@ function confirmReset() {
         @close="menu.settingsPanel = null"
     />
 
-    <XrefOverlays v-if="xref" :xref="xref" />
+    <XrefOverlays
+        v-if="xref"
+        :xref="xref"
+        :busy="!!(menu.editingEdgeLabel || menu.channelMapEdge)"
+    />
 
     <!-- Channel Map Editor -->
     <ChannelMapEditor

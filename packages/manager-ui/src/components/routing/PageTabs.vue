@@ -3,9 +3,9 @@
  * The routing editor's page tabs (ADR-0030), a strip under the canvas: pick a
  * page, add one, rename it (double-click, or right-click / long-press →
  * Rename), reorder it (drag, or Move left/right) and delete it. A dot marks
- * the pages holding tags of the open cross-reference. Props in,
- * emits out. Names are checked live with the rule the manager applies; ids
- * are never shown.
+ * the pages holding tags of the open cross-reference; a count, the page's
+ * unlinked tags (right-click → Remove unlinked tags). Props in, emits out.
+ * Names are checked live with the rule the manager applies; ids are never shown.
  */
 import { ref, computed, nextTick, watch } from 'vue';
 // shared-types is CJS: a namespace import is the safe interop (see stores/engines.ts).
@@ -95,6 +95,7 @@ function onContextMenu(e: MouseEvent, tab: PageTab) {
     menu.value = { id: tab.id, x: e.clientX, y: e.clientY };
 }
 
+const REMOVE_UNLINKED: MenuItem = { label: 'Remove unlinked tags', action: 'unlinked' };
 const menuItems = computed<MenuItem[]>(() => {
     const i = props.pages.findIndex((p) => p.id === menu.value?.id);
     const only = props.pages.length <= 1;
@@ -102,6 +103,7 @@ const menuItems = computed<MenuItem[]>(() => {
         { label: 'Rename', action: 'rename', icon: menuIcons.editLabel },
         { label: 'Move left', action: 'left', disabled: i <= 0 },
         { label: 'Move right', action: 'right', disabled: i < 0 || i >= props.pages.length - 1 },
+        ...(props.unlinked?.[menu.value?.id ?? ''] ? [REMOVE_UNLINKED] : []),
         { label: '', action: '', divider: true },
         {
             label: 'Delete…',
@@ -122,6 +124,7 @@ function onMenuAction(action: string) {
     else if (action === 'left') emit('move', tab.id, i - 1);
     else if (action === 'right') emit('move', tab.id, i + 1);
     else if (action === 'delete') deleting.value = tab;
+    else if (action === 'unlinked') emit('removeUnlinked', tab.id);
 }
 
 // Keep the current tab in view when it changes (a jump to a tag on another page).
@@ -199,6 +202,14 @@ watch(
                     <span data-test="count" class="text-[10px] text-muted">{{
                         tab.moduleCount
                     }}</span>
+                    <span
+                        v-if="unlinked?.[tab.id]"
+                        data-test="unlinked"
+                        role="img"
+                        :aria-label="`${unlinked[tab.id]} unlinked tags`"
+                        class="text-[10px] text-warning"
+                        >⚠{{ unlinked[tab.id] }}</span
+                    >
                 </button>
             </div>
         </div>

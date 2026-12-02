@@ -14,14 +14,19 @@ export const XREF_DBLCLICK_MS = 250;
  * colour (grey when read-only) and filled like the canvas, so it marks the
  * line without shouting. It shows its cross-reference's number and name, as
  * every tag linked with it does, and glows in its colour while that
- * cross-reference is open. Its links' labels are drawn on its stub edge. Its
- * handle is not connectable, so wires never start from or snap onto it.
+ * cross-reference is open. An unlinked tag (its wires deleted) is dashed and
+ * dimmed until it is removed or linked again. A click lists the other places
+ * of its cross-reference, a long press (or right-click) its settings and
+ * delete, a double-click its panel. Its links' labels are drawn on its stub
+ * edge, whose click is the wires' menu. Its handle is not connectable, so
+ * wires never start from or snap onto it.
  */
 import { computed, onMounted, onUnmounted, ref } from 'vue';
 import { Handle, Position } from '@vue-flow/core';
 import { XREF_HANDLE_ID, type XrefNodeData, type XrefNodeEmits } from '@/utils/crossRefTypes';
 import { TAG_SIZE } from '@/utils/xrefCanvas';
 import { tagOutline } from '@/utils/tagOutline';
+import { useLongPress } from '@/composables/useLongPress';
 
 const props = defineProps<{ id: string; data: XrefNodeData }>();
 const emit = defineEmits<XrefNodeEmits>();
@@ -30,6 +35,8 @@ const emit = defineEmits<XrefNodeEmits>();
 const POINT = 10;
 const STROKE = 1.5;
 const HIGHLIGHT = 'drop-shadow(0 0 2px #fff) drop-shadow(0 0 6px var(--accent))';
+/** An unlinked tag's opacity (a dimmed one, of another module, goes lower). */
+const UNLINKED_OPACITY = 0.55;
 
 const tag = computed(() => props.data.ref);
 /** The jump glow wins over the open cross-reference's. */
@@ -61,8 +68,26 @@ function cancelPending() {
 }
 onUnmounted(cancelPending);
 
+// A long press is touch's right-click (a mouse's reaches the canvas's node
+// context menu); the click its release may fire opens nothing.
+let pressed = false;
+const longPress = useLongPress((e) => {
+    const t = e.touches[0] ?? e.changedTouches[0];
+    pressed = true;
+    emit('menu', tag.value.key, t?.clientX ?? 0, t?.clientY ?? 0);
+});
+
+function onTouchStart(e: TouchEvent) {
+    pressed = false;
+    longPress.onTouchStart(e);
+}
+
 function onClick(e: MouseEvent) {
     cancelPending();
+    if (pressed) {
+        pressed = false;
+        return;
+    }
     // The second click of a double-click: dblclick follows and opens settings.
     if (e.detail > 1) return;
     const { clientX, clientY } = e;
@@ -84,15 +109,19 @@ function onDblClick() {
         class="relative cursor-pointer select-none transition-[opacity,filter] duration-200 ease-in-out"
         :class="{ 'animate-pulse': data.highlighted }"
         :style="{
-            opacity: data.dimmed ? 0.15 : 1,
+            opacity: data.dimmed ? 0.15 : tag.unlinked ? UNLINKED_OPACITY : 1,
             filter: glow,
         }"
         role="button"
         :aria-label="`${kindLabel} reference ${tag.label} ${tag.hint}`"
         :data-kind="tag.kind"
         :data-grouped="data.grouped || undefined"
+        :data-unlinked="tag.unlinked || undefined"
         @click="onClick"
         @dblclick="onDblClick"
+        @touchstart.passive="onTouchStart"
+        @touchend.passive="longPress.onTouchEnd"
+        @touchmove.passive="longPress.onTouchMove"
     >
         <svg
             class="absolute inset-0 overflow-visible"
@@ -104,6 +133,7 @@ function onDblClick() {
                 data-test="outline"
                 :d="outline"
                 stroke-linejoin="round"
+                :stroke-dasharray="tag.unlinked ? '4 3' : undefined"
                 :style="{ fill: 'var(--bg-secondary)', stroke: tag.color, strokeWidth: STROKE }"
             />
         </svg>

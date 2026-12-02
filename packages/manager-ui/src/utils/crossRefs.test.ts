@@ -1,7 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { emptyEditorLayout } from '@media-router/shared-types';
 import { IMPLICIT_PAGE_ID, pageOf, refsOnPage, sortedPages, stubsOnPage } from './crossRefs';
-import { missingRefKeys } from './xrefGroups';
 import {
     AMBER,
     conn,
@@ -36,7 +35,11 @@ describe('pages', () => {
 
 describe('deriveRefs', () => {
     it('a port with two nearby wires and one cross-page link draws 2 wires and 1 tag', () => {
-        const editor = layout(['s3'], { refs: { 'out:src:out': { n: 4 } }, nextRef: 5 });
+        const editor = layout(['s3'], {
+            xrefs: { x4: {} },
+            refs: { 'out:src:out': { x: 'x4' }, 'in:s3:in': { x: 'x4' } },
+            nextRef: 5,
+        });
         const d = derive(fanOut, fanConns, editor);
         expect(d.directConnectionIds).toEqual(['src-s1', 'src-s2']);
         expect(d.links.map((l) => l.connectionId)).toEqual(['src-s3']);
@@ -52,7 +55,7 @@ describe('deriveRefs', () => {
             readOnly: false,
             capacity: -1,
         });
-        // The input tag is of the same cross-reference: same number, nothing to number.
+        // The input tag is of the same cross-reference: same number.
         expect(d.refs['in:s3:in']).toMatchObject({
             kind: 'in',
             page: 'pg-b',
@@ -60,13 +63,17 @@ describe('deriveRefs', () => {
             label: '#4',
             hint: '← Intake',
         });
-        expect(missingRefKeys(d)).toEqual([]);
+        expect(d.groups.x4.keys).toEqual(['in:s3:in', 'out:src:out']);
     });
 
     it('a second far module moved to another page joins the same tag (key and number)', () => {
-        const refs = { 'out:src:out': { n: 4, name: 'Feed' } };
-        const before = derive(fanOut, fanConns, layout(['s3'], { refs, nextRef: 5 }));
-        const after = derive(fanOut, fanConns, layout(['s2', 's3'], { refs, nextRef: 5 }));
+        const stored = {
+            xrefs: { x4: { name: 'Feed' } },
+            refs: { 'out:src:out': { x: 'x4' }, 'in:s3:in': { x: 'x4' } },
+            nextRef: 5,
+        };
+        const before = derive(fanOut, fanConns, layout(['s3'], stored));
+        const after = derive(fanOut, fanConns, layout(['s2', 's3'], stored));
         expect(Object.keys(after.refs).filter((k) => k.startsWith('out:'))).toEqual([
             'out:src:out',
         ]);
@@ -86,7 +93,8 @@ describe('deriveRefs', () => {
 
     it('"Show as cross-reference" on a wire from a tagged port joins the existing tag', () => {
         const editor = layout(['s3'], {
-            refs: { 'out:src:out': { n: 1 } },
+            xrefs: { x1: {} },
+            refs: { 'out:src:out': { x: 'x1' } },
             tagged: { 'src-s1': true },
             nextRef: 2,
         });

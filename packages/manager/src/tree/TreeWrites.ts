@@ -110,7 +110,8 @@ export class TreeWrites {
         const [, , branch, id, field] = path;
         const depth = path.length - 2;
         // Editor shapes are checked by EditorBatch, for every sender (engines relay local panels).
-        if (branch === 'editor') return null;
+        // A whole layout is the manager's own (a rollback): it could set cross-references (ADR-0030).
+        if (branch === 'editor') return depth === 1 ? 'not writable' : null;
         if (branch === 'modules') {
             if (depth === 2) {
                 if (op.op === 'remove') return null;

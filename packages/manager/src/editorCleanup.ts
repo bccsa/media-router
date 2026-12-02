@@ -82,8 +82,9 @@ export function cleanupFor(
 
 /**
  * `layout` without the entries of modules or connections that don't exist —
- * what a whole layout written over a graph (a rollback) keeps. Their ref
- * numbers stay used: nextRef is untouched. Mutates and returns `layout`.
+ * what a whole layout written over a graph (a rollback) keeps. Cross-reference
+ * numbers stay used: nextRef is untouched, and one left with no tags goes on
+ * the next reconcile (xrefReconcile.ts). Mutates and returns `layout`.
  */
 export function dropOrphans(
     layout: EditorLayout,
@@ -118,6 +119,13 @@ export function restoredEditor(current: unknown, version: Record<string, unknown
         (id) => Object.hasOwn(modules, id),
         (id) => connections.has(id),
     );
+}
+
+/** Removes for the tags of cross-reference `id`: deleting it deletes them. */
+export function forgetXref(layout: EditorLayout, id: string): PatchOp[] {
+    return Object.entries(layout.refs)
+        .filter(([, ref]) => ref.x === id)
+        .map(([key]) => removeOp('refs', key));
 }
 
 function forgetModule(

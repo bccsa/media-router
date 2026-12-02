@@ -39,7 +39,8 @@ export function setupGraph() {
         editor: {
             pages: { 'pg-1': { name: 'Page 1', order: 0 }, 'pg-2': { name: 'Two', order: 1 } },
             modulePages: { a: 'pg-1', b: 'pg-1', c: 'pg-1', d: 'pg-2' },
-            refs: { 'out:a:out': { n: 1 } },
+            xrefs: { x1: {} },
+            refs: { 'out:a:out': { x: 'x1' }, 'in:d:in': { x: 'x1' } },
             tagged: {},
             nextRef: 2,
         },

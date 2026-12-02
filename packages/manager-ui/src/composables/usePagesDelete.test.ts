@@ -40,7 +40,8 @@ const layout = (): EditorLayout => ({
         'pg-c': { name: 'C', order: 2 },
     },
     modulePages: { a: 'pg-a', b: 'pg-b', c: 'pg-c' },
-    refs: { 'out:c:out': { n: 1, pos: { x: 300, y: 40 } } },
+    xrefs: { x1: {} },
+    refs: { 'out:c:out': { x: 'x1', pos: { x: 300, y: 40 } } },
     tagged: {},
     nextRef: 2,
 });
@@ -89,7 +90,7 @@ describe('usePages: deleting a page', () => {
             },
         ]);
         expect(engine().modules.c.position).toEqual({ x: 496, y: 0 });
-        expect(engine().editor?.refs['out:c:out']).toEqual({ n: 1, pos: { x: 796, y: 40 } });
+        expect(engine().editor?.refs['out:c:out']).toEqual({ x: 'x1', pos: { x: 796, y: 40 } });
     });
 
     it('a viewer on another page stays there', () => {

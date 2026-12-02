@@ -1,6 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { directOnPage, IMPLICIT_PAGE_ID, stalePositionKeys } from './crossRefs';
-import { missingRefKeys } from './xrefGroups';
+import { directOnPage, IMPLICIT_PAGE_ID } from './crossRefs';
 import { IDLE_EDGE_COLOR } from './edgeStyle';
 import {
     conn,
@@ -21,8 +20,10 @@ describe('deriveRefs: grey tags and the whole graph', () => {
             mon: mod('mon', [port('in', 'input', 'audio/pcm')]),
         };
         const conns = [conn('mic', 'spk'), conn('mic', 'mon')];
+        // A stale membership (the port turned PipeWire) is ignored too.
         const editor = layout(['spk'], {
-            refs: { 'out:mic:out': { n: 3, name: 'Old' } },
+            xrefs: { x3: { name: 'Old' } },
+            refs: { 'out:mic:out': { x: 'x3' } },
             tagged: { 'mic-mon': true },
             nextRef: 4,
         });
@@ -41,7 +42,7 @@ describe('deriveRefs: grey tags and the whole graph', () => {
             name: undefined,
         });
         expect(d.refs['in:spk:in']).toMatchObject({ readOnly: true, label: 'PCM' });
-        expect(missingRefKeys(d)).toEqual([]);
+        expect(d.groups).toEqual({});
     });
 
     it('a vanished port: grey "?" tag across pages, an ordinary wire on one page', () => {
@@ -61,7 +62,11 @@ describe('deriveRefs: grey tags and the whole graph', () => {
 
     it('a tag with a read-only and a numbered link keeps its number and colour', () => {
         const modules = { ...fanOut, s3: mod('s3', []) };
-        const editor = layout(['s2', 's3'], { refs: { 'out:src:out': { n: 9 } }, nextRef: 10 });
+        const editor = layout(['s2', 's3'], {
+            xrefs: { x9: {} },
+            refs: { 'out:src:out': { x: 'x9' } },
+            nextRef: 10,
+        });
         const tag = derive(modules, fanConns, editor).refs['out:src:out'];
         expect(tag).toMatchObject({ readOnly: false, n: 9, color: CYAN });
         expect(tag.links.map((l) => l.readOnly)).toEqual([false, true]);
@@ -88,19 +93,21 @@ describe('deriveRefs: grey tags and the whole graph', () => {
     });
 });
 
-describe('stalePositionKeys', () => {
-    it('lists stored records with a dragged place and no tag drawn; names and numbers stay', () => {
+describe('dragged places', () => {
+    it("a tag's place is its record's; a read-only tag never has one", () => {
         const editor = layout(['s1'], {
+            xrefs: { x1: {} },
             refs: {
-                'out:src:out': { n: 1, pos: { x: 1, y: 1 } },
-                'in:s1:in': { n: 2, pos: { x: 2, y: 2 } },
-                'in:s2:in': { n: 3, name: 'Back home', pos: { x: 3, y: 3 } },
-                'in:s3:in': { n: 4 },
+                'out:src:out': { x: 'x1', pos: { x: 1, y: 1 } },
+                'in:s1:in': { pos: { x: 2, y: 2 } },
             },
-            nextRef: 5,
+            nextRef: 2,
         });
-        // s2 and s3 are on src's page: their wires are direct, so their tags are gone.
-        expect(stalePositionKeys(editor, derive(fanOut, fanConns, editor))).toEqual(['in:s2:in']);
-        expect(stalePositionKeys(undefined, derive(fanOut, fanConns))).toEqual([]);
+        const d = derive(fanOut, fanConns, editor);
+        expect(d.refs['out:src:out'].pos).toEqual({ x: 1, y: 1 });
+        // Not yet in the cross-reference (the manager adds it): its place shows already.
+        expect(d.refs['in:s1:in'].pos).toEqual({ x: 2, y: 2 });
+        const pcm = { ...fanOut, s1: mod('s1', [port('in', 'input', 'audio/pcm')]) };
+        expect(derive(pcm, fanConns, editor).refs['in:s1:in'].pos).toBeUndefined();
     });
 });

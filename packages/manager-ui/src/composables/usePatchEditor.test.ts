@@ -30,7 +30,7 @@ const page = {
     path: '/editor/pages/pg-b',
     value: { name: 'Page 2', order: 1 },
 };
-const refAdd = { op: 'add' as const, path: '/editor/refs/in:b:in', value: {} };
+const refAdd = { op: 'add' as const, path: '/editor/refs/in:b:in', value: { pos: { x: 1, y: 2 } } };
 
 describe('patch.editor', () => {
     beforeEach(() => {
@@ -41,7 +41,12 @@ describe('patch.editor', () => {
         mockWrite.mockResolvedValue({ rejected: [] });
         mockGetEngine.mockReturnValue({
             modules: {},
-            editor: { ...emptyEditorLayout(), refs: { 'out:a:out': { n: 1 } }, nextRef: 2 },
+            editor: {
+                ...emptyEditorLayout(),
+                xrefs: { x1: {} },
+                refs: { 'out:a:out': { x: 'x1' } },
+                nextRef: 2,
+            },
         });
     });
 
@@ -53,22 +58,14 @@ describe('patch.editor', () => {
         ]);
     });
 
-    it('a ref add waits for the echo with its number; the rest of the batch is applied', () => {
-        const rename = {
-            op: 'replace' as const,
-            path: '/editor/refs/out:a:out/name',
-            value: 'Feed',
-        };
-        const newName = { op: 'replace' as const, path: '/editor/refs/in:c:in/name', value: 'New' };
-        patch.editor('e1', [refAdd, rename, newName]);
-        expect(mockApplyEnginePatch).toHaveBeenCalledWith('e1', [rename]);
-        expect(mockWrite.mock.calls[0][0]).toHaveLength(3);
-    });
-
-    it('a batch of only ref adds touches nothing locally', () => {
-        patch.editor('e1', [refAdd]);
-        expect(mockApplyEnginePatch).not.toHaveBeenCalled();
+    it('applies a tag place, a rename and a delete with its wires at once, in one write', () => {
+        const rename = { op: 'add' as const, path: '/editor/xrefs/x1/name', value: 'Feed' };
+        const wire = { op: 'remove' as const, path: '/connections/c1' };
+        const del = { op: 'remove' as const, path: '/editor/xrefs/x1' };
+        patch.editor('e1', [refAdd, rename, wire, del]);
+        expect(mockApplyEnginePatch).toHaveBeenCalledWith('e1', [refAdd, rename, wire, del]);
         expect(mockWrite).toHaveBeenCalledOnce();
+        expect(mockWrite.mock.calls[0][0]).toHaveLength(4);
     });
 
     it('a refused batch shows one readable toast, without ids', async () => {

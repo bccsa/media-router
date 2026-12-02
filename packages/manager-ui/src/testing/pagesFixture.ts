@@ -40,6 +40,7 @@ export function engineWith(editor?: EditorLayout): EngineState {
 export const twoPages = (): EditorLayout => ({
     pages: { 'pg-1': { name: 'Page 1', order: 0 }, 'pg-src': { name: 'Sources', order: 1 } },
     modulePages: { enc: 'pg-1', dec: 'pg-1', mic: 'pg-1', spk: 'pg-1', src2: 'pg-src' },
+    xrefs: {},
     refs: {},
     tagged: {},
     nextRef: 1,

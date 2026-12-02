@@ -1,9 +1,10 @@
 /**
- * Editor-only layout of one engine's routing graph — pages and cross-reference
- * tags — stored in the profile under `editor` (ADR-0030). Engines store it and
- * ignore it; the manager validates it, numbers refs and cleans up after
- * module, connection and port removals. The UI derives the tags themselves
- * from the connections; `refs` only keeps a tag's number, name and position.
+ * Editor-only layout of one engine's routing graph — pages and cross-references
+ * — stored in the profile under `editor` (ADR-0030). Engines store it and
+ * ignore it. The manager validates it, keeps its cross-references in step
+ * with the connections (xrefReconcile.ts) and cleans up after module,
+ * connection and port removals. A cross-reference is an object: it keeps its
+ * number and name while wires come and go, until it is deleted.
  */
 import { z } from 'zod';
 
@@ -24,11 +25,15 @@ export interface EditorPage {
     order: number;
 }
 
+/** A cross-reference. Key: `xrefId(n)`, its manager-assigned number, never reused within the profile. */
+export interface EditorXref {
+    name?: string;
+}
+
 /** Stored part of a cross-reference tag. Key: `refKey(kind, moduleId, portId)`. */
 export interface EditorRef {
-    /** Manager-assigned number, never reused within the profile. */
-    n: number;
-    name?: string;
+    /** The cross-reference the tag belongs to; the manager's own. Absent on a read-only tag's record. */
+    x?: string;
     /** Dragged position; absent = placed beside its port. */
     pos?: { x: number; y: number };
 }
@@ -38,11 +43,13 @@ export interface EditorLayout {
     pages: Record<string, EditorPage>;
     /** moduleId → pageId. Missing or unknown = the lowest-order page. */
     modulePages: Record<string, string>;
+    /** xrefId → cross-reference; the manager creates and merges them. */
+    xrefs: Record<string, EditorXref>;
     /** refKey → stored tag fields. */
     refs: Record<string, EditorRef>;
     /** Connection ids drawn as tags although both ends share a page. */
     tagged: Record<string, true>;
-    /** Next ref number the manager hands out. */
+    /** Next cross-reference number the manager hands out. */
     nextRef: number;
 }
 
@@ -50,13 +57,35 @@ export interface EditorLayout {
 export type RefKind = 'out' | 'in';
 
 export const PAGE_ID_PATTERN = /^pg-[a-z0-9]+$/;
+/** `x<n>`: never a bare number, which applyJsonPatch would read as an array index. */
+export const XREF_ID_PATTERN = /^x[1-9][0-9]*$/;
 export const PAGE_NAME_MAX = 40;
 export const REF_NAME_MAX = 40;
 /** Name shown for the implicit page of a layout with no pages. */
 export const DEFAULT_PAGE_NAME = 'Page 1';
 
+/** The records of a layout, as stored; a stored value missing one is incomplete. */
+export const EDITOR_LAYOUT_KEYS = [
+    'pages',
+    'modulePages',
+    'xrefs',
+    'refs',
+    'tagged',
+    'nextRef',
+] as const;
+
 export function emptyEditorLayout(): EditorLayout {
-    return { pages: {}, modulePages: {}, refs: {}, tagged: {}, nextRef: 1 };
+    return { pages: {}, modulePages: {}, xrefs: {}, refs: {}, tagged: {}, nextRef: 1 };
+}
+
+/** A cross-reference's id from its number. */
+export function xrefId(n: number): string {
+    return `x${n}`;
+}
+
+/** A cross-reference's number from its id. */
+export function xrefNumber(id: string): number {
+    return Number(id.slice(1));
 }
 
 export function refKey(kind: RefKind, moduleId: string, portId: string): string {
@@ -91,13 +120,13 @@ export function pageNameError(name: string, others: string[]): string | null {
 export const EDITOR_MAX_BYTES = 256 * 1024;
 
 /** A record key usable unescaped in a patch path (applyJsonPatch splits on '/' and never unescapes). */
-const KEY_PATTERN = /^[^/~]+$/;
+export const RECORD_KEY_PATTERN = /^[^/~]+$/;
 /** Module ids hold no ':' (refKey relies on it). */
-const MODULE_KEY_PATTERN = /^[^/~:]+$/;
+export const MODULE_KEY_PATTERN = /^[^/~:]+$/;
 
 /** A well-formed `refKey` that is also usable in a patch path. */
 export function isRefKey(key: string): boolean {
-    return KEY_PATTERN.test(key) && parseRefKey(key) !== null;
+    return RECORD_KEY_PATTERN.test(key) && parseRefKey(key) !== null;
 }
 
 const PageId = z.string().regex(PAGE_ID_PATTERN);
@@ -114,9 +143,12 @@ export const EditorPageSchema = z.object({
 /** A dragged tag's place. */
 export const EditorPosSchema = z.object({ x: z.number(), y: z.number() });
 
-export const EditorRefSchema = z.object({
-    n: z.number().int().positive(),
+export const EditorXrefSchema = z.object({
     name: z.string().max(REF_NAME_MAX, `At most ${REF_NAME_MAX} characters`).optional(),
+});
+
+export const EditorRefSchema = z.object({
+    x: z.string().regex(XREF_ID_PATTERN).optional(),
     pos: EditorPosSchema.optional(),
 });
 
@@ -125,8 +157,9 @@ export const EditorLayoutSchema = z
     .object({
         pages: z.record(PageId, EditorPageSchema),
         modulePages: z.record(z.string().regex(MODULE_KEY_PATTERN), PageId),
+        xrefs: z.record(z.string().regex(XREF_ID_PATTERN), EditorXrefSchema),
         refs: z.record(z.string().refine(isRefKey, 'invalid ref key'), EditorRefSchema),
-        tagged: z.record(z.string().regex(KEY_PATTERN), z.literal(true)),
+        tagged: z.record(z.string().regex(RECORD_KEY_PATTERN), z.literal(true)),
         nextRef: z.number().int().positive(),
     })
     .superRefine((layout, ctx) => {
@@ -142,91 +175,23 @@ export const EditorLayoutSchema = z
             }
             names.add(lower);
         }
-        const numbers = new Set<number>();
-        for (const [key, ref] of Object.entries(layout.refs)) {
-            if (numbers.has(ref.n))
-                ctx.addIssue({
-                    code: 'custom',
-                    path: ['refs', key, 'n'],
-                    message: 'duplicate ref number',
-                });
-            if (ref.n >= layout.nextRef)
+        for (const id of Object.keys(layout.xrefs)) {
+            if (xrefNumber(id) >= layout.nextRef)
                 ctx.addIssue({
                     code: 'custom',
                     path: ['nextRef'],
-                    message: 'nextRef must exceed every ref number',
+                    message: 'nextRef must exceed every cross-reference number',
                 });
-            numbers.add(ref.n);
+        }
+        for (const [key, ref] of Object.entries(layout.refs)) {
+            if (ref.x !== undefined && !Object.hasOwn(layout.xrefs, ref.x))
+                ctx.addIssue({
+                    code: 'custom',
+                    path: ['refs', key, 'x'],
+                    message: 'no such cross-reference',
+                });
         }
         if (JSON.stringify(layout).length > EDITOR_MAX_BYTES) {
             ctx.addIssue({ code: 'custom', path: [], message: 'The page layout is too large' });
         }
     });
-
-/** The entries of one stored record; anything but an object is dropped whole (named in `dropped`). */
-function storedEntries(value: unknown, name: string, dropped: string[]): Array<[string, unknown]> {
-    if (value === undefined) return [];
-    if (value !== null && typeof value === 'object' && !Array.isArray(value))
-        return Object.entries(value);
-    dropped.push(name);
-    return [];
-}
-
-/**
- * Read a stored `editor` value (profile, import, rollback, the UI's mirror).
- * Never throws and never resets the whole layout, so version skew can't wipe
- * it: unknown keys are stripped and each invalid entry is dropped on its own
- * and named in `dropped` (`pages/<id>`, `refs/<key>`, …) for the caller to log.
- * A later page with a name already taken, or a later ref with a number already
- * used, is the one dropped. `nextRef` is raised above every kept number.
- */
-export function parseStoredEditorLayout(raw: unknown): { layout: EditorLayout; dropped: string[] } {
-    const layout = emptyEditorLayout();
-    const dropped: string[] = [];
-    if (raw === undefined || raw === null) return { layout, dropped };
-    if (typeof raw !== 'object' || Array.isArray(raw)) return { layout, dropped: ['editor'] };
-    const stored = raw as Record<string, unknown>;
-
-    const names = new Set<string>();
-    for (const [id, value] of storedEntries(stored.pages, 'pages', dropped)) {
-        const page = EditorPageSchema.safeParse(value);
-        if (!PAGE_ID_PATTERN.test(id) || !page.success || names.has(page.data.name.toLowerCase())) {
-            dropped.push(`pages/${id}`);
-            continue;
-        }
-        names.add(page.data.name.toLowerCase());
-        layout.pages[id] = page.data;
-    }
-    for (const [moduleId, pageId] of storedEntries(stored.modulePages, 'modulePages', dropped)) {
-        if (
-            MODULE_KEY_PATTERN.test(moduleId) &&
-            typeof pageId === 'string' &&
-            PAGE_ID_PATTERN.test(pageId)
-        ) {
-            layout.modulePages[moduleId] = pageId;
-        } else dropped.push(`modulePages/${moduleId}`);
-    }
-    let maxN = 0;
-    const numbers = new Set<number>();
-    for (const [key, value] of storedEntries(stored.refs, 'refs', dropped)) {
-        const ref = EditorRefSchema.safeParse(value);
-        if (!isRefKey(key) || !ref.success || numbers.has(ref.data.n)) {
-            dropped.push(`refs/${key}`);
-            continue;
-        }
-        numbers.add(ref.data.n);
-        maxN = Math.max(maxN, ref.data.n);
-        layout.refs[key] = ref.data;
-    }
-    for (const [connectionId, value] of storedEntries(stored.tagged, 'tagged', dropped)) {
-        if (KEY_PATTERN.test(connectionId) && value === true) layout.tagged[connectionId] = true;
-        else dropped.push(`tagged/${connectionId}`);
-    }
-    const next = stored.nextRef;
-    if (typeof next === 'number' && Number.isInteger(next) && next > maxN) layout.nextRef = next;
-    else {
-        layout.nextRef = maxN + 1;
-        if (next !== undefined) dropped.push('nextRef');
-    }
-    return { layout, dropped };
-}

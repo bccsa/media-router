@@ -454,20 +454,22 @@ positions. The router stores it and ignores it.
 {
   pages:       { "<pg-id>": { name, order } },          // {} = one implicit "Page 1"
   modulePages: { "<moduleId>": "<pg-id>" },             // missing or unknown = the lowest-order page
-  refs:        { "out|in:<moduleId>:<portId>": { n, name?, pos?: { x, y } } },
+  xrefs:       { "x<n>": { name? } },                   // cross-references; the key is the number
+  refs:        { "out|in:<moduleId>:<portId>": { x?, pos?: { x, y } } },  // a tag's cross-reference and place
   tagged:      { "<connectionId>": true },              // same-page connections drawn as tags
-  nextRef:     number                                   // the next tag number; the manager's own
+  nextRef:     number                                   // the next cross-reference number; the manager's own
 }
 ```
 
 - **Snapshot.** A profile without `editor` serves the defaults
-  (`{ pages: {}, modulePages: {}, refs: {}, tagged: {}, nextRef: 1 }`). A stored
+  (`{ pages: {}, modulePages: {}, xrefs: {}, refs: {}, tagged: {}, nextRef: 1 }`). A stored
   value is read entry by entry: unknown keys are stripped and an invalid entry
   is left out on its own, never the whole layout. A profile activation
   republishes it whole.
 - **Rules.** Page ids `^pg-[a-z0-9]+$` (never shown); page names trimmed,
-  1–40 characters, unique ignoring case; ref names ≤ 40 characters; ref numbers
-  unique and below `nextRef`; positions finite; keys hold no `/` or `~`;
+  1–40 characters, unique ignoring case; cross-reference ids `^x[1-9][0-9]*$`,
+  their numbers below `nextRef`, names ≤ 40 characters; a tag's `x` names one
+  that exists; positions finite; keys hold no `/` or `~`;
   256 KB at most, measured on the stored value. A written value is stored as
   checked: unknown keys in it are dropped.
 
@@ -476,27 +478,36 @@ connection ops, so a module add and its page can be one write.
 
 | Path below `/engines/<id>/editor` | Op |
 |---|---|
-| (the whole layout) | replace |
+| (the whole layout) | the manager's own (a rollback); refused from a browser |
 | `pages/<pg-id>` | add / remove |
 | `pages/<pg-id>/name`, `…/order` | replace |
 | `modulePages/<moduleId>` | add / replace / remove (an add of an existing key sets it) |
-| `refs/<key>` | add / remove |
-| `refs/<key>/name`, `…/pos` | add / replace / remove |
+| `xrefs/<x-id>` | remove (deletes its tags too) |
+| `xrefs/<x-id>/name` | add / replace / remove |
+| `refs/<key>` | add (its place only) / remove |
+| `refs/<key>/pos` | add / replace / remove |
 | `tagged/<connectionId>` | add / remove |
 
-Anything else is rejected with `not writable`, `invalid page id` or
-`invalid ref key`, whoever sends it: a router relaying its local panel's
-patch gets the same rules as a browser.
+Anything else is rejected with `not writable`, `invalid page id`,
+`invalid cross-reference id` or `invalid ref key`, whoever sends it: a router
+relaying its local panel's patch gets the same rules as a browser. Creating
+cross-references, a tag's `x` and `nextRef` are the manager's own.
 
-- **Numbering.** A new `refs/<key>`, or a field write on a ref that does not
-  exist yet, is stored as a whole record with `n = nextRef`; any `n` sent is
-  ignored. The writer's echo carries the number, and `replace …/editor/nextRef`
-  follows as an ordinary op. Numbers are never handed out twice, rollbacks
-  included. The editor shows linked tags as one cross-reference with the
-  lowest number among their records (ADR-0030); the manager numbers records,
-  not cross-references. A whole replace keeps what of the value is valid, drops entries
-  for modules and connections that aren't there, and never lowers `nextRef`.
-  A rollback sends it last, after the restored graph.
+- **Cross-references.** After every batch that touches connections, modules,
+  ports or the layout, whoever sent it, the manager brings the cross-references
+  in step with the connections (ADR-0030) and sends the result as ordinary
+  ops, to the router too: tags joined by live links (not PipeWire or unknown
+  types) share one, a new one gets `x<nextRef>` (`add …/editor/xrefs/x<n>`,
+  then `replace …/editor/nextRef`); a tag whose wires are gone stays in its
+  cross-reference (unlinked) until removed or linked again; linked again it
+  moves to its feed's cross-reference, or the feed joins its own; one input fed
+  from two merges them into the older; a link folded back onto one page takes
+  its tags out, as does a port that is gone; a tag whose links turned read-only
+  keeps its cross-reference; a cross-reference with no tags left is removed. A tag record a
+  sender adds keeps only its place. Numbers are never handed out twice,
+  rollbacks included. A whole replace keeps what of the value is valid, drops
+  entries for modules and connections that aren't there, and never lowers
+  `nextRef`. A rollback sends it last, after the restored graph.
 - **Seeding.** A profile without `editor` gets `add …/editor` with the
   defaults just before the first editor op, so no op lands on a missing parent.
   A stored layout that is incomplete or has invalid entries is rewritten with
@@ -505,9 +516,11 @@ patch gets the same rules as a browser.
   or a remove of a missing path changes nothing and is not rejected: the
   writer alone gets the current value at that path, tagged with its write id
   (`replace`, or `remove` when there is none), and nobody else hears anything.
-  Two browsers adding the same ref end with one number. A page, ref or
-  `tagged` write about a module or connection that does not exist (deleted
-  meanwhile from another browser) is swallowed the same way, using no number.
+  When two browsers delete the same cross-reference, the second one's editor ops
+  are swallowed and its wire removes refused (the wires are gone). A page, ref or
+  `tagged` write about a module or connection that does not exist, or a name
+  for a cross-reference that does not (deleted or merged meanwhile from another
+  browser), is swallowed the same way.
 - **Refused batches.** When the batch's result breaks a rule above, all its
   editor ops are rejected, each with the rule's message (`Another page already
   has this name`, `At most 40 characters`, …), and the batch's other ops still
@@ -517,8 +530,11 @@ patch gets the same rules as a browser.
   removing a module drops its `modulePages` entry, its refs and its
   connections' `tagged` entries; removing a connection drops its `tagged`
   entry; a module's ports replaced (a `pairCount` change, or the router's
-  dynamic ports) drop the refs of ports that are gone. These arrive as ordinary
-  `remove …/editor/…` ops, and the router is sent them too.
+  dynamic ports) drop the refs of ports that are gone; removing a
+  cross-reference drops its tags' refs. These arrive as ordinary
+  `remove …/editor/…` ops, and the router is sent them too. (The router's
+  dynamic ports bypass the batch: a cross-reference they empty goes with the
+  next batch.)
 
 ---
 

@@ -63,7 +63,7 @@ describe('useGraphSync cross-reference tags: Format, linking, focus', () => {
 
     it("Format lays out the page's modules and puts its dragged tags back beside their ports", () => {
         const { formatPage, engine } = setup();
-        engine.value.editor!.refs['out:a:out'] = { n: 1, pos: { x: 9, y: 9 } };
+        engine.value.editor!.refs['out:a:out'] = { x: 'x1', pos: { x: 9, y: 9 } };
         formatPage();
         const ops = m.raw.mock.calls[0][1] as Array<{ op: string; path: string }>;
         expect(
@@ -86,8 +86,9 @@ describe('useGraphSync cross-reference tags: Format, linking, focus', () => {
         // a (200 wide) → b: a's output tag and an input tag of b, each 48 + 120, fit between.
         expect(tagged.b.x - (tagged.a.x + 200)).toBeGreaterThanOrEqual(2 * (TAG_GAP + 120));
 
-        // No tag on the page: the compact columns.
+        // No tag on the page (the wire and its cross-reference deleted): the compact columns.
         engine.value.connections = engine.value.connections.filter((c) => c.sinkModuleId !== 'd');
+        engine.value.editor = { ...engine.value.editor!, xrefs: {}, refs: {} };
         formatPage();
         const plain = placed(1);
         expect(plain.b.x - (plain.a.x + 200)).toBeLessThan(2 * TAG_GAP);

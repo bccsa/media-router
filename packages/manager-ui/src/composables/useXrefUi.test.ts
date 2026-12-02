@@ -27,7 +27,8 @@ const tag = (key: string, kind: 'out' | 'in', moduleId: string, page: string): R
     streamType: 'audio/302m',
     color: '#06b6d4',
     readOnly: false,
-    group: 'in:dec:in',
+    unlinked: false,
+    group: 'x1',
     n: 1,
     label: '#1',
     hint: '→ Outputs',
@@ -36,12 +37,10 @@ const tag = (key: string, kind: 'out' | 'in', moduleId: string, page: string): R
 });
 
 const group = {
-    id: 'in:dec:in',
+    id: 'x1',
     keys: ['in:dec:in', 'out:enc:out'],
     links: [link],
     n: 1,
-    anchor: 'in:dec:in',
-    named: [],
 };
 
 function setup(candidates = 1) {
@@ -54,7 +53,7 @@ function setup(candidates = 1) {
             directConnectionIds: [],
             links: [link],
             refs: refs.value,
-            groups: { 'in:dec:in': group },
+            groups: { x1: group },
         })),
         activeTag: ref<string | null>(null),
         groupPages: computed(() => ['pg-2']),
@@ -62,6 +61,12 @@ function setup(candidates = 1) {
         candidatesFor: vi.fn(() => Array.from({ length: candidates })),
         linkPicker: ref(null),
         pendingUnlink: ref(null),
+        pendingDelete: ref(null),
+        unlinkedCounts: computed(() => ({})),
+        deleteXref: vi.fn(),
+        confirmDelete: vi.fn(),
+        removeTag: vi.fn(),
+        removeUnlinked: vi.fn(),
         goToRef: vi.fn(),
         setTagged: vi.fn(),
         unlink: vi.fn(),
@@ -98,29 +103,30 @@ function setup(candidates = 1) {
 }
 
 describe('useXrefUi', () => {
-    it("a tap opens the tag's dropdown: the far tag with its page and port, link actions, then link and settings", () => {
+    it('a tap on a tag lists the other places of its cross-reference, and only those', () => {
         const { ui } = setup();
         ui.openTagMenu('out:enc:out', 50, 60);
-        expect(ui.tagMenu.value).toEqual({ x: 50, y: 60, key: 'out:enc:out' });
-        const items = ui.tagMenuItems.value.filter((i) => !i.divider);
-        expect(items[0]).toMatchObject({
-            label: 'Outputs · Decoder/In',
-            action: 'goto:in:dec:in',
-        });
-        expect(items.map((i) => i.action)).toEqual([
-            'goto:in:dec:in',
+        expect(ui.tagMenu.value).toEqual({ x: 50, y: 60, key: 'out:enc:out', kind: 'jump' });
+        expect(ui.tagMenuItems.value).toEqual([
+            expect.objectContaining({ label: 'Outputs · Decoder/In', action: 'goto:in:dec:in' }),
+        ]);
+    });
+
+    it('a right-click: settings and delete; a stub: its wires, then link while a port can take it', () => {
+        const { ui } = setup();
+        const acts = () => ui.tagMenuItems.value.filter((i) => !i.divider).map((i) => i.action);
+        ui.openTagMenu('out:enc:out', 0, 0, 'tag');
+        expect(acts()).toEqual(['settings', 'delete']);
+        ui.openTagMenu('out:enc:out', 0, 0, 'wires');
+        expect(acts()).toEqual([
             'chmap:enc:out-dec:in',
             'label:enc:out-dec:in',
             'unlink:enc:out-dec:in',
             'link',
-            'settings',
         ]);
-    });
-
-    it('offers no "Link to another page…" when no port on another page can take the link', () => {
-        const { ui } = setup(0);
-        ui.openTagMenu('out:enc:out', 0, 0);
-        expect(ui.tagMenuItems.value.map((i) => i.action)).not.toContain('link');
+        const full = setup(0).ui;
+        full.openTagMenu('out:enc:out', 0, 0, 'wires');
+        expect(full.tagMenuItems.value.map((i) => i.action)).not.toContain('link');
     });
 
     it('routes each dropdown action, closing the dropdown', () => {
@@ -146,6 +152,10 @@ describe('useXrefUi', () => {
             5,
             6,
         );
+        pick('delete');
+        expect(crossRefs.deleteXref).toHaveBeenCalledWith('x1');
+        pick('remove');
+        expect(crossRefs.removeTag).toHaveBeenCalledWith('out:enc:out');
         pick('settings');
         expect(ui.xrefPanel.value).toBe('out:enc:out');
         expect(hooks.closeModulePanel).toHaveBeenCalled();
@@ -165,7 +175,7 @@ describe('useXrefUi', () => {
         expect(ui.xrefPanel.value).toBeNull();
     });
 
-    it('the open dropdown or panel makes its cross-reference the open one; the panel gets it', async () => {
+    it('the newest of the dropdown and panel makes its cross-reference the open one; the panel gets it', async () => {
         const { ui, crossRefs } = setup();
         ui.openTagMenu('out:enc:out', 0, 0);
         await nextTick();
@@ -173,11 +183,27 @@ describe('useXrefUi', () => {
         ui.openPanel('in:dec:in');
         await nextTick();
         expect(crossRefs.activeTag.value).toBe('in:dec:in');
-        expect(ui.panelGroup.value).toMatchObject({ id: 'in:dec:in', n: 1 });
+        expect(ui.panelGroup.value).toMatchObject({ id: 'x1', n: 1 });
         expect(ui.groupPages.value).toEqual(['pg-2']);
+        // A dropdown opened over the panel is the newest: its cross-reference is the open one.
+        ui.openTagMenu('out:enc:out', 0, 0);
+        await nextTick();
+        expect(crossRefs.activeTag.value).toBe('out:enc:out');
+        ui.tagMenu.value = null;
+        await nextTick();
+        expect(crossRefs.activeTag.value).toBe('in:dec:in');
         ui.xrefPanel.value = null;
         await nextTick();
         expect(crossRefs.activeTag.value).toBeNull();
+    });
+
+    it('a tag picked in the panel: the view jumps there and the panel shows it', () => {
+        const { ui, crossRefs } = setup();
+        ui.openPanel('out:enc:out');
+        ui.showTag('in:dec:in');
+        expect(crossRefs.goToRef).toHaveBeenCalledWith('in:dec:in');
+        expect(ui.xrefPanel.value).toBe('in:dec:in');
+        expect(ui.panelRef.value?.key).toBe('in:dec:in');
     });
 
     it("the panel's module link closes the panel and shows the module", () => {
@@ -188,7 +214,7 @@ describe('useXrefUi', () => {
         expect(hooks.openModule).toHaveBeenCalledWith('enc');
     });
 
-    it('is open while the dropdown, panel, picker or unlink confirm shows', () => {
+    it('is open while the dropdown, panel, picker or a confirm shows', () => {
         const { ui, crossRefs } = setup();
         expect(ui.isOpen.value).toBe(false);
         ui.openTagMenu('out:enc:out', 0, 0);
@@ -201,6 +227,9 @@ describe('useXrefUi', () => {
         expect(ui.isOpen.value).toBe(true);
         crossRefs.linkPicker.value = null;
         crossRefs.pendingUnlink.value = { connectionId: 'c' } as never;
+        expect(ui.isOpen.value).toBe(true);
+        crossRefs.pendingUnlink.value = null;
+        crossRefs.pendingDelete.value = { id: 'x1' } as never;
         expect(ui.isOpen.value).toBe(true);
     });
 });

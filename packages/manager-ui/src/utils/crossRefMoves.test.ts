@@ -96,14 +96,15 @@ describe('shiftRefPosOps', () => {
     const moving = [mod('m1', [], { x: 1000, y: 500 }), mod('m2')];
     const editor: EditorLayout = {
         ...emptyEditorLayout(),
+        xrefs: { x1: {} },
         refs: {
-            'out:m1:out': { n: 1, pos: { x: 1250, y: 520 } },
-            'in:m1:a:b': { n: 2, pos: { x: 940, y: 560 } },
-            'in:m2:in': { n: 3, pos: { x: 50, y: 90 } },
-            'out:m1:ts': { n: 4 },
-            'out:other:out': { n: 5, pos: { x: 1, y: 2 } },
+            'out:m1:out': { x: 'x1', pos: { x: 1250, y: 520 } },
+            'in:m1:a:b': { x: 'x1', pos: { x: 940, y: 560 } },
+            'in:m2:in': { x: 'x1', pos: { x: 50, y: 90 } },
+            'out:m1:ts': { x: 'x1' },
+            'out:other:out': { x: 'x1', pos: { x: 1, y: 2 } },
         },
-        nextRef: 6,
+        nextRef: 2,
     };
 
     it("moves the dragged tags of each moved module by that module's offset", () => {

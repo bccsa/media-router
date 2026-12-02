@@ -52,18 +52,24 @@ describe('manager tree: the editor branch (ADR-0030)', () => {
         ]);
     });
 
-    it('a duplicate ref add gets no second number and no rejection: its writer alone is sent the current value', async () => {
-        const { writes, sock, ops, stored } = setup();
+    it('a second delete of a cross-reference is no rejection: its writer alone is sent the current value', async () => {
+        const { writes, sock, ops, stored, configStore } = setup();
+        configStore.updateProfileConfig('e1', 'default', {
+            ...stored(),
+            editor: {
+                ...emptyEditorLayout(),
+                xrefs: { x1: { name: 'Program' } },
+                refs: { 'out:m1:out-0': { x: 'x1' } },
+                nextRef: 2,
+            },
+        });
         const a = sock('a', [E]).s;
         const b = sock('b', ['/engines/e1/info']).s;
-        const add = [{ op: 'add' as const, path: `${E}/refs/out:m1:out-0`, value: {} }];
-        expect((await writes.handle({ socketId: 'a' }, add, 1)).rejected).toEqual([]);
-        expect((await writes.handle({ socketId: 'b' }, add, 2)).rejected).toEqual([]);
-        expect(stored().editor.refs).toEqual({ 'out:m1:out-0': { n: 1 } });
-        expect(stored().editor.nextRef).toBe(2);
-        expect(ops(b)).toEqual([
-            { op: 'replace', path: `${E}/refs/out:m1:out-0`, value: { n: 1 }, w: 2 },
-        ]);
+        const del = [{ op: 'remove' as const, path: `${E}/xrefs/x1` }];
+        expect((await writes.handle({ socketId: 'a' }, del, 1)).rejected).toEqual([]);
+        expect((await writes.handle({ socketId: 'b' }, del, 2)).rejected).toEqual([]);
+        expect(stored().editor).toMatchObject({ xrefs: {}, refs: {}, nextRef: 2 });
+        expect(ops(b).map((op) => [op.path, op.w])).toEqual([[`${E}/xrefs/x1`, 2]]);
         expect(ops(a).filter((op) => op.w === 2)).toEqual([]);
     });
 
@@ -93,10 +99,14 @@ describe('manager tree: the editor branch (ADR-0030)', () => {
                 { op: 'replace', path: `${E}/tagged/c1`, value: true },
                 { op: 'remove', path: E },
                 { op: 'add', path: `${E}/pages/pg-a/name/x`, value: 'A' },
+                // A whole layout is the manager's own (a rollback): it could set cross-references.
+                { op: 'replace', path: E, value: { ...emptyEditorLayout(), xrefs: { x7: {} } } },
+                { op: 'add', path: `${E}/refs/out:m1:out/x`, value: 'x7' },
             ],
             1,
         );
-        expect(res.rejected.map((r) => [r.index, r.reason])).toEqual([
+        const byIndex = res.rejected.map((r) => [r.index, r.reason]).sort(([a], [b]) => +a! - +b!);
+        expect(byIndex).toEqual([
             [0, 'not writable'],
             [1, 'invalid page id'],
             [2, 'not writable'],
@@ -105,6 +115,8 @@ describe('manager tree: the editor branch (ADR-0030)', () => {
             [5, 'not writable'],
             [6, 'not writable'],
             [7, 'not writable'],
+            [8, 'not writable'],
+            [9, 'not writable'],
         ]);
     });
 
@@ -116,7 +128,8 @@ describe('manager tree: the editor branch (ADR-0030)', () => {
                 ...emptyEditorLayout(),
                 pages: { 'pg-a': page('A') },
                 modulePages: { m1: 'pg-a' },
-                refs: { 'in:m1:in-0': { n: 1 } },
+                xrefs: { x1: {} },
+                refs: { 'in:m1:in-0': { x: 'x1' } },
                 nextRef: 2,
             },
         });
@@ -126,8 +139,9 @@ describe('manager tree: the editor branch (ADR-0030)', () => {
             [{ op: 'remove', path: '/engines/e1/modules/m1' }],
             1,
         );
-        expect(stored().editor).toMatchObject({ modulePages: {}, refs: {}, nextRef: 2 });
-        expect(t.sync().engines.e1.editor).toMatchObject({ modulePages: {}, refs: {} });
+        // Its cross-reference had no other tag: it goes too.
+        expect(stored().editor).toMatchObject({ modulePages: {}, xrefs: {}, refs: {}, nextRef: 2 });
+        expect(t.sync().engines.e1.editor).toMatchObject({ modulePages: {}, xrefs: {}, refs: {} });
     });
 
     it('a vanished dynamic port prunes its refs: stored, published and sent to the engine', () => {
@@ -136,7 +150,8 @@ describe('manager tree: the editor branch (ADR-0030)', () => {
             ...stored(),
             editor: {
                 ...emptyEditorLayout(),
-                refs: { 'in:m1:in-0': { n: 1 }, 'in:m1:in-1': { n: 2 } },
+                xrefs: { x1: {}, x2: {} },
+                refs: { 'in:m1:in-0': { x: 'x1' }, 'in:m1:in-1': { x: 'x2' } },
                 nextRef: 3,
             },
         });
@@ -145,8 +160,8 @@ describe('manager tree: the editor branch (ADR-0030)', () => {
             moduleId: 'm1',
             ports: [{ id: 'in-0', direction: 'input' }],
         });
-        expect(stored().editor.refs).toEqual({ 'in:m1:in-0': { n: 1 } });
-        expect(t.sync().engines.e1.editor.refs).toEqual({ 'in:m1:in-0': { n: 1 } });
+        expect(stored().editor.refs).toEqual({ 'in:m1:in-0': { x: 'x1' } });
+        expect(t.sync().engines.e1.editor.refs).toEqual({ 'in:m1:in-0': { x: 'x1' } });
         expect(engineManager.sendToEngine).toHaveBeenCalledWith(
             'e1',
             'patch',
@@ -159,7 +174,8 @@ describe('manager tree: the editor branch (ADR-0030)', () => {
         const { writes, track, configStore } = setup();
         const editor = {
             pages: { 'pg-a': page('A'), Bad: page('B') },
-            refs: { 'out:m1:out-0': { n: 4 } },
+            xrefs: { x4: { name: 'Feed' } },
+            refs: { 'out:m1:out-0': { x: 'x4' } },
             nextRef: 'x',
         };
         await writes.handle(
@@ -176,7 +192,8 @@ describe('manager tree: the editor branch (ADR-0030)', () => {
         const expected = {
             ...emptyEditorLayout(),
             pages: { 'pg-a': page('A') },
-            refs: { 'out:m1:out-0': { n: 4 } },
+            xrefs: { x4: { name: 'Feed' } },
+            refs: { 'out:m1:out-0': { x: 'x4' } },
             nextRef: 5,
         };
         expect((configStore.getProfile('e1', 'imported') as any).editor).toEqual(expected);

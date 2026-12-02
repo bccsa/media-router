@@ -18,6 +18,7 @@ function tag(over: Partial<RefNode> = {}): RefNode {
         streamType: 'audio/302m',
         color: '#06b6d4',
         readOnly: false,
+        unlinked: false,
         n: 3,
         label: '#3',
         hint: '→ Studio',
@@ -147,6 +148,30 @@ describe('XrefNode', () => {
         const both = mountTag({}, { grouped: true, highlighted: true });
         expect(both.attributes('style')).toContain('var(--accent)');
         expect(mountTag().attributes('data-grouped')).toBeUndefined();
+    });
+
+    it("a long press opens the tag's menu; the click its release fires opens nothing", async () => {
+        vi.useFakeTimers();
+        const w = mountTag();
+        const touch = { touches: [{ clientX: 7, clientY: 8 }], changedTouches: [] };
+        await w.trigger('touchstart', touch);
+        vi.advanceTimersByTime(600);
+        expect(w.emitted('menu')).toEqual([['out:enc:ts', 7, 8]]);
+        await w.trigger('click');
+        vi.advanceTimersByTime(XREF_DBLCLICK_MS + 10);
+        expect(w.emitted('open')).toBeUndefined();
+        vi.useRealTimers();
+    });
+
+    it('an unlinked tag is dashed and dimmed; a linked one is solid', () => {
+        const unlinked = mountTag({ unlinked: true, hint: 'unlinked', links: [] });
+        expect(unlinked.attributes('data-unlinked')).toBe('true');
+        expect(unlinked.get('[data-test="outline"]').attributes('stroke-dasharray')).toBe('4 3');
+        expect(unlinked.attributes('style')).toContain('opacity: 0.55');
+        expect(unlinked.get('[data-test="hint"]').text()).toBe('unlinked');
+        const linked = mountTag();
+        expect(linked.attributes('data-unlinked')).toBeUndefined();
+        expect(linked.get('[data-test="outline"]').attributes('stroke-dasharray')).toBeUndefined();
     });
 });
 

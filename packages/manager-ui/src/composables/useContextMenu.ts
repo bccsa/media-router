@@ -84,8 +84,8 @@ export function useContextMenu(
         const e = payload.event;
         const x = 'clientX' in e ? e.clientX : e.touches[0].clientX;
         const y = 'clientY' in e ? e.clientY : e.touches[0].clientY;
-        // A cross-reference tag's right-click opens the tag's own dropdown.
-        if (payload.node.type === XREF_NODE_TYPE) refs?.openTagMenu(payload.node.id, x, y);
+        // A cross-reference tag's right-click opens its own menu (settings, delete).
+        if (payload.node.type === XREF_NODE_TYPE) refs?.openTagMenu(payload.node.id, x, y, 'tag');
         else openAt(x, y, targetsFor(payload.node.id));
     }
 

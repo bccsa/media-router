@@ -14,9 +14,9 @@ const pages: PageTab[] = [
 ];
 
 let mounted: VueWrapper | null = null;
-function mountTabs(list: PageTab[] = pages, currentId = 'pg-a') {
+function mountTabs(list: PageTab[] = pages, currentId = 'pg-a', unlinked?: Record<string, number>) {
     mounted = mount(PageTabs, {
-        props: { pages: list, currentId },
+        props: { pages: list, currentId, unlinked },
         global: { stubs: { Teleport: true } },
         attachTo: document.body,
     });
@@ -177,6 +177,15 @@ describe('PageTabs', () => {
         strip.dispatchEvent(new Event('drop', { bubbles: true, cancelable: true }));
         await w.vm.$nextTick();
         expect(w.emitted('move')).toEqual([['pg-a', 2]]);
+    });
+
+    it('counts unlinked tags on their tab; its menu removes them', async () => {
+        const w = mountTabs(pages, 'pg-a', { 'pg-b': 2 });
+        const counts = tabs(w).map((t) => t.findAll('[data-test="unlinked"]').map((c) => c.text()));
+        expect(counts).toEqual([[], ['⚠2'], []]);
+        expect(item(await openMenu(w, 0), 'Remove unlinked tags')).toBeUndefined();
+        await item(await openMenu(w, 1), 'Remove unlinked tags').trigger('click');
+        expect(w.emitted('removeUnlinked')).toEqual([['pg-b']]);
     });
 
     it('renames from the menu', async () => {

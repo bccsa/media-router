@@ -4,30 +4,38 @@ import { engineSenderId } from './PatchRouter.js';
 import { idsOf, pruneRefsForPorts, restoredEditor } from './editorCleanup.js';
 import { harness, profile } from './testing/editorHarness.js';
 
-/** m1 and m2 placed, a ref on each end of c1, c1 drawn as tags. */
+/** m1 and m2 placed, c1 drawn as tags in cross-reference x1, m1's out-1 an unlinked tag of x2. */
 const placed = () => ({
     ...emptyEditorLayout(),
     pages: { 'pg-a': { name: 'A', order: 0 } },
     modulePages: { m1: 'pg-a', m2: 'pg-a' },
-    refs: { 'out:m1:out-0': { n: 1 }, 'out:m1:out-1': { n: 2 }, 'in:m2:in-0': { n: 3 } },
+    xrefs: { x1: {}, x2: {} },
+    refs: {
+        'out:m1:out-0': { x: 'x1' },
+        'out:m1:out-1': { x: 'x2' },
+        'in:m2:in-0': { x: 'x1' },
+    },
     tagged: { c1: true },
-    nextRef: 4,
+    nextRef: 3,
 });
 
 describe('EditorBatch: cleanup after removals', () => {
-    it("a module remove drops its page, its refs and its connections' tagged entries", () => {
+    it("a module remove drops its page, its tags and its connections' tagged entries", () => {
         const h = harness(profile(placed()));
         h.write([{ op: 'remove', path: '/modules/m1' }]);
         expect(h.editor().modulePages).toEqual({ m2: 'pg-a' });
-        expect(h.editor().refs).toEqual({ 'in:m2:in-0': { n: 3 } });
+        // The far tag stays, unlinked; a cross-reference left with no tags goes.
+        expect(h.editor().refs).toEqual({ 'in:m2:in-0': { x: 'x1' } });
+        expect(h.editor().xrefs).toEqual({ x1: {} });
         expect(h.editor().tagged).toEqual({});
-        expect(h.editor().nextRef).toBe(4);
+        expect(h.editor().nextRef).toBe(3);
         expect(h.cascades()).toEqual([
             { op: 'remove', path: '/connections/c1' },
             { op: 'remove', path: '/editor/tagged/c1' },
             { op: 'remove', path: '/editor/modulePages/m1' },
             { op: 'remove', path: '/editor/refs/out:m1:out-0' },
             { op: 'remove', path: '/editor/refs/out:m1:out-1' },
+            { op: 'remove', path: '/editor/xrefs/x2' },
         ]);
     });
 
@@ -91,20 +99,25 @@ describe('EditorBatch: cleanup after removals', () => {
             {
                 op: 'replace',
                 path: '/modules/m1/ports',
-                value: [{ id: 'out-0', direction: 'output' }],
+                value: [{ id: 'out-0', direction: 'output', streamType: 'audio/302m' }],
             },
         ]);
-        expect(h.editor().refs).toEqual({ 'out:m1:out-0': { n: 1 }, 'in:m2:in-0': { n: 3 } });
+        expect(h.editor().refs).toEqual({ 'out:m1:out-0': { x: 'x1' }, 'in:m2:in-0': { x: 'x1' } });
+        expect(h.editor().xrefs).toEqual({ x1: {} });
     });
 
-    it('the pairCount port cascade drops the refs of the ports it regenerates away', () => {
+    it('the pairCount port cascade drops the tags of the ports it regenerates away', () => {
         const h = harness(profile(placed()), { manifestPorts: [] });
         h.write([{ op: 'replace', path: '/modules/m1/settings/pairCount', value: 1 }]);
-        expect(h.cascades().map((op) => op.path)).toEqual([
-            '/modules/m1/ports',
-            '/editor/refs/out:m1:out-1',
-        ]);
-        expect(Object.keys(h.editor().refs)).toEqual(['out:m1:out-0', 'in:m2:in-0']);
+        expect(
+            h
+                .cascades()
+                .map((op) => op.path)
+                .slice(0, 2),
+        ).toEqual(['/modules/m1/ports', '/editor/refs/out:m1:out-1']);
+        // Its regenerated ports are PipeWire: c1 is read-only now, so its cross-reference goes too.
+        expect(h.editor().refs).toEqual({});
+        expect(h.editor().xrefs).toEqual({});
     });
 
     it('a profile without a layout gets no cleanup and no seed', () => {
@@ -148,7 +161,7 @@ describe('editor helpers', () => {
         expect(restoredEditor({ nextRef: 2 }, version)).toEqual({
             ...placed(),
             modulePages: { m1: 'pg-a' },
-            refs: { 'out:m1:out-0': { n: 1 }, 'out:m1:out-1': { n: 2 } },
+            refs: { 'out:m1:out-0': { x: 'x1' }, 'out:m1:out-1': { x: 'x2' } },
             tagged: {},
         });
     });

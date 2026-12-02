@@ -9,11 +9,13 @@ const ok = { dropped: [], swallowed: [], reasons: {} };
 
 describe('EditorBatch: what is stored is what was checked', () => {
     it('drops unknown keys from page adds, ref adds and tag positions, for the engine too', () => {
-        const h = harness(profile(layout()));
+        // m2 on page B: c1's two ends are drawn as tags.
+        const pages = { 'pg-a': page('A'), 'pg-b': page('B', 1) };
+        const h = harness(profile(layout({ pages, modulePages: { m2: 'pg-b' } })));
         const junk = 'x'.repeat(1000);
         expect(
             h.write([
-                { op: 'add', path: '/editor/pages/pg-a', value: { ...page('A'), junk } },
+                { op: 'add', path: '/editor/pages/pg-c', value: { ...page('C', 2), junk } },
                 {
                     op: 'add',
                     path: '/editor/refs/out:m1:out-0',
@@ -29,12 +31,14 @@ describe('EditorBatch: what is stored is what was checked', () => {
         expect(JSON.stringify(h.sent)).not.toContain(junk);
         expect(h.editor()).toEqual(
             layout({
-                pages: { 'pg-a': page('A') },
+                pages: { ...pages, 'pg-c': page('C', 2) },
+                modulePages: { m2: 'pg-b' },
+                xrefs: { x1: {} },
                 refs: {
-                    'out:m1:out-0': { n: 1, pos: { x: 5, y: 6 } },
-                    'in:m2:in-0': { n: 2, pos: { x: 3, y: 4 } },
+                    'out:m1:out-0': { x: 'x1', pos: { x: 5, y: 6 } },
+                    'in:m2:in-0': { x: 'x1', pos: { x: 3, y: 4 } },
                 },
-                nextRef: 3,
+                nextRef: 2,
             }),
         );
     });
@@ -54,7 +58,12 @@ describe('EditorBatch: what is stored is what was checked', () => {
 
 describe('EditorBatch: an engine relaying a local panel gets the same write rules', () => {
     it('refuses shapes outside the whitelist: numbers are never handed out twice', () => {
-        const h = harness(profile(layout({ refs: { 'out:m1:out-0': { n: 8 } }, nextRef: 9 })));
+        const stored = layout({
+            xrefs: { x8: {} },
+            refs: { 'out:m1:out-0': { x: 'x8' } },
+            nextRef: 9,
+        });
+        const h = harness(profile(stored));
         const out = h.write(
             [{ op: 'replace', path: '/editor/nextRef', value: 2 }],
             engineSenderId('e1'),
@@ -95,7 +104,12 @@ describe('EditorBatch: writes about modules or connections that are gone', () =>
         const value = layout({
             pages: { 'pg-a': page('A') },
             modulePages: { m1: 'pg-a', gone: 'pg-a' },
-            refs: { 'out:m1:out-0': { n: 1 }, 'out:gone:out-0': { n: 2 } },
+            xrefs: { x1: {} },
+            refs: {
+                'out:m1:out-0': { x: 'x1' },
+                'in:m2:in-0': { x: 'x1' },
+                'out:gone:out-0': { x: 'x1' },
+            },
             tagged: { c1: true, 'c-gone': true },
             nextRef: 3,
         });
@@ -104,7 +118,8 @@ describe('EditorBatch: writes about modules or connections that are gone', () =>
             layout({
                 pages: { 'pg-a': page('A') },
                 modulePages: { m1: 'pg-a' },
-                refs: { 'out:m1:out-0': { n: 1 } },
+                xrefs: { x1: {} },
+                refs: { 'out:m1:out-0': { x: 'x1' }, 'in:m2:in-0': { x: 'x1' } },
                 tagged: { c1: true },
                 nextRef: 3,
             }),
