@@ -1,4 +1,6 @@
 import {
+    EDITOR_MAX_BYTES,
+    emptyEditorLayout,
     isPlainObject,
     parseRefKey,
     parseStoredEditorLayout,
@@ -119,6 +121,26 @@ export function restoredEditor(current: unknown, version: Record<string, unknown
         (id) => Object.hasOwn(modules, id),
         (id) => connections.has(id),
     );
+}
+
+/**
+ * What an import stores: the layout parsed entry by entry, less orphans of the
+ * imported graph; the defaults (`tooLarge`) when that is still over the cap.
+ */
+export function importedEditor(
+    raw: unknown,
+    config: Record<string, unknown>,
+): { layout: EditorLayout; dropped: string[]; tooLarge: boolean } {
+    const { layout, dropped } = parseStoredEditorLayout(raw);
+    const modules = isPlainObject(config.modules) ? config.modules : {};
+    const connections = new Set(idsOf(config.connections));
+    dropOrphans(
+        layout,
+        (id) => Object.hasOwn(modules, id),
+        (id) => connections.has(id),
+    );
+    const tooLarge = JSON.stringify(layout).length > EDITOR_MAX_BYTES;
+    return { layout: tooLarge ? emptyEditorLayout() : layout, dropped, tooLarge };
 }
 
 /** Removes for the tags of cross-reference `id`: deleting it deletes them. */

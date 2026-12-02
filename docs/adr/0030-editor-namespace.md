@@ -14,8 +14,9 @@ with the user on 2026-11-26; cross-references as objects on 2026-12-01.
 - **Stored and sent like positions.** The key is saved, pushed to routers and
   patched to them like any config op, with no strip code. Routers store it and
   ignore it: no side effect, plugin or LCP reads it, and a connect push copies
-  non-graph keys as they are. Export, import, profile copy and history need
-  nothing new.
+  non-graph keys as they are. Export, profile copy and history need nothing
+  new; an import keeps a layout's valid entries for its own graph, or the
+  defaults when that is over the size cap (the graph is never refused).
 - **The manager keeps it whole.** `EditorBatch` (`editorRules.ts`) runs
   inside each PatchRouter batch. It limits every sender's writes (a browser's,
   or a router relaying its local panel) to a whitelist of op shapes

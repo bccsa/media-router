@@ -21,4 +21,14 @@ export {
     protocolMismatch,
     requiredProtocol,
 } from './tree/wire.js';
-export type { TreeOp, TreeFrame, TreeHello, WriteRejection, WriteResult, TreeRenamed, TreeAck, TreeErrorCode } from './tree/wire.js';
+export type {
+    TreeOp,
+    TreeFrame,
+    TreeHello,
+    WriteNote,
+    WriteRejection,
+    WriteResult,
+    TreeRenamed,
+    TreeAck,
+    TreeErrorCode,
+} from './tree/wire.js';

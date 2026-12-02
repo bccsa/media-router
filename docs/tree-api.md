@@ -153,6 +153,9 @@ socket.emit('write', {
   (§8): writable, correct type, within range, an allowed option, declared in
   the schema. Nothing is clamped. A rejected op is listed in `rejected`, and
   the others in the batch still apply.
+- **Notes.** An applied op that did something you should hear about is listed
+  in `notes` (`[{ index, path, note }]`, left out when empty): today only a
+  profile import whose page layout was too large (§6.3).
 - **Order.** Ops apply in order. A setting is checked against the settings
   earlier ops in the same batch have set, so raising a `volumeMax` and then
   `volume` in one batch works.
@@ -372,7 +375,7 @@ When a router goes offline:
 | `/engines/<id>/info/activeProfile` | replace | profile name | switches the profile: the router restarts, starts or stops per the profile's own intent |
 | `/engines/<id>/info/groupId`, `…/sortOrder` | replace | group id / integer ≥ 0 | sidebar moves; send all moved routers in one write |
 | `/engines/<id>` | remove | — | deletes the router with its profiles |
-| `/engines/<id>/profiles/<name>` | add | `{ config? }` | new profile (name 1–64 chars), empty unless `config` given |
+| `/engines/<id>/profiles/<name>` | add | `{ config? }` | new profile (name 1–64 chars), empty unless `config` given; its `editor` keeps the valid entries for its own graph, and over 256 KB becomes the defaults, with a note |
 | `/engines/<id>/profiles/<name>` | remove | — | not the active one |
 | `/engines/<id>/modules/<mid>` | add | module object with `pluginId` | new module; the rest of the batch may write inside it unchecked |
 | `/engines/<id>/modules/<mid>` | remove | — | removes the module; its connections and interlock memberships go with it |

@@ -3,6 +3,7 @@ import {
     joinPath,
     splitPath,
     type PatchOp,
+    type WriteNote,
     type WriteRejection,
     type WriteResult,
 } from '@media-router/shared-types';
@@ -29,8 +30,14 @@ function groupKey(path: string[], op: PatchOp): string {
     if (root === 'engines' && id) {
         if (path.length === 2 && op.op === 'remove') return 'engine-delete';
         if (CONFIG_BRANCHES.includes(branch)) return `config:${id}`;
-        if (branch === 'info' && path.length === 4 && (field === 'groupId' || field === 'sortOrder')) return 'reorder';
-        if (branch === 'info' && path.length === 4 && ENGINE_INFO_FIELDS.includes(field)) return `info:${id}`;
+        if (
+            branch === 'info' &&
+            path.length === 4 &&
+            (field === 'groupId' || field === 'sortOrder')
+        )
+            return 'reorder';
+        if (branch === 'info' && path.length === 4 && ENGINE_INFO_FIELDS.includes(field))
+            return `info:${id}`;
         if (branch === 'profiles' && path.length === 4) return `profiles:${id}`;
     }
     if (root === 'groups' || root === 'settings') return root;
@@ -47,20 +54,31 @@ export class TreeWrites {
     ) {}
 
     async handle(caller: TreeCaller, ops: PatchOp[], writeId: number): Promise<WriteResult> {
-        const items: WriteItem[] = ops.map((op, index) => ({ op, index, path: splitPath(op.path) }));
+        const items: WriteItem[] = ops.map((op, index) => ({
+            op,
+            index,
+            path: splitPath(op.path),
+        }));
         const rejected: WriteRejection[] = [];
+        const notes: WriteNote[] = [];
         let i = 0;
         while (i < items.length) {
             const key = groupKey(items[i].path, items[i].op);
             let j = i + 1;
             while (j < items.length && groupKey(items[j].path, items[j].op) === key) j++;
-            rejected.push(...(await this.apply(key, caller, items.slice(i, j), writeId)));
+            rejected.push(...(await this.apply(key, caller, items.slice(i, j), writeId, notes)));
             i = j;
         }
-        return { rejected };
+        return notes.length > 0 ? { rejected, notes } : { rejected };
     }
 
-    private async apply(key: string, caller: TreeCaller, group: WriteItem[], writeId: number): Promise<WriteRejection[]> {
+    private async apply(
+        key: string,
+        caller: TreeCaller,
+        group: WriteItem[],
+        writeId: number,
+        notes: WriteNote[],
+    ): Promise<WriteRejection[]> {
         const [kind, engineId] = key.split(':');
         switch (kind) {
             case 'config':
@@ -68,7 +86,7 @@ export class TreeWrites {
             case 'none':
                 return group.map((g) => reject(g, 'not writable'));
             default: {
-                const rejected = await this.admin.apply(kind, engineId, group);
+                const rejected = await this.admin.apply(kind, engineId, group, notes);
                 this.echoAccepted(caller, group, rejected, writeId);
                 return rejected;
             }
@@ -76,10 +94,16 @@ export class TreeWrites {
     }
 
     /** Admin handlers publish untagged; the writer still gets each op back with its write id. */
-    private echoAccepted(caller: TreeCaller, group: WriteItem[], rejected: WriteRejection[], writeId: number): void {
+    private echoAccepted(
+        caller: TreeCaller,
+        group: WriteItem[],
+        rejected: WriteRejection[],
+        writeId: number,
+    ): void {
         const failed = new Set(rejected.map((r) => r.index));
         for (const { index, op } of group) {
-            if (!failed.has(index) && !op.path.endsWith('/-')) this.bus.echo(caller.socketId, op.path, writeId);
+            if (!failed.has(index) && !op.path.endsWith('/-'))
+                this.bus.echo(caller.socketId, op.path, writeId);
         }
     }
 
@@ -88,7 +112,12 @@ export class TreeWrites {
      * A swallowed editor op (it changed nothing) is no failure: its writer alone
      * gets the current value back, to settle on, with no toast.
      */
-    private config(caller: TreeCaller, engineId: string, group: WriteItem[], writeId: number): WriteRejection[] {
+    private config(
+        caller: TreeCaller,
+        engineId: string,
+        group: WriteItem[],
+        writeId: number,
+    ): WriteRejection[] {
         if (!this.view.exists(engineId)) return group.map((g) => reject(g, 'unknown engine'));
         const rejected: WriteRejection[] = [];
         const accepted: WriteItem[] = [];
@@ -100,13 +129,22 @@ export class TreeWrites {
             else accepted.push(item);
         }
         const rel = accepted.map((a) => ({ ...a.op, path: joinPath(a.path.slice(2)) }));
-        const { dropped, swallowed, reasons } = this.patchRouter.write(caller.socketId, engineId, rel, writeId);
+        const { dropped, swallowed, reasons } = this.patchRouter.write(
+            caller.socketId,
+            engineId,
+            rel,
+            writeId,
+        );
         for (const d of dropped) rejected.push(reject(accepted[d], reasons[d] ?? 'not applied'));
         for (const s of swallowed) this.bus.echo(caller.socketId, accepted[s].op.path, writeId);
         return rejected;
     }
 
-    private checkConfigOp({ op, path }: WriteItem, checks: ModuleWriteCheck, added: Set<string>): string | null {
+    private checkConfigOp(
+        { op, path }: WriteItem,
+        checks: ModuleWriteCheck,
+        added: Set<string>,
+    ): string | null {
         const [, , branch, id, field] = path;
         const depth = path.length - 2;
         // Editor shapes are checked by EditorBatch, for every sender (engines relay local panels).
@@ -116,7 +154,8 @@ export class TreeWrites {
             if (depth === 2) {
                 if (op.op === 'remove') return null;
                 const pluginId = (op.value as { pluginId?: unknown } | undefined)?.pluginId;
-                if (op.op !== 'add' || typeof pluginId !== 'string') return 'a module add needs a pluginId';
+                if (op.op !== 'add' || typeof pluginId !== 'string')
+                    return 'a module add needs a pluginId';
                 added.add(id);
                 return null;
             }
@@ -124,12 +163,17 @@ export class TreeWrites {
         }
         if (branch === 'connections') {
             if (depth === 2 && id === '-') return op.op === 'add' ? null : 'not writable';
-            if (depth === 2) return op.op === 'remove' || op.op === 'replace' ? null : 'not writable';
-            return depth === 3 && CONNECTION_FIELD.test(field) && op.op !== 'remove' ? null : 'not writable';
+            if (depth === 2)
+                return op.op === 'remove' || op.op === 'replace' ? null : 'not writable';
+            return depth === 3 && CONNECTION_FIELD.test(field) && op.op !== 'remove'
+                ? null
+                : 'not writable';
         }
         if (depth === 2 && id === '-') return op.op === 'add' ? null : 'not writable';
         if (depth === 2) return op.op === 'remove' ? null : 'not writable';
-        return depth === 3 && INTERLOCK_FIELDS.includes(field) && op.op === 'replace' ? null : 'not writable';
+        return depth === 3 && INTERLOCK_FIELDS.includes(field) && op.op === 'replace'
+            ? null
+            : 'not writable';
     }
 }
 

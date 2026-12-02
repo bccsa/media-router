@@ -32,12 +32,17 @@ const showImport = ref(false);
 const importData = ref('');
 const importName = ref('');
 const error = ref('');
+const notice = ref('');
 
 async function createProfile() {
     if (!newProfileName.value.trim()) return;
     error.value = '';
     try {
-        await write({ op: 'add', path: `${at.value}/profiles/${newProfileName.value.trim()}`, value: {} });
+        await write({
+            op: 'add',
+            path: `${at.value}/profiles/${newProfileName.value.trim()}`,
+            value: {},
+        });
         newProfileName.value = '';
         showCreate.value = false;
     } catch (err) {
@@ -120,6 +125,7 @@ async function exportProfile(name: string) {
 async function importProfile() {
     if (!importName.value.trim() || !importData.value.trim()) return;
     error.value = '';
+    notice.value = '';
     let config: Record<string, unknown>;
     try {
         config = JSON.parse(importData.value) as Record<string, unknown>;
@@ -128,7 +134,15 @@ async function importProfile() {
         return;
     }
     try {
-        await write({ op: 'add', path: `${at.value}/profiles/${importName.value.trim()}`, value: { config } });
+        const op: PatchOp = {
+            op: 'add',
+            path: `${at.value}/profiles/${importName.value.trim()}`,
+            value: { config },
+        };
+        const { rejected, notes } = await socket.write([op]);
+        if (rejected.length > 0) throw new Error(rejected[0].reason);
+        // An imported page layout over the size cap is replaced by the defaults.
+        notice.value = notes?.[0]?.note ?? '';
         showImport.value = false;
         importName.value = '';
         importData.value = '';
@@ -150,7 +164,6 @@ function handleFileImport(event: Event) {
     };
     reader.readAsText(file);
 }
-
 </script>
 
 <template>
@@ -183,6 +196,16 @@ function handleFileImport(event: Event) {
                 Dismiss
             </button>
         </div>
+
+        <p
+            v-if="notice"
+            class="mb-4 px-4 py-2 rounded-lg text-sm flex items-center justify-between bg-warning text-black"
+        >
+            <span>{{ notice }}</span>
+            <button @click="notice = ''" class="ml-2 text-xs opacity-70 hover:opacity-100">
+                Dismiss
+            </button>
+        </p>
 
         <!-- Profile list -->
         <div class="space-y-2">
@@ -352,9 +375,9 @@ function handleFileImport(event: Event) {
     <!-- Rollback confirmation -->
     <MrModal v-if="showRollbackConfirm" title="Rollback Config" @close="showRollbackConfirm = null">
         <p class="text-sm text-subtle">
-            Restore this version? The current config will be overwritten. If this profile is
-            active, the router applies the changes now; settings that need a restart wait
-            until the module restarts.
+            Restore this version? The current config will be overwritten. If this profile is active,
+            the router applies the changes now; settings that need a restart wait until the module
+            restarts.
         </p>
         <template #footer>
             <MrButton variant="secondary" @click="showRollbackConfirm = null">Cancel</MrButton>
