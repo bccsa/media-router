@@ -15,6 +15,7 @@ import type { RuntimeCache } from './tree/RuntimeCache.js';
 import type { ConfigOp, TreePublisher } from './tree/TreePublisher.js';
 import { dispatchRule } from './patchRules.js';
 import { EditorBatch } from './editorRules.js';
+import { portTypeResolver, reconcileEditor, touchesTags } from './xrefReconcile.js';
 
 /** The router announced it keeps its interlocks itself (ADR-0028); until its stats say so, the manager does. */
 export function routerKeepsInterlocks(runtime: Pick<RuntimeCache, 'getData'>, engineId: string): boolean {
@@ -97,12 +98,14 @@ export class PatchRouter {
             const copied = result.processed.map((op) => (isEditorPath(op.path) ? { ...op, value: structuredClone(op.value) } : op));
             applyJsonPatch(config, copied);
             const clamps = this.clampDependents(engineId, config, result.processed);
-            if (clamps.length > 0) {
-                applyJsonPatch(config, clamps);
-                result.processed.push(...clamps);
-                result.cascades.push(...clamps);
-                result.published.push(...clamps.map((op) => ({ op, fromSender: false })));
-            }
+            applyJsonPatch(config, clamps);
+            // Then the editor's cross-references follow the graph as it now is (ADR-0030).
+            const xrefs = touchesTags(result.processed) ? reconcileEditor(config, this.portTypes(config)) : [];
+            applyJsonPatch(config, structuredClone(xrefs));
+            const after = [...clamps, ...xrefs];
+            result.processed.push(...after);
+            result.cascades.push(...after);
+            result.published.push(...after.map((op) => ({ op, fromSender: false })));
             return config;
         });
 
@@ -145,6 +148,12 @@ export class PatchRouter {
         const mod: Record<string, unknown> = { pluginId: stored.pluginId, configSchema: stored.configSchema };
         this.pluginRegistry.overlayManifest(mod, this.runtime.getPluginSchemas(engineId));
         return (mod.configSchema as { properties?: Record<string, Record<string, unknown>> } | undefined)?.properties ?? {};
+    }
+
+    /** Port types as the routing editor sees them: the manifest overlay. */
+    private portTypes(config: Record<string, unknown>) {
+        const modules = (config.modules ?? {}) as Record<string, unknown>;
+        return portTypeResolver(modules, (pluginId) => this.pluginRegistry.find(pluginId)?.ports);
     }
 
     /** Removed modules lose their cached state; re-added ones lose their tombstone. */

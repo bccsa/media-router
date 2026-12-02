@@ -5,10 +5,10 @@ import {
     EditorPosSchema,
     applyJsonPatch,
     createLogger,
-    dropUndefined,
     emptyEditorLayout,
     isEditorPath,
     isPlainObject,
+    isWholeLayout,
     parseRefKey,
     parseStoredEditorLayout,
     type EditorLayout,
@@ -17,12 +17,10 @@ import {
 } from '@media-router/shared-types';
 import type { RuleResult } from './patchRules.js';
 import type { Processed } from './PatchRouter.js';
-import { cleanupFor, dropOrphans, idsOf, type Keyed } from './editorCleanup.js';
+import { cleanupFor, dropOrphans, forgetXref, idsOf, type Keyed } from './editorCleanup.js';
 import { editorOpError } from './tree/editorWrites.js';
 
 const log = createLogger('EditorBatch');
-
-const LAYOUT_KEYS = ['pages', 'modulePages', 'refs', 'tagged', 'nextRef'];
 
 type Rewritten = RuleResult & { reason?: string };
 type Schema = { safeParse(value: unknown): { success: boolean; data?: unknown } };
@@ -39,20 +37,22 @@ function cleaned(op: PatchOp, schema: Schema): Rewritten {
  * `editor` that follows every emitted op. Not a Rule — rules are pure and run
  * twice per op outside production.
  * - `onSenderOp`: refuses shapes outside the write whitelist (tree/editorWrites.ts)
- *   from any sender, numbers new refs, seeds a missing layout, swallows no-op
- *   adds and removes and writes about modules or connections that are gone,
- *   and stores values as the schema keeps them.
+ *   from any sender, seeds a missing layout, swallows no-op adds and removes
+ *   and writes about modules, connections or cross-references that are gone,
+ *   and stores values as the schema keeps them. A tag record a sender adds
+ *   holds a place only: cross-references are the manager's (xrefReconcile.ts,
+ *   run once the batch is applied).
  * - `onEmitted`: every emitted op, before the arrays move on; returns the cleanup
- *   a module, connection or port removal needs (editorCleanup.ts).
- * - `finish`: validates; a failing batch loses its sender editor ops and their
- *   nextRef bumps and keeps the cleanup.
+ *   a module, connection, port or cross-reference removal needs (editorCleanup.ts).
+ * - `finish`: validates; a failing batch loses its sender editor ops (with the
+ *   tags a cross-reference delete took) and keeps the cleanup.
  */
 export class EditorBatch {
     private layout?: EditorLayout;
     /** What a leaf op needs first: `add /editor` (none stored) or `replace /editor` (stored one broken). */
     private base: 'seed' | 'heal' | null = null;
     private storedDropped: string[] = [];
-    /** Emitted sender editor ops and their nextRef bumps, by identity. */
+    /** Emitted sender editor ops, by identity. */
     private readonly senderOps = new Set<PatchOp>();
     private readonly senderIndexes: number[] = [];
     private readonly reasons: Record<number, string> = {};
@@ -71,9 +71,7 @@ export class EditorBatch {
             const { layout, dropped } = parseStoredEditorLayout(raw);
             this.layout = layout;
             this.storedDropped = dropped;
-            const broken =
-                !isPlainObject(raw) || dropped.length > 0 || LAYOUT_KEYS.some((k) => !(k in raw));
-            this.base = raw === undefined ? 'seed' : broken ? 'heal' : null;
+            this.base = raw === undefined ? 'seed' : isWholeLayout(raw, dropped) ? null : 'heal';
         }
         return this.layout;
     }
@@ -105,8 +103,14 @@ export class EditorBatch {
 
     onEmitted(op: PatchOp, connections: LiveArrayIndex<Keyed>): PatchOp[] {
         if (isEditorPath(op.path)) {
+            // Deleting a cross-reference deletes its tags; refused with it, they stay.
+            const xref = /^\/editor\/xrefs\/([^/]+)$/.exec(op.path)?.[1];
+            const gone =
+                xref !== undefined && op.op === 'remove' ? forgetXref(this.working, xref) : [];
+            if (this.senderOps.has(op)) gone.forEach((c) => this.senderOps.add(c));
             this.apply(op);
-            return [];
+            gone.forEach((c) => this.apply(c));
+            return gone;
         }
         const moduleId = /^\/modules\/([^/]+)$/.exec(op.path)?.[1];
         if (moduleId !== undefined) {
@@ -162,12 +166,14 @@ export class EditorBatch {
             // A module's page is a value, not a created record: an add sets it.
             if (op.op === 'add' && entry !== undefined && record !== 'modulePages')
                 return 'swallowed';
-            if (record === 'refs' && entry === undefined) return this.numbered(key, op.value);
+            if (record === 'refs')
+                return this.placed(key, isPlainObject(op.value) ? op.value.pos : undefined);
             return record === 'pages' ? cleaned(op, EditorPageSchema) : pass;
         }
         if (entry === undefined) {
-            if (op.op === 'remove') return 'swallowed';
-            if (record === 'refs') return this.numbered(key, { [field]: op.value });
+            // A cross-reference merged or deleted meanwhile (another browser): the writer snaps back.
+            if (op.op === 'remove' || record === 'xrefs') return 'swallowed';
+            if (record === 'refs') return this.placed(key, op.value);
             return { processed: [], cascades: [], reason: 'That page no longer exists' };
         }
         if (op.op === 'remove' && !(isPlainObject(entry) && field in entry)) return 'swallowed';
@@ -187,18 +193,14 @@ export class EditorBatch {
         return moduleId !== undefined && this.modules.has(moduleId);
     }
 
-    /** A new ref gets the next number, whatever the sender sent; the bump is a cascade. */
-    private numbered(key: string, fields: unknown): RuleResult {
-        const { name, pos } = isPlainObject(fields) ? fields : {};
+    /** A new tag record from a sender holds its place only; the manager adds its cross-reference. */
+    private placed(key: string, pos: unknown): RuleResult {
         const place = EditorPosSchema.safeParse(pos);
-        const n = this.working.nextRef;
-        const add: PatchOp = {
-            op: 'add',
-            path: `${EDITOR_PATH}/refs/${key}`,
-            value: dropUndefined({ n, name, pos: place.success ? place.data : pos }),
+        const value = pos === undefined ? {} : { pos: place.success ? place.data : pos };
+        return {
+            processed: [{ op: 'add', path: `${EDITOR_PATH}/refs/${key}`, value }],
+            cascades: [],
         };
-        const bump: PatchOp = { op: 'replace', path: `${EDITOR_PATH}/nextRef`, value: n + 1 };
-        return { processed: [add, bump], cascades: [bump] };
     }
 
     /** Seed or heal once, before the batch's first leaf op, so no op lands on a missing or broken parent. */

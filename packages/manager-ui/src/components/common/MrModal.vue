@@ -1,6 +1,11 @@
 <script lang="ts">
 /** Open modals, newest last: Escape closes only the top one. */
 const open: symbol[] = [];
+
+/** True while any modal is open: a panel under it leaves Escape alone. */
+export function isModalOpen(): boolean {
+    return open.length > 0;
+}
 </script>
 
 <script setup lang="ts">

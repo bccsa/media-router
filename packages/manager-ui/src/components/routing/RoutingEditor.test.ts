@@ -146,10 +146,11 @@ describe('RoutingEditor cross-reference tags', () => {
                 sinkPortId: 'in',
             },
         ] as never;
-        e.editor!.refs = { 'out:a:out': { n: 4 }, 'in:c:in': { n: 5 } };
+        e.editor!.xrefs = { x4: {} };
+        e.editor!.refs = { 'out:a:out': { x: 'x4' }, 'in:c:in': { x: 'x4' } };
     }
 
-    it("draws the page's tags as xref nodes; a tap opens that tag's dropdown", async () => {
+    it("draws the page's tags as xref nodes; a tap opens that tag's jump list", async () => {
         linkAcrossPages();
         const w = await setup();
         const tag = w.find('[role="button"][data-kind="out"]');
@@ -161,7 +162,7 @@ describe('RoutingEditor cross-reference tags', () => {
         const xref = w.findComponent({ name: 'RoutingOverlays' }).props('xref') as {
             tagMenu: unknown;
         };
-        expect(xref.tagMenu).toEqual({ x: 12, y: 34, key: 'out:a:out' });
+        expect(xref.tagMenu).toEqual({ x: 12, y: 34, key: 'out:a:out', kind: 'jump' });
 
         await tabs(w)[1].trigger('click');
         await flushPromises();

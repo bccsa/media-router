@@ -2,16 +2,20 @@
 /**
  * Side panel of a cross-reference (ADR-0030), opened from any of its tags:
  * its name, edited in the header as a module's is (empty shows the number
- * again); the tag it was opened from; its outputs and inputs, each a jump to
- * its tag; and its wires, each with its channel map, label and delete. Same
- * shell as ModuleSettingsPanel; props in, emits out. A read-only tag is in no
- * cross-reference: the panel says why and lists its own wires.
+ * again); the tag shown; its outputs and inputs, each a pick (the panel jumps
+ * to that tag and shows it), unlinked ones marked; its wires, to read (their
+ * actions are the wires' own); "Remove tag" on an unlinked tag and "Delete
+ * cross-reference…". Same shell as ModuleSettingsPanel; props in, emits out.
+ * A read-only tag is in no cross-reference: the panel says why and lists its
+ * own wires.
  */
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 // shared-types is CJS: a namespace import is the safe interop (see stores/engines.ts).
 import * as shared from '@media-router/shared-types';
 import MrButton from '@/components/common/MrButton.vue';
+import { isModalOpen } from '@/components/common/MrModal.vue';
 import XrefEndList from './XrefEndList.vue';
+import XrefWireList from './XrefWireList.vue';
 import { portLabelKey } from '@/utils/xrefMenuItems';
 import { xrefRows } from '@/utils/xrefPanelRows';
 import type {
@@ -28,12 +32,14 @@ const props = defineProps<
         portLabels?: Record<string, string>;
         /** Every tag, so a wire knows its feed's type. */
         refs?: Record<string, RefNode>;
+        /** A dropdown, picker or editor is on top: Escape is theirs (a modal's too). */
+        busy?: boolean;
     }
 >();
 const emit = defineEmits<XrefSettingsPanelEmits>();
 
 function onKeydown(e: KeyboardEvent) {
-    if (e.key === 'Escape') emit('close');
+    if (e.key === 'Escape' && !props.busy && !isModalOpen()) emit('close');
 }
 onMounted(() => document.addEventListener('keydown', onKeydown));
 onUnmounted(() => document.removeEventListener('keydown', onKeydown));
@@ -43,7 +49,10 @@ const number = computed(() => {
     if (tag.value.n !== undefined) return `#${tag.value.n}`;
     return tag.value.readOnly ? 'None' : 'Assigning…';
 });
-const subtitle = computed(() => (tag.value.readOnly ? 'Read-only reference' : 'Cross-reference'));
+const subtitle = computed(() => {
+    if (tag.value.readOnly) return 'Read-only reference';
+    return tag.value.unlinked ? 'Cross-reference · this tag is unlinked' : 'Cross-reference';
+});
 const boundPort = computed(() => {
     const { moduleId, portId } = tag.value;
     const port = props.portLabels?.[portLabelKey(moduleId, portId)] ?? portId;
@@ -51,13 +60,12 @@ const boundPort = computed(() => {
 });
 const rows = computed(() => xrefRows(tag.value, props.group, props.refs ?? {}, props));
 
-// Committed on Enter or leaving the box, as a module's name is.
+// Committed on Enter or leaving the box, as a module's name is. Only a new
+// tag or name resets it: other changes re-derive the tag while one types.
 const editName = ref('');
-watch(
-    () => [tag.value.key, tag.value.name],
-    () => (editName.value = tag.value.name ?? ''),
-    { immediate: true },
-);
+watch([() => tag.value.key, () => tag.value.name], () => (editName.value = tag.value.name ?? ''), {
+    immediate: true,
+});
 function saveName() {
     const name = editName.value.trim();
     editName.value = name;
@@ -78,7 +86,7 @@ function saveName() {
                     aria-label="Name"
                     :maxlength="REF_NAME_MAX"
                     :placeholder="tag.n !== undefined ? `#${tag.n}` : tag.label"
-                    :disabled="tag.readOnly"
+                    :disabled="tag.readOnly || !tag.group"
                     class="text-sm font-semibold bg-transparent border-b outline-none w-full text-foreground border-border placeholder:text-muted disabled:border-transparent"
                     @keydown.enter="($event.target as HTMLInputElement).blur()"
                     @blur="saveName"
@@ -142,56 +150,29 @@ function saveName() {
                 @goto="(key) => emit('goto', key)"
             />
 
-            <section>
-                <h4 class="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-muted">
-                    Wires ({{ rows.wires.length }})
-                </h4>
-                <ul class="space-y-2">
-                    <li
-                        v-for="wire in rows.wires"
-                        :key="wire.connectionId"
-                        data-test="wire"
-                        class="text-xs"
-                    >
-                        <div class="text-foreground break-words">
-                            {{ wire.from }} → {{ wire.to }}
-                        </div>
-                        <div
-                            v-if="wire.label"
-                            data-test="wire-label"
-                            class="text-muted break-words"
-                        >
-                            {{ wire.label }}
-                        </div>
-                        <div class="mt-1 flex flex-wrap gap-1">
-                            <MrButton
-                                v-if="wire.audio"
-                                data-test="chmap"
-                                size="sm"
-                                variant="secondary"
-                                @click="emit('channelMap', wire.connectionId)"
-                                >Channel Map</MrButton
-                            >
-                            <MrButton
-                                data-test="label"
-                                size="sm"
-                                variant="secondary"
-                                @click="emit('editLabel', wire.connectionId)"
-                                >Edit Label</MrButton
-                            >
-                            <MrButton
-                                v-if="wire.canDelete"
-                                data-test="unlink"
-                                size="sm"
-                                variant="danger"
-                                :aria-label="`Delete connection ${wire.from} to ${wire.to}`"
-                                @click="emit('unlink', wire.connectionId)"
-                                >Delete…</MrButton
-                            >
-                        </div>
-                    </li>
-                </ul>
-            </section>
+            <XrefWireList :wires="rows.wires" />
+        </div>
+
+        <div
+            v-if="tag.unlinked || group"
+            class="flex flex-wrap justify-end gap-2 px-4 py-3 border-t border-border"
+        >
+            <MrButton
+                v-if="tag.unlinked"
+                data-test="remove-tag"
+                size="sm"
+                variant="secondary"
+                @click="emit('removeTag', tag.key)"
+                >Remove tag</MrButton
+            >
+            <MrButton
+                v-if="group"
+                data-test="delete-xref"
+                size="sm"
+                variant="danger"
+                @click="emit('deleteXref', group.id)"
+                >Delete cross-reference…</MrButton
+            >
         </div>
     </div>
 </template>

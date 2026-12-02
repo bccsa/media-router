@@ -18,8 +18,11 @@ describe('editorOpError', () => {
             ['remove', 'modulePages/m1'],
             ['add', 'refs/out:m1:out-0'],
             ['remove', 'refs/in:m1:in-0'],
-            ['add', 'refs/out:m1:out-0/name'],
             ['replace', 'refs/out:m1:out-0/pos'],
+            ['remove', 'xrefs/x4'],
+            ['add', 'xrefs/x4/name'],
+            ['replace', 'xrefs/x4/name'],
+            ['remove', 'xrefs/x4/name'],
             ['remove', 'refs/out:m1:out-0/pos'],
             ['add', 'tagged/c1'],
             ['remove', 'tagged/c1'],
@@ -36,6 +39,12 @@ describe('editorOpError', () => {
         expect(check('add', 'pages/1')).toBe('invalid page id');
         expect(check('replace', 'refs/out:m1:p')).toBe('not writable');
         expect(check('replace', 'refs/out:m1:p/n')).toBe('not writable');
+        // Cross-references and their membership are the manager's.
+        expect(check('add', 'refs/out:m1:p/name')).toBe('not writable');
+        expect(check('add', 'refs/out:m1:p/x')).toBe('not writable');
+        expect(check('add', 'xrefs/x4')).toBe('not writable');
+        expect(check('replace', 'xrefs/x4')).toBe('not writable');
+        expect(check('remove', 'xrefs/4')).toBe('invalid cross-reference id');
         expect(check('add', 'refs/m1:p')).toBe('invalid ref key');
         expect(check('add', 'modulePages/m1/x')).toBe('not writable');
         expect(check('replace', 'tagged/c1')).toBe('not writable');

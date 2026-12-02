@@ -95,7 +95,8 @@ describe('tree mirror', () => {
         const layout = {
             pages: { 'pg-a': { name: 'Intake', order: 0 } },
             modulePages: { m1: 'pg-a' },
-            refs: { 'out:m1:out': { n: 1 } },
+            xrefs: { x1: {} },
+            refs: { 'out:m1:out': { x: 'x1' } },
             tagged: {},
             nextRef: 2,
         };
@@ -106,15 +107,16 @@ describe('tree mirror', () => {
             expect(useEngineStore().getEngine('e1')?.editor).toEqual(layout);
         });
 
-        it('applies leaf ops: a numbered ref echo, the nextRef bump, a page rename', () => {
+        it("applies leaf ops: the manager's new cross-reference, the nextRef bump, a page rename", () => {
             applyTreeOps([{ op: 'add', path: '/engines/e1', value: { ...engineSnapshot, editor: layout } }], hooks);
             applyTreeOps([
-                { op: 'add', path: '/engines/e1/editor/refs/in:m2:in', value: { n: 2 }, w: 3 },
+                { op: 'add', path: '/engines/e1/editor/xrefs/x2', value: {} },
+                { op: 'add', path: '/engines/e1/editor/refs/in:m2:in', value: { x: 'x2' } },
                 { op: 'replace', path: '/engines/e1/editor/nextRef', value: 3 },
                 { op: 'replace', path: '/engines/e1/editor/pages/pg-a/name', value: 'Main' },
             ], hooks);
             const editor = useEngineStore().getEngine('e1')?.editor;
-            expect(editor?.refs['in:m2:in']).toEqual({ n: 2 });
+            expect(editor?.refs['in:m2:in']).toEqual({ x: 'x2' });
             expect(editor?.nextRef).toBe(3);
             expect(editor?.pages['pg-a'].name).toBe('Main');
         });
@@ -122,7 +124,7 @@ describe('tree mirror', () => {
         it('a seed after a snapshot without a layout, and a remove', () => {
             applyTreeOps([{ op: 'add', path: '/engines/e1', value: engineSnapshot }], hooks);
             expect(useEngineStore().getEngine('e1')?.editor).toBeUndefined();
-            applyTreeOps([{ op: 'add', path: '/engines/e1/editor', value: { pages: {}, modulePages: {}, refs: {}, tagged: {}, nextRef: 1 } }], hooks);
+            applyTreeOps([{ op: 'add', path: '/engines/e1/editor', value: { pages: {}, modulePages: {}, xrefs: {}, refs: {}, tagged: {}, nextRef: 1 } }], hooks);
             expect(useEngineStore().getEngine('e1')?.editor?.nextRef).toBe(1);
             applyTreeOps([{ op: 'remove', path: '/engines/e1/editor' }], hooks);
             expect(useEngineStore().getEngine('e1')?.editor).toBeUndefined();

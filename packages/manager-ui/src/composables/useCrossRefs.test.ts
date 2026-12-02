@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { computed, nextTick, ref } from 'vue';
+import { computed, ref } from 'vue';
 import type { EngineState } from '@/stores/engines';
 
 const m = vi.hoisted(() => ({
@@ -9,13 +9,14 @@ const m = vi.hoisted(() => ({
     addConnection: vi.fn(),
     removeConnection: vi.fn(),
     toast: vi.fn(),
-    write: vi.fn(),
 }));
 vi.mock('@vue-flow/core', () => ({
     useVueFlow: () => ({
         setCenter: m.setCenter,
         findNode: () => undefined,
         onNodesInitialized: () => {},
+        addSelectedNodes: () => {},
+        removeSelectedElements: () => {},
     }),
 }));
 vi.mock('@/composables/usePatch', () => ({
@@ -29,64 +30,10 @@ vi.mock('@/composables/useToast', () => ({ useToast: () => ({ show: m.toast }) }
 vi.mock('@/stores/engines', () => ({
     useEngineStore: () => ({ getEngine: () => m.engine.value }),
 }));
-vi.mock('@/stores/socket', () => ({
-    useSocketStore: () => ({ write: (...a: unknown[]) => m.write(...a) }),
-}));
 
 import { useCrossRefs } from './useCrossRefs';
-import { REF_PASS_DELAY_MS } from './useRefRecords';
 import { TAG_SIZE } from '@/utils/xrefCanvas';
-
-const port = (id: string, direction: string, streamType: string, maxConnections = -1) => ({
-    id,
-    label: id === 'in' ? 'In' : 'Out',
-    direction,
-    streamType,
-    maxConnections,
-});
-const mod = (id: string, ports: unknown[]) => ({
-    instanceId: id,
-    displayName: id.toUpperCase(),
-    position: { x: 0, y: 0 },
-    ports,
-});
-const conn = (src: string, sink: string) => ({
-    id: `${src}:out-${sink}:in`,
-    sourceModuleId: src,
-    sourcePortId: 'out',
-    sinkModuleId: sink,
-    sinkPortId: 'in',
-});
-
-/** enc → dec across pages, enc → loc on Page 1, a PipeWire wire mic → spk across pages. */
-function makeEngine(): EngineState {
-    return {
-        engineId: 'eng-1',
-        modules: {
-            enc: mod('enc', [port('out', 'output', 'audio/302m')]),
-            loc: mod('loc', [port('in', 'input', 'audio/302m')]),
-            dec: mod('dec', [port('in', 'input', 'audio/302m', 1)]),
-            mix: mod('mix', [port('in', 'input', 'audio/302m')]),
-            mic: mod('mic', [port('out', 'output', 'audio/pcm')]),
-            spk: mod('spk', [port('in', 'input', 'audio/pcm')]),
-        },
-        connections: [conn('enc', 'dec'), conn('enc', 'loc'), conn('mic', 'spk')],
-        editor: {
-            pages: { 'pg-1': { name: 'Page 1', order: 0 }, 'pg-2': { name: 'Outputs', order: 1 } },
-            modulePages: {
-                enc: 'pg-1',
-                loc: 'pg-1',
-                mic: 'pg-1',
-                dec: 'pg-2',
-                mix: 'pg-2',
-                spk: 'pg-2',
-            },
-            refs: { 'in:dec:in': { n: 1, pos: { x: 500, y: 60 } } },
-            tagged: {},
-            nextRef: 2,
-        },
-    } as unknown as EngineState;
-}
+import { makeEngine } from '@/testing/xrefEngineFixture';
 
 function setup() {
     m.engine = ref(makeEngine()) as unknown as { value: EngineState };
@@ -110,7 +57,6 @@ describe('useCrossRefs', () => {
         vi.useFakeTimers();
         for (const f of [m.setCenter, m.editor, m.addConnection, m.removeConnection, m.toast])
             f.mockReset();
-        m.write.mockReset().mockResolvedValue({ rejected: [] });
     });
     afterEach(() => vi.useRealTimers());
 
@@ -125,22 +71,6 @@ describe('useCrossRefs', () => {
         expect(x.derived.value.refs['out:mic:out'].readOnly).toBe(true);
         current.value = 'pg-2';
         expect(x.pageRefs.value.map((r) => r.key).sort()).toEqual(['in:dec:in', 'in:spk:in']);
-    });
-
-    it('numbers a new cross-reference once, on its smallest tag key, never a read-only tag', async () => {
-        setup();
-        vi.advanceTimersByTime(REF_PASS_DELAY_MS);
-        // enc → dec is numbered through the input tag's record: nothing to do.
-        expect(m.write).not.toHaveBeenCalled();
-        m.engine.value.editor!.refs = {};
-        await nextTick();
-        vi.advanceTimersByTime(REF_PASS_DELAY_MS);
-        expect(m.write).toHaveBeenCalledTimes(1);
-        expect(m.write.mock.calls[0][0]).toEqual([
-            { op: 'add', path: '/engines/eng-1/editor/refs/in:dec:in', value: {} },
-        ]);
-        expect(m.editor).not.toHaveBeenCalled();
-        expect(m.toast).not.toHaveBeenCalled();
     });
 
     it('the open cross-reference: its tags, and the other pages holding them', () => {
@@ -233,15 +163,10 @@ describe('useCrossRefs', () => {
         expect(x.pendingUnlink.value).toBeNull();
     });
 
-    it('writes tagging, names, dragged places and their clearing', () => {
+    it('writes tagging, dragged places and their clearing', () => {
         const { x, current } = setup();
         x.setTagged('enc:out-loc:in', true);
         x.setTagged('enc:out-loc:in', false);
-        // From either tag, the name goes on the record holding the number.
-        x.renameRef('out:enc:out', 'Main');
-        m.engine.value.editor!.refs['in:dec:in'].name = 'Main';
-        x.renameRef('in:dec:in', null);
-        x.renameRef('in:spk:in', 'grey tags have no record');
         x.saveRefPositions([
             { key: 'out:enc:out', x: 10.4, y: 20.6 },
             { key: 'out:mic:out', x: 1, y: 1 },
@@ -249,8 +174,6 @@ describe('useCrossRefs', () => {
         expect(m.editor.mock.calls.map((c) => c[1])).toEqual([
             [{ op: 'add', path: '/editor/tagged/enc:out-loc:in', value: true }],
             [{ op: 'remove', path: '/editor/tagged/enc:out-loc:in' }],
-            [{ op: 'add', path: '/editor/refs/in:dec:in/name', value: 'Main' }],
-            [{ op: 'remove', path: '/editor/refs/in:dec:in/name' }],
             [{ op: 'add', path: '/editor/refs/out:enc:out/pos', value: { x: 10, y: 21 } }],
         ]);
         expect(x.clearPositionOps()).toEqual([]);

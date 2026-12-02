@@ -5,6 +5,8 @@ import type { DerivedRefs, RefNode } from '@/utils/crossRefTypes';
 
 const m = vi.hoisted(() => ({
     setCenter: vi.fn(),
+    select: vi.fn(),
+    clear: vi.fn(),
     boxes: {} as Record<string, unknown>,
     initialized: [] as Array<() => void>,
 }));
@@ -13,6 +15,8 @@ vi.mock('@vue-flow/core', () => ({
         setCenter: m.setCenter,
         findNode: (id: string) => m.boxes[id],
         onNodesInitialized: (cb: () => void) => m.initialized.push(cb),
+        addSelectedNodes: m.select,
+        removeSelectedElements: m.clear,
     }),
 }));
 
@@ -76,6 +80,8 @@ describe('useRefJump', () => {
     beforeEach(() => {
         vi.useFakeTimers();
         m.setCenter.mockReset();
+        m.select.mockReset();
+        m.clear.mockReset();
         m.boxes = {};
         m.initialized.length = 0;
     });
@@ -100,6 +106,22 @@ describe('useRefJump', () => {
         expect(pages.selectPage).toHaveBeenCalledTimes(1);
         j.goToRef('nope');
         expect(m.setCenter).toHaveBeenCalledTimes(2);
+    });
+
+    it('the tag jumped to is the selected one: at once on this page, once drawn on another', () => {
+        const { j } = setup();
+        m.boxes['in:loc:in'] = { id: 'in:loc:in' };
+        j.goToRef('in:loc:in');
+        expect(m.clear).toHaveBeenCalledTimes(1);
+        expect(m.select).toHaveBeenCalledWith([{ id: 'in:loc:in' }]);
+        j.goToRef('in:dec:in');
+        expect(m.clear).toHaveBeenCalledTimes(2);
+        expect(m.select).toHaveBeenCalledTimes(1);
+        m.boxes['in:dec:in'] = { id: 'in:dec:in' };
+        pageMeasured();
+        expect(m.select).toHaveBeenLastCalledWith([{ id: 'in:dec:in' }]);
+        pageMeasured();
+        expect(m.select).toHaveBeenCalledTimes(2);
     });
 
     it("on another page centres again on the tag's port once its module is measured", () => {

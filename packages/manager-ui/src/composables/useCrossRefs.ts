@@ -7,8 +7,8 @@ import type { EngineState } from '@/stores/engines';
 import { patch } from '@/composables/usePatch';
 import { useToast } from '@/composables/useToast';
 import { connectPorts, type PortRef } from '@/composables/useGraphConnect';
-import { useRefRecords } from '@/composables/useRefRecords';
 import { useRefJump } from '@/composables/useRefJump';
+import { useXrefEdits } from '@/composables/useXrefEdits';
 import type { Pages } from '@/composables/usePages';
 import {
     deriveRefs,
@@ -19,7 +19,6 @@ import {
     stubsOnPage,
 } from '@/utils/crossRefs';
 import { linkCandidates, type LinkOrigin } from '@/utils/crossRefCandidates';
-import { renameGroupOps } from '@/utils/xrefGroups';
 import { compactPortLabel } from '@/utils/portDisplay';
 import { tagAtDrop } from '@/utils/xrefCanvas';
 import type { DerivedRefs, LinkCandidate, RefNode } from '@/utils/crossRefTypes';
@@ -56,10 +55,11 @@ export const originOf = (tag: RefNode): LinkOrigin => ({
 
 /**
  * The routing editor's cross-reference tags for one engine (ADR-0030): the
- * tags and wires of the current page, the tag records pass (useRefRecords),
- * the jump to a tag (useRefJump), the open cross-reference (`activeTag`: its
- * tags glow, its pages' tabs are marked), the link picker, and the link,
- * unlink, tag, rename and position writes.
+ * tags and wires of the current page, the jump to a tag (useRefJump), the
+ * open cross-reference (`activeTag`: its tags glow, its pages' tabs are
+ * marked), the link picker, and the link, unlink, tag and position writes.
+ * Rename, delete and removing unlinked tags: useXrefEdits. The manager keeps
+ * the cross-references themselves (xrefReconcile.ts).
  * `keepViewOnPageChange` stops the page fit when a jump centres the view.
  */
 export function useCrossRefs(
@@ -84,8 +84,8 @@ export function useCrossRefs(
         const eng = engine.value;
         return eng ? directOnPage(derived.value, eng.connections ?? [], eng.editor, page()) : [];
     });
-    useRefRecords(engineId, derived, () => editor.value);
     const { highlighted, goToRef } = useRefJump(engine, derived, pages, keepViewOnPageChange);
+    const edits = useXrefEdits(engineId, derived, endLabel);
 
     // --- The open cross-reference (a tag's dropdown or panel, set by useXrefUi) ---
     const activeTag = ref<string | null>(null);
@@ -135,7 +135,7 @@ export function useCrossRefs(
             toast.show(verdict.reason);
             return false;
         }
-        // A field add: the manager numbers the record if the numbering pass hasn't yet.
+        // Its place; the manager adds its cross-reference.
         if (dropAt && fresh) {
             const value = tagAtDrop(kind, dropAt);
             patch.editor(engineId(), [{ op: 'add', path: `/editor/refs/${near}/pos`, value }]);
@@ -174,13 +174,6 @@ export function useCrossRefs(
     function setTagged(connectionId: string, on: boolean) {
         const path = `/editor/tagged/${connectionId}`;
         patch.editor(engineId(), [on ? { op: 'add', path, value: true } : { op: 'remove', path }]);
-    }
-
-    /** Name the cross-reference of tag `key`; null clears it. Read-only tags have none. */
-    function renameRef(key: string, name: string | null) {
-        const id = derived.value.refs[key]?.group;
-        const ops = id ? renameGroupOps(derived.value.groups[id], key, name) : [];
-        if (ops.length > 0) patch.editor(engineId(), ops);
     }
 
     /** Save dragged tags' places (one write); read-only tags are never stored. */
@@ -223,7 +216,7 @@ export function useCrossRefs(
         unlink,
         confirmUnlink,
         setTagged,
-        renameRef,
+        ...edits,
         saveRefPositions,
         clearPositionOps,
     };

@@ -158,7 +158,7 @@ describe('useGraphSync cross-reference tags', () => {
         expect(m.updateNode).toHaveBeenCalledWith('out:a:out', { position: followed });
         expect(nodeOf(nodes, 'out:a:out').position).toEqual(followed);
         // No tag re-sent mid-drag, even when the layout changes meanwhile.
-        engine.value.editor!.refs['out:a:out'] = { n: 1, name: 'Main' };
+        engine.value.editor!.xrefs.x1 = { name: 'Main' };
         engine.value.editor = { ...engine.value.editor! };
         await nextTick();
         expect(nodeOf(nodes, 'out:a:out')).toBe(tagBefore);

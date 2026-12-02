@@ -1,82 +1,14 @@
 // @vitest-environment jsdom
 import { describe, it, expect } from 'vitest';
-import { mount } from '@vue/test-utils';
-import XrefSettingsPanel from './XrefSettingsPanel.vue';
-import type { RefGroup, RefLink, RefNode } from '@/utils/crossRefTypes';
-
-function link(over: Partial<RefLink> = {}): RefLink {
-    return {
-        connectionId: 'c1',
-        outKey: 'out:enc:ts',
-        inKey: 'in:srt:ts',
-        sourceModuleId: 'enc',
-        sourcePortId: 'ts',
-        sinkModuleId: 'srt',
-        sinkPortId: 'ts',
-        sourcePage: 'pg-a',
-        sinkPage: 'pg-b',
-        tagged: false,
-        readOnly: false,
-        ...over,
-    };
-}
-
-function tag(over: Partial<RefNode> = {}): RefNode {
-    return {
-        key: 'out:enc:ts',
-        kind: 'out',
-        moduleId: 'enc',
-        portId: 'ts',
-        page: 'pg-a',
-        streamType: 'muxed/mpegts',
-        color: '#f59e0b',
-        readOnly: false,
-        n: 7,
-        label: '#7',
-        hint: '→ Studio',
-        capacity: -1,
-        links: [link()],
-        ...over,
-    };
-}
-
-const far = tag({ key: 'in:srt:ts', kind: 'in', moduleId: 'srt', page: 'pg-b', n: 8, label: '#8' });
-
-/** enc and mon feed srt; enc also feeds rec: four tags, three wires. */
-const mixed = [
-    link(),
-    link({ connectionId: 'c2', inKey: 'in:rec:ts', sinkModuleId: 'rec', label: 'Backup' }),
-    link({ connectionId: 'c3', outKey: 'out:mon:ts', sourceModuleId: 'mon' }),
-];
-const mixedGroup: RefGroup = {
-    id: 'in:rec:ts',
-    keys: ['in:rec:ts', 'in:srt:ts', 'out:enc:ts', 'out:mon:ts'],
-    links: mixed,
-    n: 7,
-    anchor: 'out:enc:ts',
-    named: [],
-};
-
-function mountPanel(refNode: RefNode = tag(), group?: RefGroup) {
-    return mount(XrefSettingsPanel, {
-        props: {
-            refNode,
-            group,
-            pageNames: { 'pg-a': 'Ingest', 'pg-b': 'Studio' },
-            moduleNames: { enc: 'Encoder', srt: 'SRT out', rec: 'Recorder', mon: 'Monitor' },
-            portLabels: { 'enc:ts': 'TS Out' },
-            refs: { [far.key]: far },
-        },
-        attachTo: document.body,
-    });
-}
-
-// The header's name box commits when left (Enter blurs it), as a module's name does.
-async function commitName(w: ReturnType<typeof mountPanel>, text: string) {
-    const input = w.get('[data-test="name"]');
-    await input.setValue(text);
-    await input.trigger('blur');
-}
+import {
+    commitName,
+    far,
+    link,
+    mixed,
+    mixedGroup,
+    mountPanel,
+    tag,
+} from '@/testing/xrefPanelFixture';
 
 describe('XrefSettingsPanel', () => {
     it('shows the number, the tag opened (port, page), the stream type, ends and wires', () => {
@@ -113,19 +45,12 @@ describe('XrefSettingsPanel', () => {
         w.unmount();
     });
 
-    it("a wire's channel map (audio feeds only), label and delete", async () => {
-        const audio = tag({ streamType: 'audio/302m' });
-        const w = mountPanel(audio);
-        await w.get('[data-test="chmap"]').trigger('click');
-        await w.get('[data-test="label"]').trigger('click');
-        await w.get('[data-test="unlink"]').trigger('click');
-        expect(w.emitted('channelMap')).toEqual([['c1']]);
-        expect(w.emitted('editLabel')).toEqual([['c1']]);
-        expect(w.emitted('unlink')).toEqual([['c1']]);
+    it("lists its wires to read: no channel map, label or delete (they are the wires' own)", () => {
+        const w = mountPanel(tag({ streamType: 'audio/302m' }));
+        expect(w.findAll('[data-test="wire"]')).toHaveLength(1);
+        for (const action of ['chmap', 'label', 'unlink'])
+            expect(w.find(`[data-test="${action}"]`).exists()).toBe(false);
         w.unmount();
-        const ts = mountPanel();
-        expect(ts.find('[data-test="chmap"]').exists()).toBe(false);
-        ts.unmount();
     });
 
     it('renames on commit, trimmed', async () => {
@@ -155,18 +80,15 @@ describe('XrefSettingsPanel', () => {
         expect(box.attributes('placeholder')).toBe('#7');
         expect(box.attributes('maxlength')).toBe('40');
         expect(w.text()).not.toContain('Shown on the tag');
-        expect(w.get('[data-test="unlink"]').text()).toBe('Delete…');
         w.unmount();
     });
 
-    it('jumps, deletes a connection, selects the module and closes', async () => {
+    it('picks a tag in its lists, selects the module and closes', async () => {
         const w = mountPanel();
         await w.get('[data-test="inputs"] [data-test="goto"]').trigger('click');
-        await w.get('[data-test="unlink"]').trigger('click');
         await w.get('[data-test="module"]').trigger('click');
         await w.get('[data-test="close"]').trigger('click');
         expect(w.emitted('goto')).toEqual([['in:srt:ts']]);
-        expect(w.emitted('unlink')).toEqual([['c1']]);
         expect(w.emitted('selectModule')).toEqual([['enc']]);
         expect(w.emitted('close')).toHaveLength(1);
         w.unmount();
@@ -185,7 +107,7 @@ describe('XrefSettingsPanel', () => {
         w.unmount();
     });
 
-    it('locks the name and delete of a read-only PCM tag', () => {
+    it('locks the name of a read-only PCM tag', () => {
         const w = mountPanel(
             tag({
                 readOnly: true,
@@ -197,7 +119,7 @@ describe('XrefSettingsPanel', () => {
         );
         expect(w.get('[data-test="name"]').attributes('disabled')).toBeDefined();
         expect(w.get('[data-test="read-only"]').text()).toContain('move these modules together');
-        expect(w.find('[data-test="unlink"]').exists()).toBe(false);
+        expect(w.find('[data-test="delete-xref"]').exists()).toBe(false);
         expect(w.find('[data-test="goto"]').exists()).toBe(true);
         expect(w.get('[data-test="number"]').text()).toBe('None');
         w.unmount();

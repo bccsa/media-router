@@ -9,8 +9,8 @@ describe('manager tree: rollback of the editor layout (ADR-0030)', () => {
     beforeEach(() => vi.useFakeTimers());
     afterEach(() => vi.useRealTimers());
 
-    it("rollback restores the version's layout and never hands a ref number out twice", async () => {
-        const { writes, calls, track, stored, engineManager } = setup();
+    it("rollback restores the version's layout and never hands a cross-reference number out twice", async () => {
+        const { writes, calls, track, stored, engineManager, configStore } = setup();
         const t = track('a', [E]);
         await writes.handle(
             { socketId: 'x' },
@@ -18,14 +18,18 @@ describe('manager tree: rollback of the editor layout (ADR-0030)', () => {
             1,
         );
         vi.advanceTimersByTime(11 * 60 * 1000); // history keeps one version per 10 min
-        await writes.handle(
-            { socketId: 'x' },
-            [
-                { op: 'replace', path: `${E}/pages/pg-a/name`, value: 'Two' },
-                { op: 'add', path: `${E}/refs/out:m1:out-0`, value: {} },
-            ],
-            2,
-        );
+        // Since then: renamed, and cross-references numbered up to 4.
+        const now = stored();
+        configStore.updateProfileConfig('e1', 'default', {
+            ...now,
+            editor: {
+                ...now.editor,
+                pages: { 'pg-a': page('Two') },
+                xrefs: { x4: {} },
+                refs: { 'out:m1:out-0': { x: 'x4' } },
+                nextRef: 5,
+            },
+        });
         const versions = calls.handle(
             { socketId: 'x' },
             '/engines/e1/profiles/default',
@@ -39,7 +43,7 @@ describe('manager tree: rollback of the editor layout (ADR-0030)', () => {
         calls.handle({ socketId: 'x' }, '/engines/e1/profiles/default', 'rollback', {
             versionId: one.id,
         });
-        const restored = { ...emptyEditorLayout(), pages: { 'pg-a': page('One') }, nextRef: 2 };
+        const restored = { ...emptyEditorLayout(), pages: { 'pg-a': page('One') }, nextRef: 5 };
         expect(stored().editor).toEqual(restored);
         expect(t.sync().engines.e1.editor).toEqual(restored);
         expect(engineManager.sendToEngine.mock.calls).toEqual([

@@ -2,7 +2,7 @@
 /**
  * One list of a cross-reference's panel (XrefSettingsPanel): its outputs or
  * its inputs, each a jump to its tag; the tag the panel was opened from is
- * marked.
+ * marked, and so is an unlinked one.
  */
 import type { XrefEnd } from '@/utils/xrefPanelRows';
 
@@ -35,6 +35,12 @@ const emit = defineEmits<{ goto: [key: string] }>();
                 >
                     {{ end.label }}
                 </button>
+                <span
+                    v-if="end.unlinked"
+                    data-test="unlinked"
+                    class="shrink-0 text-[10px] italic text-muted"
+                    >unlinked</span
+                >
                 <span class="ml-auto shrink-0 text-[11px] text-muted">{{ end.pageName }}</span>
             </li>
         </ul>

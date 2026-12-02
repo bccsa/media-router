@@ -27,9 +27,9 @@ export interface RefLink {
 }
 
 /**
- * A tag on a page. One per (kind, module, port) that has at least one tag link.
- * Tags joined by links, however many, are one cross-reference (RefGroup): each
- * shows its number and name.
+ * A tag on a page. One per (kind, module, port) that has a tag link, or that
+ * is in a cross-reference with no link left (unlinked). Every tag of a
+ * cross-reference (RefGroup) shows its number and name.
  */
 export interface RefNode {
     key: string;
@@ -43,15 +43,17 @@ export interface RefNode {
     /** Resolved fill colour (STREAM_TYPE_COLORS; grey when read-only). */
     color: string;
     readOnly: boolean;
-    /** Its cross-reference (RefGroup id); absent for a read-only tag, which joins none. */
+    /** In a cross-reference with none of its wires left: drawn dashed until removed or linked again. */
+    unlinked: boolean;
+    /** Its cross-reference (RefGroup id, `x<n>`); absent for a read-only tag, which joins none, and while the manager adds it. */
     group?: string;
-    /** The cross-reference's number; absent until the manager assigns one (always for read-only tags). */
+    /** The cross-reference's number. */
     n?: number;
     /** The cross-reference's name. */
     name?: string;
-    /** '#n name', '#n', '…' while the number is pending, 'PCM' / '?' for a read-only tag. */
+    /** '#n name', '#n', '…' while the manager adds it, 'PCM' / '?' for a read-only tag. */
     label: string;
-    /** Where its own links go: '→ <page name>' / '→ 2 pages' (output), '← …' (input). */
+    /** Where its own links go: '→ <page name>' / '→ 2 pages' (output), '← …' (input); 'unlinked'. */
     hint: string;
     /** Stored dragged position; absent = placed beside its port. */
     pos?: { x: number; y: number };
@@ -64,23 +66,18 @@ export interface RefNode {
 }
 
 /**
- * One cross-reference: the tags joined by links, transitively (xrefGroups.ts).
- * Its number is the lowest stored among them, so the oldest; its name is the
- * one stored with that number, else the next-oldest stored name.
+ * One cross-reference, an object the manager keeps (`editor.xrefs`): its
+ * number and name stay while wires come and go (xrefGroups.ts).
  */
 export interface RefGroup {
-    /** Its smallest tag key: the one numbered when none is yet. */
+    /** `x<n>`: the key of `editor.xrefs`. */
     id: string;
-    /** Its tags' keys, sorted. */
+    /** Its drawn tags' keys, sorted; unlinked ones included. */
     keys: string[];
-    /** Its links, each once. */
+    /** Its live links, each once, in connection order. */
     links: RefLink[];
-    n?: number;
+    n: number;
     name?: string;
-    /** The tag whose record holds `n`: a rename writes there. */
-    anchor?: string;
-    /** Tags whose records hold a name. */
-    named: string[];
 }
 
 /** Everything drawn for one engine, all pages. Filter per page with the helpers in crossRefs.ts. */
@@ -129,14 +126,18 @@ export interface XrefNodeData {
 
 /** XrefNode emits: `open` (tap/click → dropdown at the pointer), `settings` (double-click → side panel). */
 export interface XrefNodeEmits {
+    /** A click: the jump list. */
     open: [key: string, clientX: number, clientY: number];
+    /** A long press (touch's right-click): the tag menu. */
+    menu: [key: string, clientX: number, clientY: number];
     settings: [key: string];
 }
 
 /**
  * Tag dropdown actions (utils/xrefMenuItems.ts builds the MrContextMenu items):
  * `goto:<refKey>`, `chmap:<connectionId>`, `label:<connectionId>`, `wire:<connectionId>`,
- * `unlink:<connectionId>`, `link`, `settings`.
+ * `unlink:<connectionId>`, `link`, `remove` (an unlinked tag), `settings`, `delete`
+ * (the cross-reference).
  */
 export type XrefMenuAction = string;
 
@@ -175,6 +176,8 @@ export interface PageTabsProps {
     currentId: string;
     /** Pages holding other tags of the open cross-reference: their tabs are marked. */
     marked?: string[];
+    /** pageId → its unlinked tags; a tab with any shows the count. */
+    unlinked?: Record<string, number>;
 }
 export interface PageTabsEmits {
     select: [id: string];
@@ -184,6 +187,8 @@ export interface PageTabsEmits {
     move: [id: string, to: number];
     /** Delete `id`, moving its modules to `targetId`. */
     delete: [id: string, targetId: string];
+    /** Remove every unlinked tag on page `id`. */
+    removeUnlinked: [id: string];
 }
 
 export interface XrefSettingsPanelProps {
@@ -198,9 +203,11 @@ export interface XrefSettingsPanelEmits {
     close: [];
     /** null = clear the name (the number shows again). */
     rename: [key: string, name: string | null];
+    /** A tag picked in its lists: jump there, and the panel shows it. */
     goto: [key: string];
-    unlink: [connectionId: string];
-    channelMap: [connectionId: string];
-    editLabel: [connectionId: string];
     selectModule: [moduleId: string];
+    /** Remove this unlinked tag. */
+    removeTag: [key: string];
+    /** Delete the cross-reference, its wires and tags (after a confirm). */
+    deleteXref: [id: string];
 }

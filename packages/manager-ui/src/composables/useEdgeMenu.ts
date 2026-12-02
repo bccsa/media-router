@@ -8,8 +8,8 @@ import { PCM } from '@/utils/crossRefs';
 
 /** Cross-reference hooks (ADR-0030); omitted = plain wires only. */
 export interface EdgeMenuRefs {
-    /** A tag's stub edge was clicked: open that tag's dropdown at the pointer. */
-    openTagMenu: (key: string, x: number, y: number) => void;
+    /** Open a tag's menu at the pointer: `wires` for a click on its stub, `tag` for a right-click on it. */
+    openTagMenu: (key: string, x: number, y: number, kind: 'tag' | 'wires') => void;
     setTagged: (connectionId: string, on: boolean) => void;
 }
 
@@ -33,8 +33,8 @@ function eventPoint(e: any): { x: number; y: number } {
  * The connection menu: click or right-click a wire, then edit its label, open
  * its channel map, show it as a cross-reference or delete it. `onClickOpen`
  * runs when a click opens the menu, so the caller's pane-click dismiss can
- * ignore that same click. A tag's stub edge is not a connection: it opens the
- * tag's dropdown, so it can never be deleted from here.
+ * ignore that same click. A tag's stub edge stands for the tag's links: it
+ * opens their wire menu (useXrefUi), each link's delete confirmed there.
  */
 export function useEdgeMenu(
     engineId: () => string,
@@ -46,11 +46,11 @@ export function useEdgeMenu(
     const editingEdgeLabel = ref<{ edgeId: string; label: string } | null>(null);
     const channelMapEdge = ref<string | null>(null);
 
-    /** True (and the tag's dropdown opened) when `edgeId` is a tag's stub. */
+    /** True (and the tag's wire menu opened) when `edgeId` is a tag's stub. */
     function openedStub(edgeId: string, event: any): boolean {
         if (!edgeId.startsWith(STUB_EDGE_PREFIX)) return false;
         const { x, y } = eventPoint(event);
-        refs?.openTagMenu(edgeId.slice(STUB_EDGE_PREFIX.length), x, y);
+        refs?.openTagMenu(edgeId.slice(STUB_EDGE_PREFIX.length), x, y, 'wires');
         return true;
     }
 

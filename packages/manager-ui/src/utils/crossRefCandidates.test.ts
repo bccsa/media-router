@@ -50,7 +50,8 @@ const editor: EditorLayout = {
         near: 'pg-a',
         other: 'pg-b',
     },
-    refs: { 'in:ret:in': { n: 7, name: 'Back feed' } },
+    xrefs: { x7: { name: 'Back feed' } },
+    refs: { 'in:ret:in': { x: 'x7' } },
     nextRef: 8,
 };
 const modules: Record<string, ModuleState> = {

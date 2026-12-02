@@ -55,17 +55,17 @@ function setup(withRefs = true) {
 }
 
 describe('useEdgeMenu with cross-reference tags', () => {
-    it("a tag's stub opens the tag's dropdown, never the wire menu (so it can't be deleted)", () => {
+    it("a tag's stub opens its links' wire menu, never the plain wire menu", () => {
         const { menu, refs, onClickOpen } = setup();
         menu.onEdgeClick(click('ref:out:a:out'));
-        expect(refs.openTagMenu).toHaveBeenCalledWith('out:a:out', 10, 20);
+        expect(refs.openTagMenu).toHaveBeenCalledWith('out:a:out', 10, 20, 'wires');
         expect(menu.edgeContextMenu.value).toBeNull();
         expect(onClickOpen).not.toHaveBeenCalled();
 
         const right = click('ref:in:b:in');
         menu.onEdgeContextMenu(right);
         expect(right.event.preventDefault).toHaveBeenCalled();
-        expect(refs.openTagMenu).toHaveBeenLastCalledWith('in:b:in', 10, 20);
+        expect(refs.openTagMenu).toHaveBeenLastCalledWith('in:b:in', 10, 20, 'wires');
         expect(menu.edgeContextMenu.value).toBeNull();
     });
 
@@ -97,7 +97,7 @@ describe('useEdgeMenu with cross-reference tags', () => {
 describe('useContextMenu passes the cross-reference hooks to its edge menu', () => {
     beforeEach(() => setActivePinia(createPinia()));
 
-    it('a stub click from the canvas menu opens the tag dropdown', () => {
+    it("a stub click from the canvas menu opens its links' wire menu", () => {
         const refs: EdgeMenuRefs = { openTagMenu: vi.fn(), setTagged: vi.fn() };
         const menu = useContextMenu(
             () => 'eng-1',
@@ -108,11 +108,11 @@ describe('useContextMenu passes the cross-reference hooks to its edge menu', () 
             refs,
         );
         menu.onEdgeClick(click('ref:out:t:out'));
-        expect(refs.openTagMenu).toHaveBeenCalledWith('out:t:out', 10, 20);
+        expect(refs.openTagMenu).toHaveBeenCalledWith('out:t:out', 10, 20, 'wires');
         expect(menu.edgeContextMenu.value).toBeNull();
     });
 
-    it("a tag's right-click opens its dropdown, not a module menu", () => {
+    it("a tag's right-click opens its own menu (settings, delete), not a module menu", () => {
         const refs: EdgeMenuRefs = { openTagMenu: vi.fn(), setTagged: vi.fn() };
         const menu = useContextMenu(
             () => 'eng-1',
@@ -125,7 +125,7 @@ describe('useContextMenu passes the cross-reference hooks to its edge menu', () 
         const event = { preventDefault: vi.fn(), clientX: 7, clientY: 8 } as unknown as MouseEvent;
         menu.onNodeContextMenu({ event, node: { id: 'in:u:in', type: 'xref' } as never });
         expect(event.preventDefault).toHaveBeenCalled();
-        expect(refs.openTagMenu).toHaveBeenCalledWith('in:u:in', 7, 8);
+        expect(refs.openTagMenu).toHaveBeenCalledWith('in:u:in', 7, 8, 'tag');
         expect(menu.contextMenu.value).toBeNull();
     });
 });

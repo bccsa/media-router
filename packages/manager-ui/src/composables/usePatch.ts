@@ -5,7 +5,7 @@ import { useEngineStore } from '@/stores/engines';
 import { useToast } from '@/composables/useToast';
 import { fieldLabel } from '@/utils/fieldLabel';
 import { newModuleInstanceId } from '@/utils/ids';
-import { editorRefusalText, waitsForEcho } from '@/utils/editorPatch';
+import { editorRefusalText } from '@/utils/editorPatch';
 
 // shared-types is CJS: named imports break under Vite's interop (see stores/engines.ts).
 const { splitPath } = wire;
@@ -42,14 +42,10 @@ function refusalText(engineId: string, path: string, reason: string): string {
  * Send a patch: apply to the local store first (optimistic), then write it to
  * the tree at `/engines/<id>/…`. The echo brings the stored value back; a
  * rejected op snaps back the same way (ADR-0024), and is shown with its reason (B-107).
- * Editor ref adds skip the optimistic step: their number comes with the echo.
  * A refused editor batch rejects every op in it, so equal texts show once.
  */
 function emit(engineId: string, ops: PatchOp[]) {
-    const store = useEngineStore();
-    const editor = store.getEngine(engineId)?.editor;
-    const local = ops.filter((op) => !waitsForEcho(editor, op));
-    if (local.length > 0) store.applyEnginePatch(engineId, local);
+    useEngineStore().applyEnginePatch(engineId, ops);
     const prefix = `/engines/${engineId}`;
     useSocketStore()
         .write(ops.map((op) => ({ ...op, path: prefix + op.path })))
@@ -79,8 +75,9 @@ export const patch = {
 
     /**
      * Routing editor layout ops (ADR-0030), engine-relative (`/editor/...`;
-     * utils/pageOps.ts builds them), optionally mixed with module ops in one
-     * batch. Ref adds are sent without `n` and appear once the manager numbers them.
+     * utils/pageOps.ts builds them), optionally mixed with module and
+     * connection ops in one batch. Cross-references are the manager's: their
+     * creation and membership arrive with the echo.
      */
     editor: emit,
 

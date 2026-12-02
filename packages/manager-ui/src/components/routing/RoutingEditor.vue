@@ -84,7 +84,7 @@ const menu = reactive(
         },
         pages,
         {
-            openTagMenu: (key, x, y) => xref.openTagMenu(key, x, y),
+            openTagMenu: (key, x, y, kind) => xref.openTagMenu(key, x, y, kind),
             setTagged: (id, on) => xref.setTagged(id, on),
         },
     ),
@@ -206,6 +206,9 @@ function dismissAll() {
                     :id="id"
                     :data="data"
                     @open="xref.openTagMenu"
+                    @menu="
+                        (key: string, x: number, y: number) => xref.openTagMenu(key, x, y, 'tag')
+                    "
                     @settings="xref.openPanel"
                 />
             </template>
@@ -215,11 +218,13 @@ function dismissAll() {
             :pages="pageTabs"
             :current-id="currentPage"
             :marked="xref.groupPages"
+            :unlinked="xref.unlinkedCounts"
             @select="pages.selectPage"
             @add="pages.addPage"
             @rename="pages.renamePage"
             @move="pages.movePage"
             @delete="pages.deletePage"
+            @remove-unlinked="xref.removeUnlinked"
         />
 
         <!-- Log drawer, panels, menus and confirms -->

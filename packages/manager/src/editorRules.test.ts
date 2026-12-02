@@ -26,8 +26,8 @@ describe('EditorBatch: seeding', () => {
 
     it('no seed when the profile has a layout, or for a whole replace', () => {
         const h = harness(profile(layout()));
-        h.write([{ op: 'add', path: '/editor/tagged/c1', value: true }]);
-        expect(h.published.map((e) => e.op.path)).toEqual(['/editor/tagged/c1']);
+        h.write([{ op: 'add', path: '/editor/modulePages/m1', value: 'pg-a' }]);
+        expect(h.published.map((e) => e.op.path)).toEqual(['/editor/modulePages/m1']);
         const bare = harness(profile());
         bare.write([
             { op: 'replace', path: '/editor', value: layout({ pages: { 'pg-a': page('A') } }) },
@@ -46,62 +46,13 @@ describe('EditorBatch: seeding', () => {
     });
 });
 
-describe('EditorBatch: ref numbers', () => {
-    it('a new ref gets nextRef as its number and the bump goes out as a cascade', () => {
-        const h = harness(profile(layout({ nextRef: 5 })));
-        h.write([{ op: 'add', path: '/editor/refs/out:m1:out-0', value: { n: 99, name: 'Feed' } }]);
-        expect(h.published).toEqual([
-            {
-                op: { op: 'add', path: '/editor/refs/out:m1:out-0', value: { n: 5, name: 'Feed' } },
-                fromSender: true,
-            },
-            { op: { op: 'replace', path: '/editor/nextRef', value: 6 }, fromSender: false },
-        ]);
-        expect(h.editor().refs).toEqual({ 'out:m1:out-0': { n: 5, name: 'Feed' } });
-        expect(h.editor().nextRef).toBe(6);
-    });
-
-    it('two adds in one batch get distinct numbers', () => {
-        const h = harness(profile());
-        h.write([
-            { op: 'add', path: '/editor/refs/out:m1:out-0', value: {} },
-            { op: 'add', path: '/editor/refs/in:m2:in-0', value: {} },
-        ]);
-        expect(h.editor().refs).toEqual({ 'out:m1:out-0': { n: 1 }, 'in:m2:in-0': { n: 2 } });
-        expect(h.editor().nextRef).toBe(3);
-    });
-
-    it('a field write on a missing record becomes a numbered add', () => {
-        const h = harness(profile(layout({ nextRef: 3 })));
-        h.write([{ op: 'replace', path: '/editor/refs/in:m2:in-0/pos', value: { x: 4, y: 5 } }]);
-        expect(h.published[0].op).toEqual({
-            op: 'add',
-            path: '/editor/refs/in:m2:in-0',
-            value: { n: 3, pos: { x: 4, y: 5 } },
-        });
-        expect(h.editor().refs['in:m2:in-0']).toEqual({ n: 3, pos: { x: 4, y: 5 } });
-    });
-
-    it('a field write on an existing record passes as it is', () => {
-        const h = harness(profile(layout({ refs: { 'out:m1:out-0': { n: 1 } }, nextRef: 2 })));
-        h.write([{ op: 'add', path: '/editor/refs/out:m1:out-0/name', value: 'Feed' }]);
-        expect(h.published).toEqual([
-            {
-                op: { op: 'add', path: '/editor/refs/out:m1:out-0/name', value: 'Feed' },
-                fromSender: true,
-            },
-        ]);
-        expect(h.editor().nextRef).toBe(2);
-    });
-});
-
 describe('EditorBatch: swallowed ops', () => {
     const stored = () =>
         profile(
             layout({
                 pages: { 'pg-a': page('A') },
-                refs: { 'out:m1:out-0': { n: 1 } },
-                tagged: { c1: true },
+                xrefs: { x1: {} },
+                refs: { 'out:m1:out-0': { x: 'x1' } },
                 nextRef: 2,
             }),
         );
@@ -111,12 +62,14 @@ describe('EditorBatch: swallowed ops', () => {
         const out = h.write([
             { op: 'add', path: '/editor/refs/out:m1:out-0', value: {} },
             { op: 'add', path: '/editor/pages/pg-a', value: page('Other') },
-            { op: 'add', path: '/editor/tagged/c1', value: true },
             { op: 'remove', path: '/editor/refs/in:m9:x' },
-            { op: 'remove', path: '/editor/refs/out:m1:out-0/name' },
+            { op: 'remove', path: '/editor/refs/out:m1:out-0/pos' },
             { op: 'remove', path: '/editor/refs/in:m9:x/pos' },
+            // A cross-reference merged or deleted meanwhile, by another browser.
+            { op: 'remove', path: '/editor/xrefs/x7' },
+            { op: 'add', path: '/editor/xrefs/x7/name', value: 'Late' },
         ]);
-        expect(out).toEqual({ dropped: [], swallowed: [0, 1, 2, 3, 4, 5], reasons: {} });
+        expect(out).toEqual({ dropped: [], swallowed: [0, 1, 2, 3, 4, 5, 6], reasons: {} });
         expect(h.published).toEqual([]);
         expect(h.sent).toEqual([]);
         expect(h.editor().nextRef).toBe(2);
@@ -155,7 +108,7 @@ describe('EditorBatch: validation', () => {
         expect((h.config.modules as any).m1.displayName).toBe('Mic');
     });
 
-    it('a failing batch loses every sender editor op and their nextRef bumps', () => {
+    it('a failing batch loses every sender editor op', () => {
         const h = harness(profile(layout({ pages: { 'pg-a': page('Main') } })));
         const out = h.write([
             { op: 'add', path: '/editor/refs/out:m1:out-0', value: {} },
@@ -199,15 +152,18 @@ describe('EditorBatch: validation', () => {
                 path: '/editor',
                 value: {
                     pages: { 'pg-a': page('A'), nope: page('B') },
-                    refs: { 'out:m1:out-0': { n: 2 } },
+                    xrefs: { x2: {} },
+                    refs: { 'out:m1:out-0': { x: 'x2' } },
                     nextRef: 3,
                 },
             },
         ]);
+        // Its unlinked tag stays: a cross-reference outlives its wires.
         expect(h.editor()).toEqual(
             layout({
                 pages: { 'pg-a': page('A') },
-                refs: { 'out:m1:out-0': { n: 2 } },
+                xrefs: { x2: {} },
+                refs: { 'out:m1:out-0': { x: 'x2' } },
                 nextRef: 9,
             }),
         );
