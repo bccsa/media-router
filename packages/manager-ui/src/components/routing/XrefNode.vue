@@ -1,10 +1,11 @@
 <script lang="ts">
 /**
- * A click waits this long before it opens the dropdown, so the two clicks of a
- * double-click open only the side panel. A slower double-click can still open
- * the dropdown first: the parent should close it when `settings` arrives.
+ * A click opens the dropdown at once, this far below and right of the pointer,
+ * so the second click of a double-click lands on the tag, not the dropdown's
+ * first row: it closes the dropdown (a press outside) and the dblclick opens
+ * the side panel, which the dropdown gives way to.
  */
-export const XREF_DBLCLICK_MS = 250;
+export const XREF_MENU_GAP = 6;
 </script>
 
 <script setup lang="ts">
@@ -61,13 +62,6 @@ onMounted(() => {
 });
 onUnmounted(() => resize?.disconnect());
 
-let pending: ReturnType<typeof setTimeout> | null = null;
-function cancelPending() {
-    if (pending) clearTimeout(pending);
-    pending = null;
-}
-onUnmounted(cancelPending);
-
 // A long press is touch's right-click (a mouse's reaches the canvas's node
 // context menu); the click its release may fire opens nothing.
 let pressed = false;
@@ -83,22 +77,16 @@ function onTouchStart(e: TouchEvent) {
 }
 
 function onClick(e: MouseEvent) {
-    cancelPending();
     if (pressed) {
         pressed = false;
         return;
     }
     // The second click of a double-click: dblclick follows and opens settings.
     if (e.detail > 1) return;
-    const { clientX, clientY } = e;
-    pending = setTimeout(() => {
-        pending = null;
-        emit('open', tag.value.key, clientX, clientY);
-    }, XREF_DBLCLICK_MS);
+    emit('open', tag.value.key, e.clientX + XREF_MENU_GAP, e.clientY + XREF_MENU_GAP);
 }
 
 function onDblClick() {
-    cancelPending();
     emit('settings', tag.value.key);
 }
 </script>

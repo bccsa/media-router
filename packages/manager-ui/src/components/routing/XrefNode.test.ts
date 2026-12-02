@@ -3,7 +3,7 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import { mount } from '@vue/test-utils';
 import { defineComponent, h, nextTick } from 'vue';
 import { Position, VueFlow } from '@vue-flow/core';
-import XrefNode, { XREF_DBLCLICK_MS } from './XrefNode.vue';
+import XrefNode, { XREF_MENU_GAP } from './XrefNode.vue';
 import { XREF_HANDLE_ID, type RefNode, type XrefNodeData } from '@/utils/crossRefTypes';
 import { IDLE_EDGE_COLOR } from '@/utils/edgeStyle';
 import { TAG_SIZE } from '@/utils/xrefCanvas';
@@ -96,34 +96,19 @@ describe('XrefNode', () => {
         });
     });
 
-    it('opens the dropdown at the pointer after a single click', () => {
-        vi.useFakeTimers();
+    it('opens the dropdown at once, just clear of the pointer', () => {
         const w = mountTag();
         click(w, { clientX: 40, clientY: 60 });
-        expect(w.emitted('open')).toBeUndefined();
-        vi.advanceTimersByTime(XREF_DBLCLICK_MS);
-        expect(w.emitted('open')).toEqual([['out:enc:ts', 40, 60]]);
+        expect(w.emitted('open')).toEqual([['out:enc:ts', 40 + XREF_MENU_GAP, 60 + XREF_MENU_GAP]]);
     });
 
-    it('opens only the side panel on a double-click', async () => {
-        vi.useFakeTimers();
+    it("a double-click's second click opens nothing more; its dblclick the side panel", async () => {
         const w = mountTag();
         click(w);
         click(w, { detail: 2 });
         await w.trigger('dblclick');
-        vi.advanceTimersByTime(XREF_DBLCLICK_MS * 2);
+        expect(w.emitted('open')).toHaveLength(1);
         expect(w.emitted('settings')).toEqual([['out:enc:ts']]);
-        expect(w.emitted('open')).toBeUndefined();
-    });
-
-    it('drops a pending open when unmounted', () => {
-        vi.useFakeTimers();
-        const w = mountTag();
-        click(w);
-        const emitted = w.emitted();
-        w.unmount();
-        vi.advanceTimersByTime(XREF_DBLCLICK_MS);
-        expect(emitted.open).toBeUndefined();
     });
 
     it('dims and highlights', () => {
@@ -157,8 +142,7 @@ describe('XrefNode', () => {
         await w.trigger('touchstart', touch);
         vi.advanceTimersByTime(600);
         expect(w.emitted('menu')).toEqual([['out:enc:ts', 7, 8]]);
-        await w.trigger('click');
-        vi.advanceTimersByTime(XREF_DBLCLICK_MS + 10);
+        click(w);
         expect(w.emitted('open')).toBeUndefined();
         vi.useRealTimers();
     });

@@ -25,6 +25,7 @@ vi.mock('@/composables/usePatch', () => ({
 }));
 
 import RoutingEditor from './RoutingEditor.vue';
+import { XREF_MENU_GAP } from './XrefNode.vue';
 
 const ModuleStub = defineComponent({
     props: { data: { type: Object, required: true } },
@@ -158,11 +159,11 @@ describe('RoutingEditor cross-reference tags', () => {
         expect(w.find('[data-kind="in"]').exists()).toBe(false);
 
         await tag.trigger('click', { clientX: 12, clientY: 34 });
-        await new Promise((r) => setTimeout(r, 300));
         const xref = w.findComponent({ name: 'RoutingOverlays' }).props('xref') as {
             tagMenu: unknown;
         };
-        expect(xref.tagMenu).toEqual({ x: 12, y: 34, key: 'out:a:out', kind: 'jump' });
+        const gap = XREF_MENU_GAP;
+        expect(xref.tagMenu).toEqual({ x: 12 + gap, y: 34 + gap, key: 'out:a:out', kind: 'jump' });
 
         await tabs(w)[1].trigger('click');
         await flushPromises();
