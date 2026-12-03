@@ -214,7 +214,10 @@ export abstract class GstPluginBase extends EventEmitter implements PluginModule
                     ? `Follow Video off: out of its A/V group with ${others.join(', ')}, its own target`
                     : 'Follow Video off: its own target (it was in no A/V group)',
             );
-        } else if (this.childProcess) this.followVideoOnUnlogged = true;
+        } else if (this.childProcess && (!this.drainGroupNow || this.drainGroupNow.own))
+            this.followVideoOnUnlogged = true;
+        // The off never reached the regroup: it has nothing to tell, so the on is logged now.
+        else if (this.childProcess) this.logFollowVideoOn(this.drainGroupNow);
         else
             this.log.info(
                 { followVideo: true },
@@ -227,15 +230,7 @@ export abstract class GstPluginBase extends EventEmitter implements PluginModule
      *  element, refreshed every 2 s while grouped; the group, for the Latency target row. */
     async applyLatencyGroupTarget(targetNs: number, group?: DrainGroupView): Promise<void> {
         this.drainGroupNow = group;
-        if (this.followVideoOnUnlogged && !group?.own) {
-            this.followVideoOnUnlogged = false;
-            this.log.info(
-                { followVideo: true },
-                group?.with?.length
-                    ? `Follow Video on: back in its A/V group with ${group.with.join(', ')}`
-                    : 'Follow Video on: in no A/V group, its own target as before',
-            );
-        }
+        if (this.followVideoOnUnlogged && !group?.own) this.logFollowVideoOn(group);
         this.timing.setDrainGroup(group);
         for (const name of this.drainElementNames()) {
             await this.setElementProperty(
@@ -244,6 +239,16 @@ export abstract class GstPluginBase extends EventEmitter implements PluginModule
                 Math.max(DRAIN_GROUP_ALONE_NS, Math.round(targetNs)),
             );
         }
+    }
+
+    private logFollowVideoOn(group: DrainGroupView | undefined): void {
+        this.followVideoOnUnlogged = false;
+        this.log.info(
+            { followVideo: true },
+            group?.with?.length
+                ? `Follow Video on: back in its A/V group with ${group.with.join(', ')}`
+                : 'Follow Video on: in no A/V group, its own target as before',
+        );
     }
 
     /** The `house-clock` key last put in a pipeline string or pushed; and the binding's off. */
@@ -888,6 +893,8 @@ export abstract class GstPluginBase extends EventEmitter implements PluginModule
             await this.childProcess.stop();
             this.childProcess = null;
         }
+        // Again: an on that landed during the awaits above would log after the next start.
+        this.followVideoOnUnlogged = false;
         this.running = false;
         this.ready = false;
         this.health = 'stopped';
