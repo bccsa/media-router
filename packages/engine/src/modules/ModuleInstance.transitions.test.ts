@@ -83,6 +83,27 @@ describe('ModuleInstance transitions', () => {
         expect(instance.running).toBe(false);
     });
 
+    it('a stop() queued while destroy runs does nothing', async () => {
+        const releaseAll = vi.fn(async () => {});
+        const services = { processManager: { releaseAll } } as any;
+        instance = new ModuleInstance('inst-1', 'clariocast', plugin, {}, services);
+        await instance.start();
+        const teardown = deferred();
+        plugin.onStop.mockImplementationOnce(async () => {
+            calls.push('stop');
+            await teardown.promise;
+        });
+
+        const destroying = instance.destroy();
+        const late = instance.stop(); // must not sweep the id a successor may now own
+        teardown.resolve();
+        await Promise.all([destroying, late]);
+
+        expect(plugin.onStop).toHaveBeenCalledTimes(1);
+        expect(releaseAll).toHaveBeenCalledTimes(1);
+        expect(calls).toEqual(['init', 'start', 'stop', 'destroy']);
+    });
+
     it('a second start() during a start does not run onStart again', async () => {
         const probe = deferred();
         plugin.onStart.mockImplementationOnce(async () => {

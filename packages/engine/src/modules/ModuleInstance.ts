@@ -208,7 +208,8 @@ export class ModuleInstance extends EventEmitter {
      * while a start is in flight waits for it, then stops it (`serialize`).
      */
     async stop(): Promise<void> {
-        return this.serialize(() => this.doStop());
+        // After destroy the id may belong to a successor: no sweep (destroy runs its own doStop).
+        return this.serialize(() => (this.destroyed ? Promise.resolve() : this.doStop()));
     }
 
     private async doStop(): Promise<void> {
