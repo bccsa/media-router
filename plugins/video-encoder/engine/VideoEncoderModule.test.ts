@@ -22,7 +22,13 @@ vi.mock('@media-router/engine', async () => {
         releaseV4l2Demand: vi.fn(),
     };
 });
+// The v4l2-ctl mode probe stays real (a missing device fails it) unless a test answers it.
+vi.mock('child_process', async (importOriginal) => {
+    const actual = await importOriginal<typeof import('child_process')>();
+    return { ...actual, execFileSync: vi.fn(actual.execFileSync) };
+});
 
+import { execFileSync } from 'child_process';
 import * as engine from '@media-router/engine';
 import {
     buildEncoderBranch,
@@ -397,6 +403,39 @@ describe('VideoEncoderModule', () => {
             // releases video in GOP-sized ~2.3 s bursts — the pipeline string
             // asserted above is unchanged and every live consumer freezes.
             expect(desc!.liveCaptureClock).toBe(true);
+        });
+
+        it('pins the MJPG colorimetry for a software encoder only, not the Pi 4 encoder (#868)', () => {
+            const formats =
+                "ioctl: VIDIOC_ENUM_FMT\n\tType: Video Capture\n\n\t[0]: 'MJPG' (Motion-JPEG, compressed)\n" +
+                '\t\tSize: Discrete 1920x1080\n\t\t\tInterval: Discrete 0.020s (50.000 fps)\n' +
+                '\t\t\tInterval: Discrete 0.040s (25.000 fps)\n';
+            const pin =
+                'videoconvert n-threads=2 ! video/x-raw,format=I420,colorimetry=bt709 ! x264enc';
+            const pipeline = (
+                encoderImpl: ImplId | 'auto',
+                h264: ImplId[] = ['v4l2', 'software'],
+            ) => {
+                VideoEncoderModule.setAvailableImpls({ h264, h265: [], av1: [] });
+                vi.mocked(execFileSync).mockReturnValueOnce(formats);
+                return makeModule().buildPipeline({
+                    device: '/dev/video0',
+                    codec: 'h264',
+                    encoderImpl,
+                    resolution: '1920x1080',
+                    framerate: 25,
+                    bitrate: 4000,
+                    keyframeInterval: 50,
+                })!.pipeline;
+            };
+            expect(pipeline('software')).toContain(pin);
+            const pi4 = pipeline('v4l2');
+            expect(pi4).toContain('jpegparse ! jpegdec ! ');
+            expect(pi4).toContain('videoconvert n-threads=2 ! v4l2h264enc');
+            expect(pi4).not.toContain('colorimetry');
+            // 'auto' (the default) follows the resolved encoder, not the setting.
+            expect(pipeline('auto')).not.toContain('colorimetry');
+            expect(pipeline('auto', ['software'])).toContain(pin);
         });
 
         it('falls back to a fakesink when no bus channel endpoint is assigned', () => {

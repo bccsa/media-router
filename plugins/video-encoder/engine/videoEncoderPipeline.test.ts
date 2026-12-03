@@ -71,7 +71,7 @@ describe('buildV4l2SourceForModes', () => {
         ]);
         expect(s).toBe(
             `v4l2src device=/dev/video0 do-timestamp=true ! image/jpeg,width=1920,height=1080,framerate=60/1 ! videorate drop-only=true skip-to-first=true ! image/jpeg,framerate=30/1;image/jpeg,framerate=[1/1,30/1] ! ${QUEUE} ! jpegparse ! jpegdec ! ` +
-                'queue leaky=2 max-size-buffers=4 max-size-time=0 max-size-bytes=0 ! videorate drop-only=true skip-to-first=true ! video/x-raw,framerate=30/1;video/x-raw,framerate=[1/1,30/1] ! videoscale n-threads=2 ! video/x-raw,width=1920,height=1080 ! videoconvert n-threads=2 ! video/x-raw,colorimetry=bt709',
+                'queue leaky=2 max-size-buffers=4 max-size-time=0 max-size-bytes=0 ! videorate drop-only=true skip-to-first=true ! video/x-raw,framerate=30/1;video/x-raw,framerate=[1/1,30/1] ! videoscale n-threads=2 ! video/x-raw,width=1920,height=1080 ! videoconvert n-threads=2 ! video/x-raw,format=I420,colorimetry=bt709',
         );
     });
 
@@ -99,7 +99,7 @@ describe('buildV4l2SourceForModes', () => {
         expect(s).toContain('video/x-raw,framerate=25/1');
         expect(s).toBe(
             `v4l2src device=/dev/video0 do-timestamp=true ! image/jpeg,width=1920,height=1080,framerate=50/1 ! videorate drop-only=true skip-to-first=true ! image/jpeg,framerate=25/1;image/jpeg,framerate=[1/1,25/1] ! ${QUEUE} ! jpegparse ! jpegdec ! ` +
-                'queue leaky=2 max-size-buffers=4 max-size-time=0 max-size-bytes=0 ! videorate drop-only=true skip-to-first=true ! video/x-raw,framerate=25/1;video/x-raw,framerate=[1/1,25/1] ! videoscale n-threads=2 ! video/x-raw,width=1280,height=720 ! videoconvert n-threads=2 ! video/x-raw,colorimetry=bt709',
+                'queue leaky=2 max-size-buffers=4 max-size-time=0 max-size-bytes=0 ! videorate drop-only=true skip-to-first=true ! video/x-raw,framerate=25/1;video/x-raw,framerate=[1/1,25/1] ! videoscale n-threads=2 ! video/x-raw,width=1280,height=720 ! videoconvert n-threads=2 ! video/x-raw,format=I420,colorimetry=bt709',
         );
     });
 
@@ -127,20 +127,57 @@ describe('buildV4l2SourceForModes', () => {
         );
     });
 
-    it('MJPG pins a whole colorimetry after the software convert — jpegdec labels only range + matrix', () => {
-        // jpegdec's 1:4:0:0 went into the SPS VUI and the Pi 4 v4l2h264dec
-        // refused the stream "not-negotiated"; videoconvert must convert to a
-        // standard colorimetry before x264enc.
-        const hd = buildV4l2SourceForModes('/dev/video0', 1280, 720, 25, [
-            mode('MJPG', 1920, 1080, [25]),
-        ]);
-        expect(hd.endsWith('videoconvert n-threads=2 ! video/x-raw,colorimetry=bt709')).toBe(true);
-        const sd = buildV4l2SourceForModes('/dev/video0', 640, 360, 25, [
-            mode('MJPG', 640, 360, [25]),
-        ]);
-        expect(sd.endsWith('videoconvert n-threads=2 ! video/x-raw,colorimetry=bt601')).toBe(true);
-        expect(encoderInputColorimetry(1080)).toBe('bt709');
-        expect(encoderInputColorimetry(576)).toBe('bt601');
+    it('MJPG pins a whole colorimetry after the software convert for a software encoder — jpegdec labels only range + matrix', () => {
+        // jpegdec's 1:4:0:0 went into the SPS VUI and the Pi 4 v4l2h264dec refused the stream
+        // "not-negotiated". I420: with the colorimetry alone the convert made 10-bit 4:4:4, and
+        // x264enc's High 4:4:4 is refused too (v105 Pi 4, 2026-12-03).
+        const hd = buildV4l2SourceForModes(
+            '/dev/video0',
+            1280,
+            720,
+            25,
+            [mode('MJPG', 1920, 1080, [25])],
+            undefined,
+            'software',
+        );
+        expect(
+            hd.endsWith('videoconvert n-threads=2 ! video/x-raw,format=I420,colorimetry=bt709'),
+        ).toBe(true);
+        const sd = buildV4l2SourceForModes(
+            '/dev/video0',
+            640,
+            360,
+            25,
+            [mode('MJPG', 640, 360, [25])],
+            undefined,
+            'software',
+        );
+        expect(
+            sd.endsWith('videoconvert n-threads=2 ! video/x-raw,format=I420,colorimetry=bt601'),
+        ).toBe(true);
+        expect(encoderInputColorimetry(1080, 'software')).toBe('bt709');
+        expect(encoderInputColorimetry(576, 'software')).toBe('bt601');
+    });
+
+    it('no colorimetry pin for the Pi 4 or VA encoder: neither writes a colour description (#868)', () => {
+        // ATEM MJPG at its own 1080p: the software stage is a passthrough, so on a Pi 4
+        // the pin's conversion alone cost +1.3 cores (v105 Pi 4, 2026-12-03).
+        for (const impl of ['v4l2', 'va'] as const) {
+            const s = buildV4l2SourceForModes(
+                '/dev/video0',
+                1920,
+                1080,
+                25,
+                [mode('MJPG', 1920, 1080, [50, 25])],
+                undefined,
+                impl,
+            );
+            expect(s).toContain('jpegparse ! jpegdec ! ');
+            expect(s.endsWith('videoconvert n-threads=2')).toBe(true);
+            expect(s).not.toContain('colorimetry');
+            expect(encoderInputColorimetry(1080, impl)).toBeUndefined();
+            expect(encoderInputColorimetry(576, impl)).toBeUndefined();
+        }
     });
 
     it('no colorimetry pin on raw modes or behind a hardware scale stage', () => {

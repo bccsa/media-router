@@ -231,7 +231,7 @@ export class VideoEncoderModule extends GstPluginBase {
             hwScalers: VideoEncoderModule.probed.hwScalers,
             threads: 2,
         });
-        const source = buildV4l2Source(device, width, height, framerate, scaleStage);
+        const source = buildV4l2Source(device, width, height, framerate, scaleStage, impl);
 
         const instanceId = this.services?.instanceId ?? '';
         const endpoint = this.services?.mediaRouter?.getBusChannel(instanceId);
