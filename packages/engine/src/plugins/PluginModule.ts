@@ -190,6 +190,8 @@ export interface PluginModule {
     drainElementNames?(): string[];
     /** A Video Player anchors an A/V group; audio outputs join one. */
     isLatencyGroupAnchor?(): boolean;
+    /** An audio output's Follow Video (B-261): false, it keeps its own target, in no A/V group. */
+    followsVideo?(): boolean;
     /** The group's target (ns, 0: alone) for the drain elements, and the group for the display. */
     applyLatencyGroupTarget?(targetNs: number, group?: DrainGroupView): Promise<void>;
     /** A network ingest's drain key (p5-20): its sender's timeline id while on the Trust timeline;

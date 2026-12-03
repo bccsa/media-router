@@ -4139,6 +4139,19 @@ Phase 3 ships as v2.0.0.102).
   plays behind or ahead of the furthest and why (B-241).
   P may be below 0 (outputs fed from a network input with no Ingest Offset
   play early); −1 h, the property's minimum and default, says alone (B-177).
+  An audio output's **Follow Video** (`followVideo`, default on, live; B-261)
+  off keeps it out of every group: it drains to its own target, the lowest
+  latency it can play at, for listening where latency matters more than lip
+  sync with a Video Player of the same source (simultaneous interpretation);
+  its row says "its own target (Follow Video off)". The regroup is at once
+  (within 50 ms); an output held above its own target then plays down to it
+  at 0.5 %, minutes for 1 s. Known, the owner's decision pending: Follow
+  Video off takes the output's link out of the per-link split of a timeline
+  group (one sender over two links, `DrainGroupLoop.byLinks`): an own output
+  no longer makes its link a programme of its own, so the group stops
+  splitting by link, and in a two-link topology a Video Player on that link
+  may run up to 1 s later (the other link's target, capped at its own + 1 s).
+  Stopping the output does the same; a one-ingest station is unaffected.
 - **Bounds.** While the box cannot keep up nothing is early, nothing drains
   and lateness grows until the path's non-leaky queues fill; the leaky bus
   ingress then loses at capacity with `queue-full` (the queue table above).

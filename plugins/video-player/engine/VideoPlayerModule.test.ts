@@ -33,6 +33,9 @@ vi.mock('@media-router/engine', async (importOriginal) => {
                 dir ?? NO_DRM_DIR,
             ),
         ),
+        connectorHasEdid: vi.fn((name: string, dir?: string) =>
+            (actual.connectorHasEdid as (n: string, d: string) => unknown)(name, dir ?? NO_DRM_DIR),
+        ),
         // initManifest's sink and decoder probes: no gst-inspect from these tests.
         probeGstElement: vi.fn(async () => false),
     };
@@ -48,12 +51,14 @@ vi.mock('fs', async (importOriginal) => {
 });
 
 import {
+    connectorHasEdid,
     firstConnectedDisplay,
     GstInspectTimeoutError,
     listDrmConnectors,
     onKernelLogSignal,
     probeGstElement,
     probeUnixSocket,
+    resolveConnectorMode,
     type KernelLogSignalEvent,
 } from '@media-router/engine';
 import { VideoPlayerModule } from './VideoPlayerModule.js';
@@ -75,6 +80,7 @@ import {
     selectDecoder,
 } from './helpers/decoderSelection.js';
 import { DEFAULT_DEMOTION_TTL_MS, DEMOTION_TTL_ENV_VAR } from './helpers/decoderDemotions.js';
+import { CAPS_REFUSED_CLEAR_MS, decoderCapsRefusedNote } from './helpers/capsRefusal.js';
 
 const probeUnixSocketMock = probeUnixSocket as unknown as ReturnType<typeof vi.fn>;
 const existsSyncMock = fs.existsSync as unknown as ReturnType<typeof vi.fn>;
@@ -1943,6 +1949,115 @@ describe('VideoPlayerModule helpers', () => {
                 expect((module as any).setHealth).toHaveBeenLastCalledWith('ok');
             });
 
+            describe('hardware decoder refuses the caps, bus blames the source (#867)', () => {
+                const NOTE = decoderCapsRefusedNote('v4l2h264dec');
+                const REFUSAL = {
+                    message: 'Internal data stream error.',
+                    element: 'unixfdsrc0',
+                    debug: '../libs/gst/base/gstbasesrc.c(3187): gst_base_src_loop (): streaming stopped, reason not-negotiated (-4)',
+                };
+
+                afterEach(() => {
+                    vi.useRealTimers();
+                });
+
+                it('names the cause, keeps the hardware rung and lets the replay run', () => {
+                    const module = makeModule();
+                    (module as any).detectedCodec = 'h264';
+                    expect(build(module).pipeline).toContain('v4l2h264dec');
+                    const restart = vi
+                        .spyOn(module as any, 'restartPipeline')
+                        .mockResolvedValue(undefined);
+                    errorHandlerFor(module)(REFUSAL);
+
+                    expect((module as any).setHealth).toHaveBeenLastCalledWith('error', NOTE);
+                    expect([...VideoPlayerModule.getDemotedDecoders()]).toEqual([]);
+                    expect(restart).not.toHaveBeenCalled();
+                    expect(build(module).pipeline).toContain('h264parse ! v4l2h264dec');
+                });
+
+                it('logs loudly once, quietly on each replay', () => {
+                    const module = makeModule();
+                    (module as any).detectedCodec = 'h264';
+                    build(module);
+                    const onError = errorHandlerFor(module);
+                    onError(REFUSAL);
+                    onError(REFUSAL);
+                    onError(REFUSAL);
+                    expect((module as any).log.warn).toHaveBeenCalledTimes(1);
+                    expect((module as any).log.warn).toHaveBeenCalledWith(
+                        expect.objectContaining({ decoder: 'v4l2h264dec', element: 'unixfdsrc0' }),
+                        NOTE,
+                    );
+                    expect((module as any).log.debug).toHaveBeenCalledTimes(2);
+                });
+
+                it('holds the note over a replay’s PLAYING edge and clears it after a clean run', () => {
+                    vi.useFakeTimers();
+                    const module = makeModule();
+                    (module as any).detectedCodec = 'h264';
+                    build(module);
+                    errorHandlerFor(module)(REFUSAL);
+                    (module as any).health = 'error';
+                    (module as any).error = NOTE;
+
+                    (module as any).onPipelinePlaying();
+                    expect((module as any).setHealth).toHaveBeenLastCalledWith('error', NOTE);
+
+                    vi.advanceTimersByTime(CAPS_REFUSED_CLEAR_MS);
+                    expect((module as any).setHealth).toHaveBeenLastCalledWith('ok');
+                    // Latch gone: the next PLAYING edge leaves health alone.
+                    (module as any).setHealth.mockClear();
+                    (module as any).onPipelinePlaying();
+                    expect((module as any).setHealth).not.toHaveBeenCalled();
+                });
+
+                it('a not-negotiated on the software rung keeps today’s message', () => {
+                    const module = makeModule();
+                    VideoPlayerModule.setDecoderAvailability({ ...all, v4l2h264dec: false });
+                    (module as any).detectedCodec = 'h264';
+                    expect(build(module).pipeline).toContain('avdec_h264');
+                    errorHandlerFor(module)(REFUSAL);
+                    expect((module as any).setHealth).not.toHaveBeenCalledWith(
+                        'error',
+                        expect.anything(),
+                    );
+                    expect((module as any).log.warn).not.toHaveBeenCalled();
+                });
+
+                it('an unrelated pipeline error drops the latch: the next PLAYING leaves that error (#869 review)', () => {
+                    const module = makeModule();
+                    (module as any).detectedCodec = 'h264';
+                    build(module);
+                    const onError = errorHandlerFor(module);
+                    onError(REFUSAL);
+                    onError({
+                        message: 'Output window was closed',
+                        element: 'waylandsink0',
+                        debug: 'gstwaylandsink.c(1234): window closed',
+                    });
+                    (module as any).setHealth.mockClear();
+                    (module as any).onPipelinePlaying();
+                    expect((module as any).setHealth).not.toHaveBeenCalledWith('error', NOTE);
+                    expect((module as any).capsRefusal.active).toBeUndefined();
+                    // A refusal again latches again.
+                    onError(REFUSAL);
+                    (module as any).onPipelinePlaying();
+                    expect((module as any).setHealth).toHaveBeenLastCalledWith('error', NOTE);
+                });
+
+                it('stop drops the latch', () => {
+                    const module = makeModule();
+                    (module as any).detectedCodec = 'h264';
+                    build(module);
+                    errorHandlerFor(module)(REFUSAL);
+                    (module as any).capsRefusal.reset();
+                    (module as any).setHealth.mockClear();
+                    (module as any).onPipelinePlaying();
+                    expect((module as any).setHealth).not.toHaveBeenCalled();
+                });
+            });
+
             it('walks the whole ladder down to decodebin3 across repeated failures', () => {
                 const module = makeModule();
                 (module as any).detectedCodec = 'h264';
@@ -2417,6 +2532,116 @@ describe('VideoPlayerModule helpers', () => {
                 source: '—',
                 state: 'no source',
             });
+        });
+    });
+
+    describe('display status', () => {
+        function makeModule() {
+            VideoPlayerModule.setSinkAvailability({ wayland: false, kms: false });
+            const module = new VideoPlayerModule();
+            (module as any).services = {
+                instanceId: 'video-player-1',
+                mediaRouter: { getModuleBusSource: vi.fn(() => undefined) },
+            };
+            const setStatusData = vi.fn();
+            (module as any).setStatusData = setStatusData;
+            vi.spyOn(module as any, 'restartPipeline').mockResolvedValue(undefined);
+            const display = () =>
+                setStatusData.mock.calls.filter((c) => c[0] === 'display').at(-1)?.[1];
+            return { module, setStatusData, display };
+        }
+
+        it('adds the video size once the probe reports the SPS', () => {
+            const { module, display } = makeModule();
+            (module as any).onPluginEvent('tsprobe:videoinfo', { pid: 256, codec: 'h264' });
+            expect(display()).toBeUndefined(); // codec-only line: nothing to show
+            (module as any).onPluginEvent('tsprobe:videoinfo', {
+                pid: 256,
+                codec: 'h264',
+                width: 1920,
+                height: 1080,
+            });
+            expect(display()).toMatchObject({ video: '1920x1080 (16:9)' });
+        });
+
+        it('does not republish for a repeated size', () => {
+            const { module, setStatusData } = makeModule();
+            const info = { pid: 256, codec: 'h264', width: 1280, height: 720 };
+            (module as any).onPluginEvent('tsprobe:videoinfo', info);
+            (module as any).onPluginEvent('tsprobe:videoinfo', info);
+            expect(setStatusData.mock.calls.filter((c) => c[0] === 'display')).toHaveLength(1);
+        });
+
+        it('drops the video rows when the fallback card is built', () => {
+            const { module, display } = makeModule();
+            (module as any).onPluginEvent('tsprobe:videoinfo', {
+                pid: 256,
+                codec: 'h264',
+                width: 1920,
+                height: 1080,
+            });
+            module.buildPipeline({});
+            expect(display()).not.toHaveProperty('video');
+            expect(display()).not.toHaveProperty('fit');
+        });
+
+        it('on the compositor path with Display unset: the mode, scaling and EDID of the screen it renders on (#865 review)', () => {
+            const { module, display } = makeModule();
+            VideoPlayerModule.setSinkAvailability({ wayland: true, kms: true });
+            const prevRuntime = process.env.XDG_RUNTIME_DIR;
+            const tmpRuntime = fs.mkdtempSync(`${os.tmpdir()}/mr-wl-test-`);
+            fs.writeFileSync(`${tmpRuntime}/wayland-1`, '');
+            process.env.XDG_RUNTIME_DIR = tmpRuntime;
+            const modeMock = resolveConnectorMode as unknown as ReturnType<typeof vi.fn>;
+            const edidMock = connectorHasEdid as unknown as ReturnType<typeof vi.fn>;
+            const prevMode = modeMock.getMockImplementation()!;
+            const prevEdid = edidMock.getMockImplementation()!;
+            // A name no weston.ini on the test box carries: the kernel's mode stands.
+            (firstConnectedDisplay as unknown as ReturnType<typeof vi.fn>).mockReturnValue(
+                'HDMI-A-3',
+            );
+            modeMock.mockImplementation((name: string) =>
+                name === 'HDMI-A-3' ? { width: 1024, height: 768 } : undefined,
+            );
+            edidMock.mockImplementation((name: string) =>
+                name === 'HDMI-A-3' ? false : undefined,
+            );
+            try {
+                (module as any).onPluginEvent('tsprobe:videoinfo', {
+                    pid: 256,
+                    codec: 'h264',
+                    width: 1920,
+                    height: 1080,
+                });
+                expect(display()).toMatchObject({
+                    renderer: 'waylandsink',
+                    status: 'compositor',
+                    mode: '1024x768 (4:3) — no EDID from the screen; check the cable',
+                    video: '1920x1080 (16:9)',
+                    fit: 'scaled to fit 1024x576, black bars top and bottom',
+                });
+            } finally {
+                modeMock.mockImplementation(prevMode);
+                edidMock.mockImplementation(prevEdid);
+                fs.rmSync(tmpRuntime, { recursive: true, force: true });
+                if (prevRuntime !== undefined) process.env.XDG_RUNTIME_DIR = prevRuntime;
+                else delete process.env.XDG_RUNTIME_DIR;
+            }
+        });
+
+        it('an external stop forgets the video size: the next source reports its own (#865 review)', async () => {
+            const { module, display } = makeModule();
+            (module as any).onPluginEvent('tsprobe:videoinfo', {
+                pid: 256,
+                codec: 'h264',
+                width: 1920,
+                height: 1080,
+            });
+            expect(display()).toMatchObject({ video: '1920x1080 (16:9)' });
+            await module.onStop();
+            expect((module as any).videoSize).toBeUndefined();
+            (module as any).updateStatusData();
+            expect(display()).not.toHaveProperty('video');
         });
     });
 

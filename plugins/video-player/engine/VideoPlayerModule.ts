@@ -1,4 +1,5 @@
 import {
+    connectorHasEdid,
     GstPluginBase,
     QUEUE_OVERRUN_EVENT,
     listDrmConnectors,
@@ -49,9 +50,12 @@ import {
     activeDisplayName,
     describeRenderPath,
     resolveFallbackSurface,
+    resolveOutputSurface,
     resolveRenderTarget,
     type SinkAvailability,
 } from './helpers/renderTarget.js';
+import { describeDisplayFit } from './helpers/displayFit.js';
+import type { SurfaceSize } from './helpers/pipelines.js';
 import {
     planFallbackPipeline,
     planLivePipeline,
@@ -70,6 +74,7 @@ import { cogNeedingRestack } from './helpers/cogRestack.js';
 import { resolveOutputRefreshHz } from './helpers/outputRefresh.js';
 import { pollResumeSignal } from './helpers/busResume.js';
 import { classifyDecoderFailure, planCodecReport } from './helpers/decoderRuntime.js';
+import { CapsRefusalLatch, decoderCapsRefusedNote } from './helpers/capsRefusal.js';
 import {
     describeRenderLag,
     RENDER_CHAIN_TREND_MS_PER_MIN,
@@ -87,9 +92,11 @@ export type { SinkAvailability };
  * message's own source element INSTANCE (`v4l2slh265dec0`, `h265parse0`,
  * `waylandsink0`), forwarded verbatim by gst-pipeline-runner.py → GstRunner →
  * GstChildProcess; it is what makes decoder demotion attributable. Absent on
- * synthesised errors (spawn failure, max restarts, PLAYING watchdog).
+ * synthesised errors (spawn failure, max restarts, PLAYING watchdog). `debug`
+ * is the bus error's GStreamer debug text — how a caps refusal that the bus
+ * blames on the source is told apart (`caps-refused`, #867).
  */
-type RunnerErrorEvent = { kind?: string; message?: string; element?: string };
+type RunnerErrorEvent = { kind?: string; message?: string; element?: string; debug?: string };
 
 /**
  * Video Player plugin.
@@ -234,6 +241,12 @@ export class VideoPlayerModule extends GstPluginBase {
      * EXTERNAL stop clears it — see clearDecoderState.
      */
     private detectedCodec?: string;
+    /**
+     * Coded size of the live video, from the probe's SPS report — feeds the
+     * `display` status's video / scaling rows. Cleared on the fallback card and
+     * at an external stop, so the panel never describes a picture not on screen.
+     */
+    private videoSize?: SurfaceSize;
     /** Decoder rung the CURRENT live pipeline was built with; undefined while
      *  the fallback card is up (an error there must never demote a decoder). */
     private liveDecoder?: DecoderSelection;
@@ -246,6 +259,9 @@ export class VideoPlayerModule extends GstPluginBase {
      * `armDemotionRetry`.
      */
     private demotionRetryTimer: NodeJS.Timeout | null = null;
+
+    /** Holds the "hardware decoder refused the stream" error across replays. */
+    private readonly capsRefusal = new CapsRefusalLatch();
 
     /**
      * Latched while the runner's renderWatch reports the pipeline lagging
@@ -522,6 +538,8 @@ export class VideoPlayerModule extends GstPluginBase {
             }
             this.clearRenderLagState();
         } else if (channel === 'tsprobe:videoinfo') {
+            const info = payload as { width?: number | null; height?: number | null } | null;
+            this.noteVideoSize(info?.width, info?.height);
             // The probe emits an early codec-only line as soon as the PMT
             // parses (well before the SPS), so the upgrade off decodebin3
             // happens within a second of the pipeline playing, and re-emits on
@@ -573,6 +591,7 @@ export class VideoPlayerModule extends GstPluginBase {
         // already being rebuilt. The next live build re-arms it from the
         // demotion's own timestamp, so nothing is lost by dropping it here.
         this.clearDemotionRetry();
+        this.capsRefusal.reset();
         // A rebuilt pipeline gets a fresh runner-side monitor that re-measures
         // from scratch — a stale lag latch must not suppress or fake events.
         // Clear the warning the latch owns too: the fresh monitor starts
@@ -720,11 +739,14 @@ export class VideoPlayerModule extends GstPluginBase {
         const action = classifyDecoderFailure({
             errorKind: data?.kind,
             element: data?.element,
+            debug: data?.debug,
             liveDecoder: this.liveDecoder,
             restartInProgress: this.pipelineRestartInProgress,
             detectedCodec: this.detectedCodec,
             liveDecoderCodec: this.liveDecoderCodec,
         });
+        // Any other error is the latest: the next PLAYING must not put the caps note back over it.
+        if (action.kind !== 'caps-refused') this.capsRefusal.reset();
         if (action.kind === 'ignore') return;
         if (action.kind === 'codec-changed') {
             this.log.info(
@@ -751,6 +773,22 @@ export class VideoPlayerModule extends GstPluginBase {
                     ? `Pipeline error from ${action.element} — not the decoder, keeping ${this.liveDecoder?.id}`
                     : `Pipeline error with no source element — keeping ${this.liveDecoder?.id}`,
             );
+            return;
+        }
+        if (action.kind === 'caps-refused') {
+            // Same replay as rebuild-same (no demotion: software decode drops
+            // frames on a Pi 4), but with the cause named. Overrides the base
+            // class's generic "Internal data stream error." set just before.
+            const note = decoderCapsRefusedNote(action.failed.id);
+            const fields = {
+                element: action.element,
+                decoder: action.failed.id,
+                err: data?.message,
+                debug: data?.debug,
+            };
+            if (this.capsRefusal.refused(note)) this.log.warn(fields, note);
+            else this.log.debug(fields, 'Hardware decoder refused the stream format again');
+            this.setHealth('error', note);
             return;
         }
         VideoPlayerModule.demotions.demote(action.failed.id, Date.now());
@@ -876,6 +914,17 @@ export class VideoPlayerModule extends GstPluginBase {
      * observations are still required, they just start one tick earlier.
      */
     protected onPipelinePlaying(): void {
+        // A replay after a caps refusal: keep the cause on the card instead of
+        // the PLAYING edge's "ok" until a run stays clean (see capsRefusal.ts).
+        const refused = this.capsRefusal.playing(() => {
+            if (this.health !== 'error' || this.error !== refused) return;
+            this.log.info(
+                { decoder: this.liveDecoder?.id },
+                'Hardware decoder accepts the stream again',
+            );
+            this.setHealth('ok');
+        });
+        if (refused) this.setHealth('error', refused);
         if (!this.busStallDetected || !this.resumeTapActive) return;
         void this.readBusSinkBytes(RESUME_SINK_NAME)
             .then((bytes) => {
@@ -965,6 +1014,8 @@ export class VideoPlayerModule extends GstPluginBase {
         this.detectedCodec = undefined;
         this.liveDecoder = undefined;
         this.liveDecoderCodec = undefined;
+        // The next source may differ: its size comes from its own probe report.
+        this.videoSize = undefined;
     }
 
     /**
@@ -1203,6 +1254,10 @@ export class VideoPlayerModule extends GstPluginBase {
         const udpSource = this.videoSource();
         const sourceSilent = !!udpSource && this.busStallDetected;
         const useFallback = !udpSource || sourceSilent;
+        // Refresh the screen mode on every build (a compositor restart may
+        // have changed it); the fallback card has no video to describe.
+        if (useFallback) this.videoSize = undefined;
+        this.updateStatusData();
 
         this.setHealth(
             ...resolveBuildHealth({
@@ -1299,9 +1354,26 @@ export class VideoPlayerModule extends GstPluginBase {
             source: udpSource ? `bus ${udpSource.port}` : '—',
             state: udpSource ? 'connected' : 'no source',
         });
-        this.setStatusData(
-            'display',
-            describeRenderPath((this.config.display as string) ?? '', VideoPlayerModule.sinks),
-        );
+        const requested = (this.config.display as string) ?? '';
+        const display = describeRenderPath(requested, VideoPlayerModule.sinks);
+        // The connector rendered on, as the build picks it: with Display unset, waylandsink's
+        // target is the socket name. autovideosink names no screen.
+        const connector = display.renderer === 'autovideosink' ? '' : activeDisplayName(requested);
+        const screen = resolveOutputSurface(connector, display.renderer === 'waylandsink');
+        this.setStatusData('display', {
+            ...display,
+            ...describeDisplayFit(screen, this.videoSize, connectorHasEdid(connector)),
+        });
+    }
+
+    /** Record the probe's SPS size; the early codec-only report carries none. */
+    private noteVideoSize(
+        width: number | null | undefined,
+        height: number | null | undefined,
+    ): void {
+        if (!width || !height || width <= 0 || height <= 0) return;
+        if (this.videoSize?.width === width && this.videoSize?.height === height) return;
+        this.videoSize = { width, height };
+        this.updateStatusData();
     }
 }

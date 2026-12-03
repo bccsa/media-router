@@ -1,15 +1,6 @@
 <script setup lang="ts">
 import * as wire from '@media-router/shared-types/browser';
-import {
-    computed,
-    inject,
-    ref,
-    watch,
-    nextTick,
-    onMounted,
-    onUnmounted,
-    type Ref,
-} from 'vue';
+import { computed, inject, ref, type Ref } from 'vue';
 import { Handle, Position } from '@vue-flow/core';
 import type { ModuleState } from '@/stores/engines';
 import { useEngineStore } from '@/stores/engines';
@@ -26,6 +17,7 @@ import { getFaceComponent } from '@/composables/usePluginFaceComponent';
 import { patch } from '@/composables/usePatch';
 import { useResizableCard } from '@/composables/useResizableCard';
 import { useLongPress } from '@/composables/useLongPress';
+import { useHandleRows } from '@/composables/useHandleRows';
 import { upstreamPorts } from '@/utils/upstreamLabels';
 import { codecChip, compactPortLabel } from '@/utils/portDisplay';
 
@@ -71,40 +63,15 @@ const allStatusSections = computed(() => {
 const moduleBadges = computed(() => props.data.badges ?? []);
 const faceWidgets = computed(() => props.data.faceWidgets ?? []);
 
-// --- Port handle alignment ---
-// The connection dots are absolutely positioned, so their vertical offset must
-// track the port-label rows — which shift DOWN when a stats badge (or a face
-// widget) is shown above them. A fixed offset made the top dot ride up next to
-// the badge, looking like it belonged to it. Instead we measure the port-row
-// container's layout offset (offsetTop is layout-based, so it ignores the
-// canvas zoom transform) and drop each dot at its row centre, re-measuring
-// whenever the card body reflows. The fallback (30) keeps the first paint on
-// the old baseline (30 + 14 = the previous 44px), so there's no flicker.
-const portsEl = ref<HTMLElement | null>(null);
-const portsOffsetTop = ref(30);
-const ROW_STEP = 24; // h-5 row (20px) + space-y-1 gap (4px)
-const ROW_CENTER = 14; // container py-1 (4px) + half row height (10px)
-const handleTop = (i: number): string =>
-    `${portsOffsetTop.value + ROW_CENTER + i * ROW_STEP}px`;
-
-function measurePorts(): void {
-    if (portsEl.value) portsOffsetTop.value = portsEl.value.offsetTop;
-}
-
-let resizeObs: ResizeObserver | null = null;
-onMounted(() => {
-    measurePorts();
-    const parent = portsEl.value?.offsetParent;
-    if (parent && typeof ResizeObserver !== 'undefined') {
-        resizeObs = new ResizeObserver(() => measurePorts());
-        resizeObs.observe(parent);
-    }
-});
-onUnmounted(() => resizeObs?.disconnect());
-// Badges / face widgets arrive via runtime state pushes — re-measure on change.
-watch([moduleBadges, faceWidgets, () => props.data.ports], () => nextTick(measurePorts), {
-    deep: true,
-});
+// --- Port handle alignment: the dots follow the port rows (useHandleRows).
+const { portsEl, handleTop } = useHandleRows(
+    [moduleBadges, faceWidgets, () => props.data.ports],
+    () =>
+        (props.data.ports ?? [])
+            .filter((p) => (p.maxConnections ?? -1) !== 0)
+            .map((p) => p.id)
+            .join(','),
+);
 
 // Plugin-provided face component: if the plugin ships a `ui/NodeFace.vue`,
 // it's rendered in the body of the card. Declarative widgets (`faceWidgets`)
@@ -502,7 +469,11 @@ function handleBackground(port: { streamType: string; acceptsAnyTs?: boolean }):
              columns + truncate). Full detail lives in the stats modal. -->
         <div ref="portsEl" class="px-3 py-1 flex justify-between gap-2">
             <div class="space-y-1 min-w-0">
-                <div v-for="port in inputPorts" :key="port.id" class="h-5 flex items-center min-w-0">
+                <div
+                    v-for="port in inputPorts"
+                    :key="port.id"
+                    class="h-5 flex items-center min-w-0"
+                >
                     <span
                         v-if="(port.maxConnections ?? -1) === -1"
                         class="text-[8px] opacity-40 mr-0.5 shrink-0"
@@ -548,8 +519,8 @@ function handleBackground(port: { streamType: string; acceptsAnyTs?: boolean }):
                         v-if="port.stale"
                         class="hidden group-hover/tb:block absolute right-0 top-full mt-1 p-2 rounded-md shadow-lg text-[10px] leading-relaxed pointer-events-none bg-card border border-border text-foreground w-56 z-50 whitespace-normal text-left"
                     >
-                        {{ port.label }} — gone from the source; the port is kept while
-                        something is wired to it.
+                        {{ port.label }} — gone from the source; the port is kept while something is
+                        wired to it.
                     </div>
                     <span
                         v-if="codecChip(port)"

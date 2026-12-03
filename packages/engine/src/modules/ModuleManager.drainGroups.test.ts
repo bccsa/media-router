@@ -1,8 +1,15 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { ModuleManager, DRAIN_GROUP_REFRESH_MS, DRAIN_SOON_MS } from './ModuleManager.js';
 import { PluginLoader } from '../plugins/PluginLoader.js';
-import type { PluginModule } from '../plugins/PluginModule.js';
+import { GstPluginBase } from '../plugins/GstPluginBase.js';
+import type { PipelineDescription, PluginModule } from '../plugins/PluginModule.js';
+import type { DrainGroupView } from '../plugins/drainGroups.js';
 import type { MediaRouter } from '../routing/MediaRouter.js';
+import type { PipeWireManager } from '../audio/PipeWireManager.js';
+import type { ProcessManager } from '../child-process/ProcessManager.js';
+import type { DeviceProviderRegistry } from '../system/DeviceProviderRegistry.js';
+
+const ALONE = -3_600_000_000_000;
 
 // The engine's half of the A/V groups (B-179; B-177 G4-3): the running drain members, their
 // published targets, P = the max to each, refreshed every 2 s from the first start until destroyAll.
@@ -48,6 +55,52 @@ function rig() {
 afterEach(() => vi.useRealTimers());
 
 describe('ModuleManager: the A/V groups', () => {
+    it('an output whose followsVideo() is false keeps its own target: alone, told so (B-261)', async () => {
+        const { manager, vp, dec } = rig();
+        (dec.plugin as any).followsVideo = () => false;
+        // A player's own answer is not asked: it anchors.
+        (vp.plugin as any).followsVideo = () => false;
+        await manager.startModule('vp');
+        await manager.startModule('dec');
+        manager.refreshDrainGroups();
+        expect(dec.apply).toHaveBeenLastCalledWith(-3_600_000_000_000, { own: true });
+        expect(vp.apply).toHaveBeenLastCalledWith(-3_600_000_000_000, {});
+        (dec.plugin as any).followsVideo = () => true;
+        manager.refreshDrainGroups();
+        expect(dec.apply).toHaveBeenLastCalledWith(-110_000_000, { with: ['VP'] });
+        await manager.destroyAll();
+    });
+
+    it('a start-all (destroyAll, the same ids made again) or a delete and re-create tells an own output again (#874 review)', async () => {
+        const { manager, dec } = rig();
+        (dec.plugin as any).followsVideo = () => false;
+        await manager.startModule('vp');
+        await manager.startModule('dec');
+        manager.refreshDrainGroups();
+        expect(dec.apply).toHaveBeenLastCalledWith(ALONE, { own: true });
+        // The lifecycle's start-all: destroyAll, then createModule with the same ids.
+        await manager.destroyAll();
+        const vp2 = output(-520, true);
+        const dec2 = output(-110, false);
+        (dec2.plugin as any).followsVideo = () => false;
+        manager.createModule('vp', 'video-player', {}, vp2.plugin);
+        manager.createModule('dec', 'audio-decoder', {}, dec2.plugin);
+        await manager.startModule('vp');
+        await manager.startModule('dec');
+        manager.refreshDrainGroups();
+        expect(dec2.apply).toHaveBeenCalledWith(ALONE, { own: true });
+        expect(vp2.apply).toHaveBeenCalledWith(ALONE, {});
+        // A delete and re-create of the one module, with no refresh between.
+        await manager.deleteModule('dec');
+        const dec3 = output(-110, false);
+        (dec3.plugin as any).followsVideo = () => false;
+        manager.createModule('dec', 'audio-decoder', {}, dec3.plugin);
+        await manager.startModule('dec');
+        manager.refreshDrainGroups();
+        expect(dec3.apply).toHaveBeenCalledWith(ALONE, { own: true });
+        await manager.destroyAll();
+    });
+
     it("P = the max of the running members' published targets, to each, with the others named", async () => {
         const { manager, vp, dec } = rig();
         await manager.startModule('vp');
@@ -122,6 +175,85 @@ describe('ModuleManager: a first published target refreshes the groups at once (
         expect(vp.apply).toHaveBeenCalledTimes(1);
         expect(vp.apply).toHaveBeenLastCalledWith(-110_000_000, { with: ['DEC'] });
         expect(DRAIN_SOON_MS).toBeLessThan(DRAIN_GROUP_REFRESH_MS);
+        await manager.destroyAll();
+    });
+});
+
+/** A device output on the real GstPluginBase: its own followsVideo() and live Follow Video. */
+class FollowingOutput extends GstPluginBase {
+    protected liveUpdatableParams = ['followVideo'];
+    readonly applied: Array<[number, DrainGroupView | undefined]> = [];
+    constructor(
+        private readonly publishedMs: number,
+        private readonly anchor: boolean,
+    ) {
+        super();
+    }
+    buildPipeline(): PipelineDescription | null {
+        return null;
+    }
+    async onStart(): Promise<void> {}
+    async onStop(): Promise<void> {}
+    drainElementNames(): string[] {
+        return ['outasrc'];
+    }
+    isLatencyGroupAnchor(): boolean {
+        return this.anchor;
+    }
+    getTimingSummary() {
+        return { drain: { publishedMs: this.publishedMs } } as any;
+    }
+    async applyLatencyGroupTarget(ns: number, view?: DrainGroupView): Promise<void> {
+        this.applied.push([ns, view]);
+    }
+    async onLiveConfigUpdate(changes: Record<string, unknown>): Promise<void> {
+        this.applyFollowVideoLiveUpdate(changes);
+    }
+}
+
+describe('ModuleManager: a live Follow Video change regroups after the 50 ms coalescing (#874 review)', () => {
+    it('applyConfigUpdate({ followVideo }) off: alone and told own within DRAIN_SOON_MS; on: grouped again', async () => {
+        vi.useFakeTimers();
+        const router = {
+            getConnections: () => [
+                { sourceModuleId: 'gate', sinkModuleId: 'vp', streamType: 'muxed/mpegts' },
+                { sourceModuleId: 'gate', sinkModuleId: 'dec', streamType: 'muxed/mpegts' },
+            ],
+            moduleName: (id: string) => id.toUpperCase(),
+            releaseAllBusChannelsFor: () => undefined,
+        } as unknown as MediaRouter;
+        // Services need all four, so the plugin gets drainChanged.
+        const manager = new ModuleManager(
+            new PluginLoader('/nonexistent'),
+            {} as PipeWireManager,
+            router,
+            {} as ProcessManager,
+            {} as DeviceProviderRegistry,
+        );
+        const vp = new FollowingOutput(-520, true);
+        const dec = new FollowingOutput(-110, false);
+        manager.createModule('vp', 'video-player', {}, vp);
+        manager.createModule('dec', 'audio-decoder', { followVideo: true }, dec);
+        await manager.startModule('vp');
+        await manager.startModule('dec');
+        manager.refreshDrainGroups();
+        expect(dec.applied.at(-1)).toEqual([-110_000_000, { with: ['VP'] }]);
+        const tick = vi.spyOn((manager as any).drainGroups, 'tick');
+
+        await manager.applyConfigUpdate('dec', { followVideo: false });
+        expect(dec.followsVideo()).toBe(false);
+        expect(manager.get('dec')!.getState().pendingRestart).toBe(false);
+        expect(tick).not.toHaveBeenCalled(); // coalescing: not yet
+        await vi.advanceTimersByTimeAsync(DRAIN_SOON_MS);
+        expect(tick).toHaveBeenCalledTimes(1);
+        expect(dec.applied.at(-1)).toEqual([ALONE, { own: true }]);
+        expect(vp.applied.at(-1)).toEqual([ALONE, {}]);
+
+        await manager.applyConfigUpdate('dec', { followVideo: true });
+        await vi.advanceTimersByTimeAsync(DRAIN_SOON_MS);
+        expect(tick).toHaveBeenCalledTimes(2);
+        expect(dec.applied.at(-1)).toEqual([-110_000_000, { with: ['VP'] }]);
+        expect(vp.applied.at(-1)).toEqual([-110_000_000, { with: ['DEC'] }]);
         await manager.destroyAll();
     });
 });

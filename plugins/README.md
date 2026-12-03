@@ -805,6 +805,8 @@ Your module class extends `GstPluginBase` which handles GStreamer child process 
 onInit(config, services) → onStart() → [running] → onStop() → onDestroy()
 ```
 
+The engine never overlaps these for one instance. A stop or destroy that arrives while `onStart` is still running waits for it, then calls `onStop`, so whatever `onStart` brought up (processes, timers, a bound port) is always released. Keep every wait inside `onStart` bounded: a stop has to wait for it.
+
 When a setting that needs a restart has changed, the next start (Restart, or Disable then Enable)
 runs `onInit` again with the current config before `onStart` (B-191), so a value copied in `onInit`
 (a device name) follows the edit. Allocate nothing in `onInit` that a second call would leak:
@@ -2292,7 +2294,9 @@ the aligners' `input-absent` and `aligner-full` warnings
   (B-240); a Video Player's late frame never raises it, and is counted the
   same way (B-256). The engine groups the
   running outputs of one bus origin (`plugins/drainGroups.ts`: Video Players
-  anchor, audio outputs join, one touching two programmes joins neither) and
+  anchor, audio outputs join, one touching two programmes joins neither, one
+  whose Follow Video is off, `followsVideo()` false, joins none and keeps its
+  own target, B-261) and
   every 2 s calls `applyLatencyGroupTarget(ns)`, which sets `group-target-ns`
   on those elements: P = the largest published target (below 0 too: an
   output fed from a network input plays early), a member below it playing up

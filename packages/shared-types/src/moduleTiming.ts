@@ -133,6 +133,8 @@ export interface DrainSummary {
     groupLinksMs?: number;
     /** Its origins touch two groups: it drains alone (two programmes). */
     neither?: true;
+    /** Its Follow Video is off: its own target, in no A/V group by choice (B-261). */
+    ownTarget?: true;
     /** Video: frames the drain skipped, per minute. */
     drainDropsPerMin?: number;
 }

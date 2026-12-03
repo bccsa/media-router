@@ -68,6 +68,29 @@ describe('MrContextMenu', () => {
         expect(wrapper.emitted('action')![0]).toEqual(['restart']);
     });
 
+    it('closes on a press outside that is cancelled and stopped (the routing canvas does both)', async () => {
+        const wrapper = mount(MrContextMenu, {
+            props: { items, x: 0, y: 0 },
+            global: { stubs: { Teleport: true } },
+            attachTo: document.body,
+        });
+        await new Promise((r) => requestAnimationFrame(() => r(null)));
+        const pane = document.createElement('div');
+        // Vue Flow cancels pointerdown on its pane, so no mousedown follows, and stops it bubbling.
+        pane.addEventListener('pointerdown', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+        });
+        document.body.appendChild(pane);
+        const press = () => new MouseEvent('pointerdown', { bubbles: true, cancelable: true });
+        wrapper.get('button').element.dispatchEvent(press());
+        expect(wrapper.emitted('close')).toBeFalsy();
+        pane.dispatchEvent(press());
+        expect(wrapper.emitted('close')).toHaveLength(1);
+        wrapper.unmount();
+        pane.remove();
+    });
+
     it('emits close after action', async () => {
         const wrapper = mount(MrContextMenu, {
             props: { items, x: 100, y: 100 },
@@ -85,6 +108,18 @@ describe('MrContextMenu', () => {
         });
         await wrapper.find('button').trigger('click');
         expect(wrapper.emitted('action')).toBeFalsy();
+    });
+
+    it('ignores the second click of a double-click that opened it under the pointer', () => {
+        const wrapper = mount(MrContextMenu, {
+            props: { items, x: 100, y: 100 },
+            global: { stubs: { Teleport: true } },
+        });
+        // test-utils' trigger cannot set `detail` (a getter), so dispatch a real event.
+        const second = new MouseEvent('click', { bubbles: true, detail: 2 });
+        wrapper.get('button').element.dispatchEvent(second);
+        expect(wrapper.emitted('action')).toBeFalsy();
+        expect(wrapper.emitted('close')).toBeFalsy();
     });
 
     it('renders danger items', () => {
@@ -191,7 +226,7 @@ describe('MrContextMenu', () => {
             // As a browser does: a box left with changed text fires change.
             el.addEventListener('blur', () => el.dispatchEvent(new Event('change')));
 
-            document.body.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+            document.body.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
 
             expect(events).toEqual(['setting:volume=120', 'close']);
             wrapper.unmount();

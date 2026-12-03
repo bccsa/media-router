@@ -77,7 +77,7 @@ const MIXER = 'mixin';
  *   `device-stalled` (B-166).
  */
 export class AudioOutput302mModule extends GstPluginBase {
-    protected liveUpdatableParams = ['volume', 'audioEnabled'];
+    protected liveUpdatableParams = ['volume', 'audioEnabled', 'followVideo'];
 
     private deviceName = '';
     /** The device's channel count, read before each start: `buildPipeline` cannot wait (B-200). */
@@ -207,6 +207,7 @@ export class AudioOutput302mModule extends GstPluginBase {
 
     async onLiveConfigUpdate(changes: Record<string, unknown>): Promise<void> {
         await this.applyVolumeLiveUpdate(changes);
+        this.applyFollowVideoLiveUpdate(changes);
     }
 
     /** The output ASRC's device term drains the output's built-up latency (WI-P4-18). */

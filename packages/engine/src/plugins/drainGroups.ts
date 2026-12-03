@@ -15,6 +15,9 @@ export interface DrainEdge {
 export interface DrainMemberRef {
     id: string;
     anchor: boolean;
+    /** Follow Video off (B-261): an output that keeps its own target, in no group, where latency
+     *  matters more than lip sync (simultaneous interpretation). */
+    own?: boolean;
 }
 
 /** What a member's timing section says of its group. */
@@ -30,6 +33,8 @@ export interface DrainGroupView {
     /** Its sender timeline's links spread this far (ms), past the rise cap: each link is a group of its
      *  own (fix B). */
     linksMs?: number;
+    /** Its Follow Video is off (B-261): its own target by choice. */
+    own?: true;
 }
 
 export interface DrainGrouping {
@@ -70,8 +75,8 @@ export type DrainOriginKeyOf = (moduleId: string) => string;
 
 /** The groups: Video Players sharing an origin form one (a player whose origins touch two such
  *  groups stays apart, never chaining them); each audio output joins the one group its origins
- *  touch, origins touching none ignored; one touching two joins neither. Origins compare by
- *  `keyOf` (default: the module id). */
+ *  touch, origins touching none ignored; one touching two joins neither; one whose Follow Video is
+ *  off (`own`) joins none (B-261). Origins compare by `keyOf` (default: the module id). */
 export function drainGroups(
     members: readonly DrainMemberRef[],
     edges: readonly DrainEdge[],
@@ -81,7 +86,7 @@ export function drainGroups(
         members.map((m) => [m.id, new Set([...busOrigins(m.id, edges)].map(keyOf))]),
     );
     const built: Array<{ ids: string[]; origins: Set<string> }> = [];
-    const anchors = members.filter((m) => m.anchor && origins.get(m.id)!.size > 0);
+    const anchors = members.filter((m) => m.anchor && !m.own && origins.get(m.id)!.size > 0);
     // Fewest origins first: the programmes; a player of several joins the one group it touches,
     // its other origins left out (no chaining); one touching two stays apart, joined by nothing.
     for (const a of [...anchors].sort(
@@ -94,7 +99,7 @@ export function drainGroups(
     }
     const neither = new Map<string, string[]>();
     for (const m of members) {
-        if (m.anchor) continue;
+        if (m.anchor || m.own) continue;
         const own = origins.get(m.id)!;
         if (!own.size) continue;
         const hit = built.filter((g) => touches(g.origins, own));
@@ -151,12 +156,28 @@ export class DrainGroupLoop {
         return this.grouping;
     }
 
+    /** A module deleted, or every module with no id (destroyAll): what it was told and logged goes,
+     *  so a module made again under the same id is told afresh. A link split stays with its group:
+     *  the next tick ends or keeps it, as at a stop. */
+    forget(id?: string): void {
+        if (id === undefined) {
+            this.key = this.keys = '';
+            this.grouping = { groups: [], neither: new Map() };
+            this.alone.clear();
+            this.logged.clear();
+            this.split.clear();
+            return;
+        }
+        this.alone.delete(id);
+        this.logged.delete(id);
+    }
+
     tick(): void {
         const members = this.host.members();
         const edges = this.host.edges();
         const keyOf = this.host.keyOf ?? ((id: string) => id);
         const key = JSON.stringify([
-            members.map((m) => [m.id, m.anchor]).sort(),
+            members.map((m) => [m.id, m.anchor, !!m.own]).sort(),
             edges.map((e) => [e.sourceModuleId, e.sinkModuleId, e.streamType]).sort(),
         ]);
         // Only the keys that differ from their module id: a Trust ingest on a sender timeline.
@@ -199,7 +220,7 @@ export class DrainGroupLoop {
         for (const m of members) {
             if (grouped.has(m.id)) continue;
             const linksMs = linksAlone.get(m.id);
-            const told = `${linksMs ?? ''}`;
+            const told = `${linksMs ?? ''}${m.own ? ' own' : ''}`;
             if (this.alone.get(m.id) === told) continue;
             this.alone.set(m.id, told);
             const two = this.grouping.neither.get(m.id);
@@ -216,6 +237,7 @@ export class DrainGroupLoop {
             }
             const view: DrainGroupView = names ? { neither: names } : {};
             if (linksMs !== undefined) view.linksMs = linksMs;
+            if (m.own) view.own = true;
             m.apply(DRAIN_GROUP_ALONE_NS, view);
         }
         for (const id of [...this.alone.keys()]) if (!byId.has(id)) this.alone.delete(id);
@@ -236,6 +258,8 @@ export class DrainGroupLoop {
         const groups: Array<{ ids: string[]; linksMs?: number }> = [];
         const linksAlone = new Map<string, number>();
         const split = new Set<string>();
+        // Each group's spread where every member has a reading: what an ended split's log says.
+        const spreads = new Map<string, number>();
         for (const ids of this.grouping.groups) {
             const live = ids.map((id) => byId.get(id)).filter((m): m is DrainMember => !!m);
             const own = live.flatMap((m) => {
@@ -244,6 +268,7 @@ export class DrainGroupLoop {
             });
             const spread = own.length ? Math.max(...own) - Math.min(...own) : 0;
             const sig = [...ids].sort().join(' ');
+            if (own.length === live.length) spreads.set(sig, spread);
             const keyed = live.some((m) =>
                 [...busOrigins(m.id, edges)].some((o) => keyOf(o) !== o),
             );
@@ -275,19 +300,50 @@ export class DrainGroupLoop {
             for (const m of lone) linksAlone.set(m.id, linksMs);
         }
         for (const sig of split) if (!this.split.has(sig)) this.logLinks(sig, byId, true);
-        for (const sig of this.split) if (!split.has(sig)) this.logLinks(sig, byId, false);
+        // Ended: unless its members are split again in another group (their new split logs).
+        const touch = (a: string, b: string) =>
+            a.split(' ').some((id) => b.split(' ').includes(id));
+        for (const sig of this.split)
+            if (!split.has(sig) && ![...split].some((s) => touch(s, sig)))
+                this.logLinks(sig, byId, false, spreads);
         this.split = split;
         return { groups, linksAlone };
     }
 
-    private logLinks(sig: string, byId: Map<string, DrainMember>, apart: boolean): void {
-        const names = sig.split(' ').map((id) => byId.get(id)?.name ?? id);
-        this.host.log(
-            apart
-                ? `${names.join(', ')}: each link in sync on its own: one sender's links differ by more than 1 s`
-                : `${names.join(', ')}: in sync across the links again: within 1 s of each other`,
-            { members: sig.split(' ') },
-        );
+    /** A split begun or ended. Ended, the spread of the group its members are in now: back within
+     *  1 s, or still wider with no link a programme of its own (B-261: a Follow Video off); its
+     *  group changed when they are in no group or several. */
+    private logLinks(
+        sig: string,
+        byId: Map<string, DrainMember>,
+        apart: boolean,
+        spreads = new Map<string, number>(),
+    ): void {
+        const ids = sig.split(' ');
+        const names = ids.map((id) => byId.get(id)?.name ?? id).join(', ');
+        if (apart) {
+            this.host.log(
+                `${names}: each link in sync on its own: one sender's links differ by more than 1 s`,
+                { members: ids },
+            );
+            return;
+        }
+        const now = [...spreads].filter(([s]) => s.split(' ').some((id) => ids.includes(id)));
+        // Its members now in two groups or more: no one spread to name.
+        const apartNow =
+            this.grouping.groups.filter((g) => g.some((id) => ids.includes(id))).length > 1;
+        const spreadMs =
+            now.length && !apartNow ? Math.round(Math.max(...now.map(([, v]) => v))) : undefined;
+        const text =
+            spreadMs === undefined
+                ? 'no longer split by link: its group changed'
+                : spreadMs <= DRAIN_RISE_CAP_MS
+                  ? 'in sync across the links again: within 1 s of each other'
+                  : `one group across the links again, ${(spreadMs / 1000).toFixed(1)} s apart: no link carries a programme of its own, a member rises at most 1 s toward the latest`;
+        this.host.log(`${names}: ${text}`, {
+            members: ids,
+            ...(spreadMs !== undefined ? { spreadMs } : {}),
+        });
     }
 
     /** A regroup an origin's key made (a Trust ingest reaching or leaving its sender's timeline):

@@ -25,6 +25,23 @@ Draft: Phase 5 is being built. Lines are added as its parts land.
   after an engine restart, an input behind a transcoder can still start
   resampling at under 1 ppm and keep it.
 
+**Follow Video: an audio output can leave its Video Player's lip sync**
+
+- **New setting, Follow Video** (on by default), on the Audio Output (302M) and
+  the Audio Decoder. Since v104 an output that plays the same source as a
+  Video Player on the box is held in step with it, up to 1 s above its own
+  latency. Switched off, the output keeps its own, lowest latency instead:
+  for simultaneous interpretation and other listening where latency matters
+  more than lip sync with the screen. No restart: the regroup is at once;
+  the output plays down to its own target at 0.5 % (minutes).
+- **The Timing section** of such an output shows "its own target (Follow
+  Video off)" on its Latency target row.
+- **Known:** where one sender reaches the box over two links (SRT and RIST,
+  say) with a Video Player on each, Follow Video off takes the output's link
+  out of the per-link split of that sender's group, so the Video Player on
+  that link may run up to 1 s later. A station with one ingest is not
+  affected.
+
 **SRT Output, RIST Output and MPEG-TS IP Output put house time on the wire**
 
 - **The PTS these outputs send are now TAI** (international atomic time), the

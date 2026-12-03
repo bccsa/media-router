@@ -28,6 +28,7 @@ vi.mock('@/stores/socket', () => ({
 }));
 
 import { useContextMenu } from './useContextMenu';
+import { noTagHooks, onePageMenu } from '@/testing/onePage';
 
 function makeEngine(): EngineState {
     const mod = (id: string, enabled = true) => ({
@@ -50,10 +51,14 @@ function setup(selected: string[] = [], focusedIds: string[] = []) {
     const engine = computed(() => makeEngine());
     const focused = computed(() => new Set(focusedIds));
     const requestDelete = vi.fn();
-    const menu = useContextMenu(() => 'eng-1', engine, focused, {
-        selectedIds: () => selected,
-        requestDelete,
-    });
+    const menu = useContextMenu(
+        () => 'eng-1',
+        engine,
+        focused,
+        { selectedIds: () => selected, requestDelete },
+        onePageMenu(),
+        noTagHooks(),
+    );
     return { menu, requestDelete };
 }
 
@@ -296,7 +301,7 @@ describe('useContextMenu inline slider: a change is written once (B-108)', () =>
         }
         // As a browser does: a box left with changed text fires change.
         el.addEventListener('blur', () => el.dispatchEvent(new Event('change')));
-        document.body.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+        document.body.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
         vi.advanceTimersByTime(1000);
 
         expect(menu.contextMenu.value).toBeNull();

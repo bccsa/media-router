@@ -26,6 +26,13 @@ export class ModuleInstance extends EventEmitter {
     private _running = false;
     private _pendingRestart = false;
     private _initialized = false;
+    /** Set by destroy(): a destroyed instance is out of the module map — never start it again. */
+    private destroyed = false;
+    /**
+     * Tail of this instance's start/stop/destroy queue — see `serialize`.
+     * Never rejects, so a failed step doesn't block the next one.
+     */
+    private transitions: Promise<void> = Promise.resolve();
     private services: ModuleServices | null = null;
     /** Awaited before each start: PluginLoader.settle, which re-runs a timed-out initManifest (B-102). */
     private readonly beforeStart: () => Promise<void>;
@@ -115,9 +122,28 @@ export class ModuleInstance extends EventEmitter {
         };
     }
 
+    /**
+     * Start/stop/destroy run one at a time, in call order: a stop mid-start stops what it
+     * started (#821). A queued step waits out the current one: settle (up to 30 s gst-inspect,
+     * cold registry), a pending re-onInit, PipeWire and pactl waits, the Wayland wait.
+     */
+    private serialize(step: () => Promise<void>): Promise<void> {
+        const run = this.transitions.then(step);
+        this.transitions = run.catch(() => undefined);
+        return run;
+    }
+
     /** Initialise and start the module. */
     async start(): Promise<void> {
+        return this.serialize(() => this.doStart());
+    }
+
+    private async doStart(): Promise<void> {
         if (this._running) return;
+        if (this.destroyed) {
+            log.debug({ instanceId: this.instanceId }, 'Start after destroy ignored');
+            return;
+        }
         let pending = false;
         try {
             await this.beforeStart();
@@ -166,15 +192,15 @@ export class ModuleInstance extends EventEmitter {
     }
 
     /**
-     * Stop the module.
-     *
-     * `onStop` only runs for a module that actually started, but resource
-     * release runs unconditionally: a module can own live processes while
-     * `_running` is false (a start that threw part-way, or a plugin that
-     * spawned before its own guard flipped), and skipping the release there
-     * left those processes orphaned past every subsequent stop.
+     * Stop the module after any in-flight start. `onStop` only if it started; resources are
+     * released regardless, since a part-way start can own processes while `_running` is false.
      */
     async stop(): Promise<void> {
+        // After destroy the id may belong to a successor: no sweep (destroy runs its own doStop).
+        return this.serialize(() => (this.destroyed ? Promise.resolve() : this.doStop()));
+    }
+
+    private async doStop(): Promise<void> {
         const wasRunning = this._running;
         if (wasRunning) {
             try {
@@ -224,15 +250,18 @@ export class ModuleInstance extends EventEmitter {
 
     /** Stop and destroy the module (final cleanup). */
     async destroy(): Promise<void> {
-        await this.stop();
-        try {
-            await this.plugin.onDestroy();
-        } catch (err) {
-            log.error({ err, instanceId: this.instanceId }, 'Module destroy failed');
-        }
-        this._initialized = false;
-        this.detachPluginListeners();
-        this.removeAllListeners();
+        this.destroyed = true;
+        return this.serialize(async () => {
+            await this.doStop();
+            try {
+                await this.plugin.onDestroy();
+            } catch (err) {
+                log.error({ err, instanceId: this.instanceId }, 'Module destroy failed');
+            }
+            this._initialized = false;
+            this.detachPluginListeners();
+            this.removeAllListeners();
+        });
     }
 
     /**

@@ -45,6 +45,7 @@ export function drainSummary(
     if (grouped && group!.spreadMs !== undefined) d.groupSpreadMs = group!.spreadMs;
     if (group?.neither?.length) d.neither = true;
     if (group?.linksMs !== undefined) d.groupLinksMs = group.linksMs;
+    if (group?.own) d.ownTarget = true;
     if (video?.drainDropsPerMin !== undefined) d.drainDropsPerMin = video.drainDropsPerMin;
     return d;
 }
@@ -115,8 +116,12 @@ export function latencyTargetText(d: DrainSummary): string {
             off ? `${off} (held 1 s above its own target)` : 'held 1 s above its own target',
         );
     else {
-        // Rising with an earlier member the furthest: that member rises to the group too.
-        if (d.ppm < 0) parts.push(`rising to its group at ${pct} %`);
+        // Rising with an earlier member the furthest: that member rises to the group too. Own
+        // target (Follow Video just off): the rise winds down, toward no group (B-261).
+        if (d.ppm < 0)
+            parts.push(
+                d.ownTarget ? `ending its rise at ${pct} %` : `rising to its group at ${pct} %`,
+            );
         if (off) parts.push(off);
     }
     const links =
@@ -133,6 +138,7 @@ export function latencyTargetText(d: DrainSummary): string {
             `${d.groupUnjudged ? 'grouped with' : 'in sync with'} ${d.groupWith.join(', ')}`,
         );
     if (links && d.groupWith?.length && !d.neither) parts.push(links);
+    if (d.ownTarget) parts.push('its own target (Follow Video off)');
     return parts.join(' · ');
 }
 

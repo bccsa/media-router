@@ -33,6 +33,7 @@ export type {
     TreeOp,
     TreeFrame,
     TreeHello,
+    WriteNote,
     WriteRejection,
     WriteResult,
     TreeRenamed,

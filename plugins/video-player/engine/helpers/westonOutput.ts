@@ -107,15 +107,20 @@ export function parseWestonOutput(iniText: string, outputName: string): WestonOu
 }
 
 /**
- * Size of an explicit `mode=WxH` / `mode=WxH@rr` value. `preferred`, `current`,
- * `off`, a raw modeline, or junk → `undefined` (caller falls back to sysfs).
+ * Size of an explicit `mode=WxH` / `mode=WxH@rr` value, or of a modeline (the device-manager's
+ * form for a screen with no EDID: `<clock> <hdisplay> … <vdisplay> …`, fields 2 and 6).
+ * `preferred`, `current`, `off` or junk → `undefined` (caller falls back to sysfs).
  */
 function parseModeSize(mode: string | undefined): SurfaceSize | undefined {
     if (!mode) return undefined;
-    const m = /^(\d+)x(\d+)(?:@[\d.]+)?$/.exec(mode.trim());
+    const fields = mode.trim().split(/\s+/);
+    const modeline = fields.length >= 9 && fields.slice(0, 9).every((f) => /^\d+(\.\d+)?$/.test(f));
+    const m = modeline
+        ? [fields[1], fields[5]]
+        : /^(\d+)x(\d+)(?:@[\d.]+)?$/.exec(mode.trim())?.slice(1);
     if (!m) return undefined;
-    const width = parseInt(m[1], 10);
-    const height = parseInt(m[2], 10);
+    const width = parseInt(m[0], 10);
+    const height = parseInt(m[1], 10);
     if (!Number.isFinite(width) || !Number.isFinite(height)) return undefined;
     if (width <= 0 || height <= 0) return undefined;
     return { width, height };
@@ -148,7 +153,5 @@ export function resolveWestonSurface(
     }
     const base = parseModeSize(output.mode) ?? resolveConnectorMode(connector);
     if (!base) return undefined;
-    return swapsAxes(output.transform)
-        ? { width: base.height, height: base.width }
-        : base;
+    return swapsAxes(output.transform) ? { width: base.height, height: base.width } : base;
 }

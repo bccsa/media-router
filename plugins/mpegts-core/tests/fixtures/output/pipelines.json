@@ -76,7 +76,10 @@
       "readKlvNames": false,
       "liveCaptureClock": false,
       "decoderThreadType": "auto",
-      "busReports": []
+      "busReports": [],
+      "pipeWireElements": [
+        "sink"
+      ]
     },
     "env": {},
     "runner": null
