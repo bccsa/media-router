@@ -36,10 +36,8 @@ class FixedPortPlugin implements PluginModule {
 
 const settle = () => new Promise((r) => setTimeout(r, 0));
 
-// #821, field 2026-10-07 NG-ON-Return01: a Restart clicked while a connection
-// bounce was restarting ClarioCast found it not running (its start was still
-// probing), deleted it and built a new one. The deleted instance finished its
-// start with nobody holding it, kept the port, and the new one never bound.
+// #821: a Restart mid-start deleted the instance; its start finished orphaned and kept the port,
+// so the new instance never bound.
 describe('ModuleLifecycle — Restart landing mid-start (#821)', () => {
     let lifecycle: ModuleLifecycle;
     let moduleManager: ModuleManager;

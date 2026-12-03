@@ -123,15 +123,9 @@ export class ModuleInstance extends EventEmitter {
     }
 
     /**
-     * Run start/stop/destroy one at a time, in call order. A stop that lands
-     * while a start is still in flight would otherwise see `_running` false,
-     * skip `onStop`, and leave whatever that start brought up afterwards — a
-     * pipeline, timers, a bound port — owned by nobody. Field, 2026-10-07,
-     * NG-ON-Return01 (#821): a Restart clicked while a connection bounce was
-     * restarting ClarioCast deleted the instance mid-start; the orphan kept
-     * 127.0.0.1:2000 and its pipeline, so the new instance could never bind.
-     * Every engine-side wait inside `onStart` is bounded (IPC request,
-     * PipeWire sink wait, stream probes), so a queued stop is delayed, not stuck.
+     * Start/stop/destroy run one at a time, in call order: a stop mid-start stops what it
+     * started (#821). A queued step waits out the current one: settle (up to 30 s gst-inspect,
+     * cold registry), a pending re-onInit, PipeWire and pactl waits, the Wayland wait.
      */
     private serialize(step: () => Promise<void>): Promise<void> {
         const run = this.transitions.then(step);
@@ -198,14 +192,8 @@ export class ModuleInstance extends EventEmitter {
     }
 
     /**
-     * Stop the module.
-     *
-     * `onStop` only runs for a module that actually started, but resource
-     * release runs unconditionally: a module can own live processes while
-     * `_running` is false (a start that threw part-way, or a plugin that
-     * spawned before its own guard flipped), and skipping the release there
-     * left those processes orphaned past every subsequent stop. A stop issued
-     * while a start is in flight waits for it, then stops it (`serialize`).
+     * Stop the module after any in-flight start. `onStop` only if it started; resources are
+     * released regardless, since a part-way start can own processes while `_running` is false.
      */
     async stop(): Promise<void> {
         // After destroy the id may belong to a successor: no sweep (destroy runs its own doStop).
