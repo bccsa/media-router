@@ -29,7 +29,16 @@ export const TREE_EVENTS = {
 } as const;
 
 /** Branches a router serves at `/` (ADR-0024). */
-export const ROUTER_BRANCHES = ['info', 'system', 'devices', 'logs', 'modules', 'connections', 'interlocks', 'dashboards'];
+export const ROUTER_BRANCHES = [
+    'info',
+    'system',
+    'devices',
+    'logs',
+    'modules',
+    'connections',
+    'interlocks',
+    'dashboards',
+];
 /** Branches of `/engines/<id>` on the manager: a router's, plus its profiles and the routing editor's layout (ADR-0030). */
 export const ENGINE_BRANCHES = [...ROUTER_BRANCHES, 'profiles', 'editor'];
 
@@ -55,8 +64,16 @@ export interface WriteRejection {
     reason: string;
 }
 
+/** Something an applied op did that its writer should hear about. */
+export interface WriteNote {
+    index: number;
+    path: string;
+    note: string;
+}
+
 export interface WriteResult {
     rejected: WriteRejection[];
+    notes?: WriteNote[];
 }
 
 export interface TreeRenamed {

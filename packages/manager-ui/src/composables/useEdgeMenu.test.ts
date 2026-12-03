@@ -11,6 +11,7 @@ vi.mock('@/stores/socket', () => ({ useSocketStore: () => ({ call: vi.fn() }) })
 
 import { useEdgeMenu } from './useEdgeMenu';
 import { useContextMenu } from './useContextMenu';
+import { noSelection, noTagHooks, onePageMenu } from '@/testing/onePage';
 
 const mod = (id: string, streamType: string) => ({
     instanceId: id,
@@ -56,7 +57,7 @@ const click = (edgeId: string) => ({
 
 function setup() {
     const onClickOpen = vi.fn();
-    const menu = useEdgeMenu(() => 'eng-1', computed(makeEngine), onClickOpen);
+    const menu = useEdgeMenu(() => 'eng-1', computed(makeEngine), onClickOpen, noTagHooks());
     return { menu, onClickOpen };
 }
 
@@ -134,6 +135,9 @@ describe('useEdgeMenu inside useContextMenu', () => {
             () => 'eng-1',
             computed(makeEngine),
             computed(() => new Set<string>()),
+            noSelection(),
+            onePageMenu(),
+            noTagHooks(),
         );
         menu.onEdgeClick(click('aud'));
         menu.dismissContextMenus();

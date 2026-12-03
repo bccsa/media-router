@@ -184,6 +184,7 @@ export function reconcileLayout(
     hasPort: (moduleId: string, portId: string) => boolean,
 ): PatchOp[] {
     const w = new LayoutWriter(layout);
+    // classifyConnections makes a tag key no patch path can carry ('/' or '~') read-only too.
     const live = links.filter((l) => !l.readOnly);
     const before = new Map(Object.entries(layout.refs).map(([key, r]) => [key, r.x]));
 

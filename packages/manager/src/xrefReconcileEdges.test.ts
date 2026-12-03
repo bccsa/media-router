@@ -93,6 +93,29 @@ describe('reconcileEditor: folding back, removal and odd input', () => {
     });
 });
 
+describe('reconcileEditor: tag keys no patch path can carry', () => {
+    it.each(['a/b', 'a~b'])('a link on port %s is read-only: no op, no number', (portId) => {
+        const p = profile(['a', 'b'], ['b'], [['a', 'b']]);
+        (p.modules as Record<string, { ports: unknown }>).a.ports = [
+            { id: portId, direction: 'output', streamType: TS },
+        ];
+        p.connections = [{ ...conn('a', 'b'), sourcePortId: portId }];
+        for (let i = 0; i < 3; i++) expect(reconcileEditor(p, types(p))).toEqual([]);
+        expect(p.editor.xrefs).toEqual({});
+        expect(p.editor.nextRef).toBe(1);
+    });
+
+    it('a stored layout not whole is not rewritten for such a link alone', () => {
+        const p = profile(['a', 'b'], ['b'], [['a', 'b']]);
+        (p.modules as Record<string, { ports: unknown }>).a.ports = [
+            { id: 'a/b', direction: 'output', streamType: TS },
+        ];
+        p.connections = [{ ...conn('a', 'b'), sourcePortId: 'a/b' }];
+        (p.editor as unknown as Record<string, unknown>).tagged = { 'a-b': 'yes' };
+        expect(reconcileEditor(p, types(p))).toEqual([]);
+    });
+});
+
 describe('portTypeResolver', () => {
     it("a static-port plugin's manifest decides; a dynamic one keeps the engine's ports", () => {
         const modules = {

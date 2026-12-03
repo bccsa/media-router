@@ -140,6 +140,16 @@ describe('deriveRefs', () => {
         expect(d.refs['in:b:in']).toMatchObject({ streamType: 'muxed/mpegts', color: AMBER });
     });
 
+    it("a tag on a port id the manager can't key ('/'): read-only, grey, not '…'", () => {
+        const modules = {
+            a: mod('a', [port('o/1', 'output')]),
+            b: mod('b', [port('in', 'input')]),
+        };
+        const d = derive(modules, [conn('a', 'b', 'o/1')], layout(['b']));
+        expect(d.refs['out:a:o/1']).toMatchObject({ readOnly: true, label: '?', pos: undefined });
+        expect(d.refs['in:b:in']).toMatchObject({ readOnly: true, label: '?' });
+    });
+
     it("carries the connection's label on its link, for the tags to show", () => {
         const labelled = [{ ...conn('src', 's3'), label: 'Program' }, ...fanConns.slice(0, 2)];
         const d = derive(fanOut, labelled, layout(['s3']));

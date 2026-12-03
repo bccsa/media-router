@@ -74,8 +74,14 @@ export function harness(config: Obj, opts: { manifestPorts?: unknown[] } = {}) {
         published.length = 0;
         return router.write(sender, 'e1', ops);
     };
+    /** A rollback's write: the one that may replace the whole layout. */
+    const restore = (ops: PatchOp[]) => {
+        sent.length = 0;
+        published.length = 0;
+        return router.restore('browser-1', 'e1', ops);
+    };
     const editor = () => config.editor as any;
     /** Published ops the sender had not applied: the cascades. */
     const cascades = () => published.filter((e) => !e.fromSender).map((e) => e.op);
-    return { router, config, sent, published, write, editor, cascades };
+    return { router, config, sent, published, write, restore, editor, cascades };
 }

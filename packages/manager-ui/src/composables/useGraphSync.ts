@@ -16,13 +16,13 @@ import { useCrossRefs } from '@/composables/useCrossRefs';
 import { useXrefNodes } from '@/composables/useXrefNodes';
 import type { Pages } from '@/composables/usePages';
 
-/** The editor's pages (usePages); omitted = one canvas showing every module. */
+/** The editor's pages (usePages). */
 export type GraphPages = Pick<Pages, 'currentPage' | 'pageOf' | 'selectPage' | 'newModuleOps'>;
 
 /**
  * Declarative Vue Flow sync for the routing editor — composes the canvas parts:
  *   - useGraphNodes: module nodes of the current page, live drag positions, fitView
- *   - useCrossRefs + useXrefNodes: with pages, the page's cross-reference tags (ADR-0030)
+ *   - useCrossRefs + useXrefNodes: the page's cross-reference tags (ADR-0030)
  *   - useGraphEdges: the page's wires and tag stubs, held until handles mount (onNodesInitialized)
  *   - useGraphConnect: wire-drag validation and persistence; a wire dropped on
  *     empty canvas opens the link picker
@@ -35,48 +35,37 @@ export function useGraphSync(
     focusMode: Ref<boolean>,
     focusedModules: ComputedRef<Set<string>>,
     isEdgeDimmed: (sourceModuleId: string, sinkModuleId: string) => boolean,
-    pages?: GraphPages,
+    pages: GraphPages,
 ) {
     const engineStore = useEngineStore();
     const { setCenter, screenToFlowCoordinate, findNode } = useVueFlow();
-    const currentPage = pages ? () => pages.currentPage.value : undefined;
+    const currentPage = () => pages.currentPage.value;
     const modules = useGraphNodes(engine, currentPage);
     const { hasInitialFit, activeDrags, fitView, keepViewOnPageChange } = modules;
-    // Cross-reference tags come with pages; a tag dims with its module.
-    const crossRefs = pages
-        ? useCrossRefs(engineId, engine, pages, keepViewOnPageChange)
-        : undefined;
+    // A tag dims with its module.
+    const crossRefs = useCrossRefs(engineId, engine, pages, keepViewOnPageChange);
     const tags = useXrefNodes(
         engine,
-        () => crossRefs?.pageRefs.value ?? [],
+        () => crossRefs.pageRefs.value,
         activeDrags,
         (moduleId) => isEdgeDimmed(moduleId, moduleId),
-        () => crossRefs?.highlighted.value ?? null,
-        (key) => crossRefs?.inActiveGroup(key) ?? false,
+        () => crossRefs.highlighted.value,
+        (key) => crossRefs.inActiveGroup(key),
     );
     const nodes = computed<Node[]>(() => {
         const mods = modules.nodes.value as Node[];
         return tags.xrefNodes.value.length > 0 ? [...mods, ...tags.xrefNodes.value] : mods;
     });
-    const { edges } = useGraphEdges(
-        engine,
-        focusMode,
-        focusedModules,
-        isEdgeDimmed,
-        currentPage,
-        crossRefs && {
-            direct: () => crossRefs.pageDirect.value,
-            stubs: () => crossRefs.pageStubs.value,
-        },
-    );
+    const { edges } = useGraphEdges(engine, focusMode, focusedModules, isEdgeDimmed, currentPage, {
+        direct: () => crossRefs.pageDirect.value,
+        stubs: () => crossRefs.pageStubs.value,
+    });
     const { isValidConnection, onConnect, onConnectStart, onConnectEnd } = useGraphConnect(
         engineId,
         engine,
-        crossRefs &&
-            ((origin, x, y) =>
-                crossRefs.openLinkPicker(origin, x, y, screenToFlowCoordinate({ x, y }))),
+        (origin, x, y) => crossRefs.openLinkPicker(origin, x, y, screenToFlowCoordinate({ x, y })),
     );
-    const drag = useGraphDrag(engineId, activeDrags, crossRefs?.saveRefPositions);
+    const drag = useGraphDrag(engineId, activeDrags, crossRefs.saveRefPositions);
 
     function onNodeDragStop(event: NodeDragPayload) {
         drag.onNodeDragStop(event);
@@ -147,7 +136,7 @@ export function useGraphSync(
         // One write: the module and, with real pages, its place on the page shown.
         patch.editor(engineId(), [
             { op: 'add', path: `/modules/${instanceId}`, value },
-            ...(pages?.newModuleOps([instanceId]) ?? []),
+            ...pages.newModuleOps([instanceId]),
         ]);
     }
 
@@ -155,8 +144,8 @@ export function useGraphSync(
     function focusModule(moduleId: string) {
         const node = (nodes.value as Node[]).find((n) => n.id === moduleId);
         const pos = node?.position ?? engine.value?.modules[moduleId]?.position;
-        const page = pages?.pageOf(moduleId);
-        if (pages && page !== undefined && page !== pages.currentPage.value) {
+        const page = pages.pageOf(moduleId);
+        if (page !== undefined && page !== pages.currentPage.value) {
             // Centring replaces the page's fit; with no position the fit shows the page.
             if (pos) keepViewOnPageChange();
             pages.selectPage(page);
@@ -172,7 +161,7 @@ export function useGraphSync(
      */
     function formatPage() {
         const wires = (edges.value as Edge[]).filter((e) => !e.id.startsWith(STUB_EDGE_PREFIX));
-        const tags = crossRefs?.pageRefs.value ?? [];
+        const tags = crossRefs.pageRefs.value;
         // The farthest a tag ends from its port: its stub (longer with a label) and its width.
         const reach = Math.max(
             ...tags.map(
@@ -189,7 +178,7 @@ export function useGraphSync(
             path: `/modules/${moduleId}/position`,
             value,
         }));
-        ops.push(...(crossRefs?.clearPositionOps() ?? []));
+        ops.push(...crossRefs.clearPositionOps());
         if (ops.length === 0) return;
         patch.raw(engineId(), ops);
         // Vue Flow's coordinate cache lags the optimistic store update by a

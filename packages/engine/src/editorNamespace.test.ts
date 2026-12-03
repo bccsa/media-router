@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import type { PatchOp } from '@media-router/shared-types';
+import { parseStoredEditorLayout, type PatchOp } from '@media-router/shared-types';
 import { EnginePatchRouter } from './EnginePatchRouter.js';
 import { applyConfigPush, type ConfigPushDeps } from './comms/applyConfigPush.js';
 import { LocalChanges } from './comms/LocalChanges.js';
@@ -10,10 +10,15 @@ import { LocalChanges } from './comms/LocalChanges.js';
 const layout = (name: string) => ({
     pages: { 'pg-a': { name, order: 0 } },
     modulePages: { 'mod-1': 'pg-a' },
-    refs: { 'out:mod-1:audio-out': { n: 1 } },
+    xrefs: { x1: { name: 'Feed' } },
+    refs: { 'out:mod-1:audio-out': { x: 'x1' } },
     tagged: { 'conn-1': true },
     nextRef: 2,
 });
+
+/** The shipped schema, whole: nothing in it is dropped or stripped. */
+const expectShipped = (value: unknown) =>
+    expect(parseStoredEditorLayout(value)).toEqual({ layout: value, dropped: [] });
 
 function patchRouter() {
     const config: Record<string, unknown> = {
@@ -64,12 +69,17 @@ function patchRouter() {
 describe('the editor namespace on the router', () => {
     it('an /editor patch from the manager is stored and passed on, with no lifecycle or routing call', async () => {
         const { router, config, sideEffects, localServer, localChanges } = patchRouter();
+        // As the manager sends them: a new cross-reference and its number come from the manager.
         const ops: PatchOp[] = [
             { op: 'add', path: '/editor', value: layout('Main') },
             { op: 'add', path: '/editor/pages/pg-b', value: { name: 'Second', order: 1 } },
             { op: 'replace', path: '/editor/modulePages/mod-1', value: 'pg-b' },
-            { op: 'add', path: '/editor/refs/in:mod-2:in', value: { n: 2 } },
+            { op: 'add', path: '/editor/xrefs/x2', value: {} },
             { op: 'replace', path: '/editor/nextRef', value: 3 },
+            { op: 'add', path: '/editor/refs/in:mod-2:in', value: { x: 'x2' } },
+            { op: 'add', path: '/editor/refs/out:mod-1:audio-out/x', value: 'x2' },
+            { op: 'remove', path: '/editor/xrefs/x1' },
+            { op: 'add', path: '/editor/xrefs/x2/name', value: 'Feed' },
             { op: 'remove', path: '/editor/tagged/conn-1' },
             { op: 'replace', path: '/editor/refs/out:mod-1:audio-out/pos', value: { x: 1, y: 2 } },
         ];
@@ -78,10 +88,15 @@ describe('the editor namespace on the router', () => {
         expect(config.editor).toEqual({
             pages: { 'pg-a': { name: 'Main', order: 0 }, 'pg-b': { name: 'Second', order: 1 } },
             modulePages: { 'mod-1': 'pg-b' },
-            refs: { 'out:mod-1:audio-out': { n: 1, pos: { x: 1, y: 2 } }, 'in:mod-2:in': { n: 2 } },
+            xrefs: { x2: { name: 'Feed' } },
+            refs: {
+                'out:mod-1:audio-out': { x: 'x2', pos: { x: 1, y: 2 } },
+                'in:mod-2:in': { x: 'x2' },
+            },
             tagged: {},
             nextRef: 3,
         });
+        expectShipped(config.editor);
         for (const fn of sideEffects) expect(fn).not.toHaveBeenCalled();
         expect(localServer.configChanged).toHaveBeenCalledWith(ops);
         expect(localChanges.config).not.toHaveBeenCalled();
@@ -107,6 +122,7 @@ describe('the editor namespace on the router', () => {
             restartAll: vi.fn(),
             schemas: () => ({}),
         };
+        expectShipped(layout('New'));
         const before = current;
         applyConfigPush(deps, {
             ...running(),

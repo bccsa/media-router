@@ -91,9 +91,8 @@ const menu = reactive(
 );
 
 // Cross-reference tags: dropdown and side panel; their links reuse the wire's editors.
-// useGraphSync makes crossRefs whenever pages are given, as they are here.
 const xref = reactive(
-    useXrefUi(engine, crossRefs!, {
+    useXrefUi(engine, crossRefs, {
         channelMap: (id) => (menu.channelMapEdge = id),
         editLabel: (id) => {
             const label = engine.value?.connections.find((c) => c.id === id)?.label ?? '';

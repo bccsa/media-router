@@ -40,7 +40,7 @@ export function useEdgeMenu(
     engineId: () => string,
     engine: ComputedRef<EngineState | undefined>,
     onClickOpen: () => void,
-    refs?: EdgeMenuRefs,
+    refs: EdgeMenuRefs,
 ) {
     const edgeContextMenu = ref<{ x: number; y: number; edgeId: string } | null>(null);
     const editingEdgeLabel = ref<{ edgeId: string; label: string } | null>(null);
@@ -50,7 +50,7 @@ export function useEdgeMenu(
     function openedStub(edgeId: string, event: any): boolean {
         if (!edgeId.startsWith(STUB_EDGE_PREFIX)) return false;
         const { x, y } = eventPoint(event);
-        refs?.openTagMenu(edgeId.slice(STUB_EDGE_PREFIX.length), x, y, 'wires');
+        refs.openTagMenu(edgeId.slice(STUB_EDGE_PREFIX.length), x, y, 'wires');
         return true;
     }
 
@@ -82,7 +82,7 @@ export function useEdgeMenu(
             !!conn &&
             TAGGABLE.has(srcStreamType ?? '') &&
             TAGGABLE.has(portType(conn.sinkModuleId, conn.sinkPortId) ?? '');
-        if (refs && taggable)
+        if (taggable)
             items.splice(
                 items.findIndex((i) => i.divider),
                 0,
@@ -108,7 +108,7 @@ export function useEdgeMenu(
                 channelMapEdge.value = edgeId;
                 break;
             case 'showAsRef':
-                refs?.setTagged(edgeId, true);
+                refs.setTagged(edgeId, true);
                 break;
         }
         edgeContextMenu.value = null;

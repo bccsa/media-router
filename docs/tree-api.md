@@ -153,6 +153,9 @@ socket.emit('write', {
   (§8): writable, correct type, within range, an allowed option, declared in
   the schema. Nothing is clamped. A rejected op is listed in `rejected`, and
   the others in the batch still apply.
+- **Notes.** An applied op that did something you should hear about is listed
+  in `notes` (`[{ index, path, note }]`, left out when empty): today only a
+  profile import whose page layout was too large (§6.3).
 - **Order.** Ops apply in order. A setting is checked against the settings
   earlier ops in the same batch have set, so raising a `volumeMax` and then
   `volume` in one batch works.
@@ -372,7 +375,7 @@ When a router goes offline:
 | `/engines/<id>/info/activeProfile` | replace | profile name | switches the profile: the router restarts, starts or stops per the profile's own intent |
 | `/engines/<id>/info/groupId`, `…/sortOrder` | replace | group id / integer ≥ 0 | sidebar moves; send all moved routers in one write |
 | `/engines/<id>` | remove | — | deletes the router with its profiles |
-| `/engines/<id>/profiles/<name>` | add | `{ config? }` | new profile (name 1–64 chars), empty unless `config` given |
+| `/engines/<id>/profiles/<name>` | add | `{ config? }` | new profile (name 1–64 chars), empty unless `config` given; its `editor` keeps the valid entries for its own graph, and over 256 KB becomes the defaults, with a note |
 | `/engines/<id>/profiles/<name>` | remove | — | not the active one |
 | `/engines/<id>/modules/<mid>` | add | module object with `pluginId` | new module; the rest of the batch may write inside it unchecked |
 | `/engines/<id>/modules/<mid>` | remove | — | removes the module; its connections and interlock memberships go with it |
@@ -503,7 +506,8 @@ cross-references, a tag's `x` and `nextRef` are the manager's own.
   moves to its feed's cross-reference, or the feed joins its own; one input fed
   from two merges them into the older; a link folded back onto one page takes
   its tags out, as does a port that is gone; a tag whose links turned read-only
-  keeps its cross-reference; a cross-reference with no tags left is removed. A tag record a
+  keeps its cross-reference; a link whose tag key can't be a key (a port id
+  with `/` or `~`) is read-only too; a cross-reference with no tags left is removed. A tag record a
   sender adds keeps only its place. Numbers are never handed out twice,
   rollbacks included. A whole replace keeps what of the value is valid, drops
   entries for modules and connections that aren't there, and never lowers
@@ -520,7 +524,8 @@ cross-references, a tag's `x` and `nextRef` are the manager's own.
   are swallowed and its wire removes refused (the wires are gone). A page, ref or
   `tagged` write about a module or connection that does not exist, or a name
   for a cross-reference that does not (deleted or merged meanwhile from another
-  browser), is swallowed the same way.
+  browser), is swallowed the same way, as is a `modulePages` write for a module
+  id with `/`, `~` or `:`: that module stays on the default page.
 - **Refused batches.** When the batch's result breaks a rule above, all its
   editor ops are rejected, each with the rule's message (`Another page already
   has this name`, `At most 40 characters`, …), and the batch's other ops still

@@ -3,6 +3,7 @@ import {
     EditorLayoutSchema,
     EditorPageSchema,
     EditorPosSchema,
+    MODULE_KEY_PATTERN,
     applyJsonPatch,
     createLogger,
     emptyEditorLayout,
@@ -59,8 +60,11 @@ export class EditorBatch {
     /** Module ids as of the ops emitted so far. */
     private readonly modules: Set<string>;
 
-    /** `config` is the stored profile, as it was before this batch. */
-    constructor(private readonly config: Record<string, unknown>) {
+    /** `config` is the stored profile, as it was before this batch; `wholeLayout` for a rollback only. */
+    constructor(
+        private readonly config: Record<string, unknown>,
+        private readonly wholeLayout = false,
+    ) {
         this.modules = new Set(isPlainObject(config.modules) ? Object.keys(config.modules) : []);
     }
 
@@ -86,7 +90,7 @@ export class EditorBatch {
         index: number,
         connections: LiveArrayIndex<Keyed>,
     ): RuleResult | 'swallowed' {
-        const refused = editorOpError(op, op.path.split('/').slice(2));
+        const refused = editorOpError(op, op.path.split('/').slice(2), this.wholeLayout);
         const own: Rewritten | 'swallowed' = refused
             ? { processed: [], cascades: [], reason: refused }
             : this.rewrite(op, connections);
@@ -147,7 +151,7 @@ export class EditorBatch {
         const [record, key, field] = op.path.split('/').slice(2);
         const hasConnection = (id: string) => idsOf(connections.snapshot()).includes(id);
         if (record === undefined) {
-            // A whole layout (a rollback; only a replace passes the whitelist): what of it is valid and fits the graph, never lowering nextRef.
+            // A whole layout (a rollback, the only sender of one): what of it is valid and fits the graph, never lowering nextRef.
             const value = dropOrphans(
                 parseStoredEditorLayout(op.value).layout,
                 (id) => this.modules.has(id),
@@ -158,6 +162,14 @@ export class EditorBatch {
         }
         const entries = (this.working as unknown as Record<string, unknown>)[record];
         if (key === undefined || !isPlainObject(entries)) return pass;
+        // A module id with '/', '~' or ':' can't be a layout key: it stays on the default page.
+        if (record === 'modulePages' && !MODULE_KEY_PATTERN.test(key)) {
+            log.warn(
+                { moduleId: key },
+                'Module id not usable in the page layout: left on the default page',
+            );
+            return 'swallowed';
+        }
         // About a module or connection deleted meanwhile (another browser): the writer snaps back.
         if (op.op !== 'remove' && !this.fitsGraph(record, key, hasConnection)) return 'swallowed';
         const entry = Object.hasOwn(entries, key) ? entries[key] : undefined;

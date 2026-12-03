@@ -14,10 +14,15 @@ const writable = (ok: boolean) => (ok ? null : 'not writable');
  * values once the batch has run. Creating cross-references, their membership
  * (`refs/<key>/x`) and `nextRef` are the manager's own (xrefReconcile.ts): a
  * sender renames or deletes a cross-reference, places or removes a tag.
+ * A whole layout is the manager's own too: only a rollback replaces it (`wholeLayout`).
  */
-export function editorOpError(op: PatchOp, rel: readonly string[]): string | null {
+export function editorOpError(
+    op: PatchOp,
+    rel: readonly string[],
+    wholeLayout = false,
+): string | null {
     const [record, key, field, ...deeper] = rel;
-    if (record === undefined) return writable(op.op === 'replace');
+    if (record === undefined) return writable(wholeLayout && op.op === 'replace');
     if (key === undefined || deeper.length > 0) return 'not writable';
     const leaf = field === undefined;
     switch (record) {

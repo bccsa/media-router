@@ -24,12 +24,12 @@ describe('EditorBatch: seeding', () => {
         );
     });
 
-    it('no seed when the profile has a layout, or for a whole replace', () => {
+    it("no seed when the profile has a layout, or for a rollback's whole replace", () => {
         const h = harness(profile(layout()));
         h.write([{ op: 'add', path: '/editor/modulePages/m1', value: 'pg-a' }]);
         expect(h.published.map((e) => e.op.path)).toEqual(['/editor/modulePages/m1']);
         const bare = harness(profile());
-        bare.write([
+        bare.restore([
             { op: 'replace', path: '/editor', value: layout({ pages: { 'pg-a': page('A') } }) },
         ]);
         expect(bare.published.map((e) => e.op.path)).toEqual(['/editor']);
@@ -144,9 +144,9 @@ describe('EditorBatch: validation', () => {
         });
     });
 
-    it('a whole replace keeps what is valid and never lowers nextRef', () => {
+    it('a rollback keeps what is valid and never lowers nextRef', () => {
         const h = harness(profile(layout({ nextRef: 9 })));
-        h.write([
+        h.restore([
             {
                 op: 'replace',
                 path: '/editor',

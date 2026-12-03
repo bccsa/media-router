@@ -8,6 +8,7 @@ vi.mock('@/stores/socket', () => ({ useSocketStore: () => ({ call: vi.fn() }) })
 
 import { useEdgeMenu, type EdgeMenuRefs } from './useEdgeMenu';
 import { useContextMenu } from './useContextMenu';
+import { noSelection, onePageMenu } from '@/testing/onePage';
 
 const mod = (id: string, streamType: string) => ({
     instanceId: id,
@@ -46,10 +47,10 @@ const click = (edgeId: string) => ({
     edge: { id: edgeId },
 });
 
-function setup(withRefs = true) {
+function setup() {
     const refs: EdgeMenuRefs = { openTagMenu: vi.fn(), setTagged: vi.fn() };
     const onClickOpen = vi.fn();
-    const menu = useEdgeMenu(() => 'eng-1', engine, onClickOpen, withRefs ? refs : undefined);
+    const menu = useEdgeMenu(() => 'eng-1', engine, onClickOpen, refs);
     const actions = () => menu.edgeMenuItems.value.map((i) => i.action);
     return { menu, refs, onClickOpen, actions };
 }
@@ -79,12 +80,6 @@ describe('useEdgeMenu with cross-reference tags', () => {
         expect(actions()).not.toContain('showAsRef');
     });
 
-    it('offers nothing new without cross-reference hooks', () => {
-        const { menu, actions } = setup(false);
-        menu.onEdgeClick(click('aud'));
-        expect(actions()).not.toContain('showAsRef');
-    });
-
     it('"Show as cross-reference" tags the wire and closes the menu', () => {
         const { menu, refs } = setup();
         menu.onEdgeClick(click('ts'));
@@ -103,8 +98,8 @@ describe('useContextMenu passes the cross-reference hooks to its edge menu', () 
             () => 'eng-1',
             engine,
             computed(() => new Set<string>()),
-            undefined,
-            undefined,
+            noSelection(),
+            onePageMenu(),
             refs,
         );
         menu.onEdgeClick(click('ref:out:t:out'));
@@ -118,8 +113,8 @@ describe('useContextMenu passes the cross-reference hooks to its edge menu', () 
             () => 'eng-1',
             engine,
             computed(() => new Set<string>()),
-            undefined,
-            undefined,
+            noSelection(),
+            onePageMenu(),
             refs,
         );
         const event = { preventDefault: vi.fn(), clientX: 7, clientY: 8 } as unknown as MouseEvent;

@@ -184,7 +184,7 @@ describe('manager tree: the editor branch (ADR-0030)', () => {
                 {
                     op: 'add',
                     path: '/engines/e1/profiles/imported',
-                    value: { config: { modules: {}, editor } },
+                    value: { config: { modules: { m1: { pluginId: 'audio-output' } }, editor } },
                 },
             ],
             1,

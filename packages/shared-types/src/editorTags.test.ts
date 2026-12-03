@@ -60,6 +60,24 @@ describe('classifyConnections', () => {
         expect(samePage.direct.map((c) => c.id)).toEqual(['p-a']);
     });
 
+    it("a tag key that can't be a key ('/' or '~' in a port id): read-only, tagged ignored", () => {
+        const bad = { ...conn('a', 'b'), id: 'bad', sinkPortId: 'in/x' };
+        const { links } = classifyConnections(
+            [bad, { ...bad, id: 'tilde', sourcePortId: 'o~1' }],
+            twoPages(),
+            () => true,
+            (id) => types[id],
+        );
+        expect(links.map((l) => l.readOnly)).toEqual([true, true]);
+        const samePage = classifyConnections(
+            [{ ...conn('a', 'a'), sinkPortId: 'in/x' }],
+            twoPages({ tagged: { 'a-a': true } }),
+            () => true,
+            (id) => types[id],
+        );
+        expect(samePage.direct.map((c) => c.id)).toEqual(['a-a']);
+    });
+
     it('skips a connection with a missing module', () => {
         expect(classify([conn('a', 'gone')], twoPages())).toEqual({ direct: [], links: [] });
     });

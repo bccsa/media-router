@@ -24,7 +24,11 @@ const log = createLogger('TreeCalls');
 
 const SetPassword = z.object({ password: z.string().min(1) });
 const Rename = z.object({ newEngineId: EngineIdSchema });
-const Upload = z.object({ moduleId: z.string().min(1), filename: z.string().min(1), bytes: z.instanceof(Buffer) });
+const Upload = z.object({
+    moduleId: z.string().min(1),
+    filename: z.string().min(1),
+    bytes: z.instanceof(Buffer),
+});
 const ReadUpload = z.object({ filename: z.string().min(1) });
 
 export interface TreeCallsDeps {
@@ -52,18 +56,22 @@ export class TreeCalls {
         const run = this.d.scripts?.call(caller, path, method, raw);
         if (run !== undefined) return run;
         const [root, id, branch, sub] = splitPath(path);
-        if (root === 'engines' && id === undefined && method === 'create') return this.createEngine(raw);
+        if (root === 'engines' && id === undefined && method === 'create')
+            return this.createEngine(raw);
         if (root === 'engines' && id !== undefined) {
             this.requireEngine(id);
             if (branch === undefined) return this.engineCall(id, method, raw);
             if (branch === 'modules' && sub !== undefined && method === 'restart') {
                 return this.command(id, { command: 'moduleRestart', moduleId: sub });
             }
-            if (branch === 'profiles' && sub !== undefined) return this.profileCall(caller, id, sub, method, raw);
-            if (branch === 'dashboards') return this.dashboards.handle(caller, id, sub, method, raw);
+            if (branch === 'profiles' && sub !== undefined)
+                return this.profileCall(caller, id, sub, method, raw);
+            if (branch === 'dashboards')
+                return this.dashboards.handle(caller, id, sub, method, raw);
         }
         if (root === 'plugins' && id !== undefined) return this.pluginCall(id, method, raw);
-        if (root === 'dashboards' && branch === undefined) return this.managerDashboards.handle(id, method, raw);
+        if (root === 'dashboards' && branch === undefined)
+            return this.managerDashboards.handle(id, method, raw);
         throw new TreeCallError(`no method ${method} on ${path}`);
     }
 
@@ -134,7 +142,13 @@ export class TreeCalls {
         return {};
     }
 
-    private profileCall(caller: TreeCaller, engineId: string, name: string, method: string, raw: unknown): unknown {
+    private profileCall(
+        caller: TreeCaller,
+        engineId: string,
+        name: string,
+        method: string,
+        raw: unknown,
+    ): unknown {
         const { configStore, patchRouter } = this.d;
         switch (method) {
             case 'config': {
@@ -145,7 +159,11 @@ export class TreeCalls {
             case 'history':
                 return configStore.getVersionHistory(engineId, name);
             case 'rollback': {
-                const version = configStore.getVersion(engineId, name, args(Rollback, raw).versionId);
+                const version = configStore.getVersion(
+                    engineId,
+                    name,
+                    args(Rollback, raw).versionId,
+                );
                 if (!version) throw new TreeCallError('Version not found');
                 const current = configStore.getProfile(engineId, name);
                 if (!current) throw new TreeCallError('Profile not found');
@@ -163,8 +181,11 @@ export class TreeCalls {
                     ...diffConfig(current, restored),
                     { op: 'replace', path: '/editor', value: editor },
                 ];
-                const dropped = patchRouter.onPatch(caller.socketId, engineId, ops).map((i) => ops[i].path);
-                if (dropped.length > 0) log.warn({ engineId, profile: name, dropped }, 'Rollback ops not applied');
+                const dropped = patchRouter
+                    .restore(caller.socketId, engineId, ops)
+                    .map((i) => ops[i].path);
+                if (dropped.length > 0)
+                    log.warn({ engineId, profile: name, dropped }, 'Rollback ops not applied');
                 return {};
             }
             default:
@@ -176,7 +197,8 @@ export class TreeCalls {
         const { pluginUploads } = this.d;
         try {
             if (method === 'upload') return pluginUploads.save({ pluginId, ...args(Upload, raw) });
-            if (method === 'readUpload') return pluginUploads.read(pluginId, args(ReadUpload, raw).filename);
+            if (method === 'readUpload')
+                return pluginUploads.read(pluginId, args(ReadUpload, raw).filename);
         } catch (err) {
             if (err instanceof TreeCallError) throw err;
             throw new TreeCallError((err as Error).message);
