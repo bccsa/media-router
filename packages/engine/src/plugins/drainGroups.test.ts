@@ -851,6 +851,32 @@ describe('DrainGroupLoop: one sender over two links of different latency (fix B,
         expect(vp.applied.at(-1)?.[1]).toMatchObject({ linksMs: 955 });
     });
 
+    it('a split whose members are now two groups (the RIST ingest left the timeline) logs its group changed, not "within 1 s" (re-review 4)', () => {
+        const ms: Record<string, number> = {
+            'vp-srt': 220,
+            'dec-srt': 700,
+            'vp-rist': 1150,
+            'dec-rist': 1535,
+        };
+        let tl: Record<string, string> = { 'srt-in': TL_A, 'rist-in': TL_A };
+        const log = vi.fn();
+        const loop = new DrainGroupLoop({
+            members: () => Object.keys(ms).map((id) => member(id, id.startsWith('vp'), ms[id]).m),
+            edges: () => links,
+            keyOf: (id) => (tl[id] ? `tl:${tl[id]}` : id),
+            log,
+        });
+        loop.tick();
+        tl = { 'srt-in': TL_A, 'rist-in': TL_B };
+        loop.tick();
+        const said = log.mock.calls.map((c) => c[0] as string);
+        expect(said[0]).toContain('each link in sync on its own');
+        expect(said.at(-1)).toBe(
+            'DEC-RIST, DEC-SRT, VP-RIST, VP-SRT: no longer split by link: its group changed',
+        );
+        expect(said.some((t) => t.includes('within 1 s'))).toBe(false);
+    });
+
     it('a member a split leaves alone is told so: the RIST decoder with no RIST player', () => {
         const ms: Record<string, number> = { 'vp-srt': 220, 'dec-srt': 700, 'dec-rist': 1535 };
         const m = Object.fromEntries(

@@ -311,7 +311,8 @@ export class DrainGroupLoop {
     }
 
     /** A split begun or ended. Ended, the spread of the group its members are in now: back within
-     *  1 s, or still wider with no link a programme of its own (B-261: a Follow Video off). */
+     *  1 s, or still wider with no link a programme of its own (B-261: a Follow Video off); its
+     *  group changed when they are in no group or several. */
     private logLinks(
         sig: string,
         byId: Map<string, DrainMember>,
@@ -328,7 +329,11 @@ export class DrainGroupLoop {
             return;
         }
         const now = [...spreads].filter(([s]) => s.split(' ').some((id) => ids.includes(id)));
-        const spreadMs = now.length ? Math.round(Math.max(...now.map(([, v]) => v))) : undefined;
+        // Its members now in two groups or more: no one spread to name.
+        const apartNow =
+            this.grouping.groups.filter((g) => g.some((id) => ids.includes(id))).length > 1;
+        const spreadMs =
+            now.length && !apartNow ? Math.round(Math.max(...now.map(([, v]) => v))) : undefined;
         const text =
             spreadMs === undefined
                 ? 'no longer split by link: its group changed'
