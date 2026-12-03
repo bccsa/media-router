@@ -2616,7 +2616,7 @@ describe('VideoPlayerModule helpers', () => {
                 expect(display()).toMatchObject({
                     renderer: 'waylandsink',
                     status: 'compositor',
-                    mode: '1024x768 (4:3) — no EDID from the screen (fallback mode); check the HDMI cable',
+                    mode: '1024x768 (4:3) — no EDID from the screen; check the cable',
                     video: '1920x1080 (16:9)',
                     fit: 'scaled to fit 1024x576, black bars top and bottom',
                 });

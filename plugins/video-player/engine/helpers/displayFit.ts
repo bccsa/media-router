@@ -69,7 +69,7 @@ export function describeFit(screen: SurfaceSize, video: SurfaceSize): string {
  * the status panel hides the row instead of printing a placeholder.
  *
  * `hasEdid === false` is called out on the mode: it is the actionable fact
- * (check the cable), the 4:3 fallback mode is only its symptom.
+ * (check the cable); a 4:3 fallback mode is only its symptom.
  */
 export function describeDisplayFit(
     screen: SurfaceSize | undefined,
@@ -79,10 +79,9 @@ export function describeDisplayFit(
     const fields: Record<string, string> = {};
     if (screen) {
         fields.mode = sizeLabel(screen);
-        if (hasEdid === false)
-            fields.mode += ' — no EDID from the screen (fallback mode); check the HDMI cable';
+        if (hasEdid === false) fields.mode += ' — no EDID from the screen; check the cable';
     } else if (hasEdid === false) {
-        fields.mode = 'no EDID from the screen; check the HDMI cable';
+        fields.mode = 'no EDID from the screen; check the cable';
     }
     if (video) {
         fields.video = sizeLabel(video);
