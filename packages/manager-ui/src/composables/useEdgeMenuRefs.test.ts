@@ -80,6 +80,27 @@ describe('useEdgeMenu with cross-reference tags', () => {
         expect(actions()).not.toContain('showAsRef');
     });
 
+    it('does not offer "Show as cross-reference" on a wire whose tag key no patch path can carry', () => {
+        const odd = computed(
+            () =>
+                ({
+                    engineId: 'eng-1',
+                    modules: {
+                        s: {
+                            instanceId: 's',
+                            ports: [{ id: 'a/b', direction: 'output', streamType: 'muxed/mpegts' }],
+                        },
+                        u: mod('u', 'muxed/mpegts'),
+                    },
+                    connections: [{ ...conn('odd', 's', 'u'), sourcePortId: 'a/b' }],
+                }) as unknown as EngineState,
+        );
+        const refs: EdgeMenuRefs = { openTagMenu: vi.fn(), setTagged: vi.fn() };
+        const menu = useEdgeMenu(() => 'eng-1', odd, vi.fn(), refs);
+        menu.onEdgeClick(click('odd'));
+        expect(menu.edgeMenuItems.value.map((i) => i.action)).toEqual(['editLabel', '', 'delete']);
+    });
+
     it('"Show as cross-reference" tags the wire and closes the menu', () => {
         const { menu, refs } = setup();
         menu.onEdgeClick(click('ts'));

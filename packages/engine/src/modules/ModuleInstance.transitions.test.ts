@@ -104,6 +104,32 @@ describe('ModuleInstance transitions', () => {
         expect(calls).toEqual(['init', 'start', 'stop', 'destroy']);
     });
 
+    it('start (in flight), stop, destroy: stopped, released once, destroyed', async () => {
+        const releaseAll = vi.fn(async () => {});
+        const services = { processManager: { releaseAll } } as any;
+        instance = new ModuleInstance('inst-1', 'clariocast', plugin, {}, services);
+        const probe = deferred();
+        plugin.onStart.mockImplementationOnce(async () => {
+            calls.push('start');
+            await probe.promise;
+            calls.push('started');
+        });
+
+        const starting = instance.start();
+        await settle();
+        const stopping = instance.stop();
+        const destroying = instance.destroy();
+        probe.resolve();
+        await Promise.all([starting, stopping, destroying]);
+
+        expect(calls).toEqual(['init', 'start', 'started', 'stop', 'destroy']);
+        expect(plugin.onStop).toHaveBeenCalledTimes(1);
+        expect(releaseAll).toHaveBeenCalledTimes(1);
+        expect(instance.running).toBe(false);
+        await instance.start(); // destroyed: ignored
+        expect(plugin.onStart).toHaveBeenCalledTimes(1);
+    });
+
     it('a second start() during a start does not run onStart again', async () => {
         const probe = deferred();
         plugin.onStart.mockImplementationOnce(async () => {
