@@ -69,14 +69,9 @@ export interface TagLink<C extends ConnectionEnds = ConnectionEnds> {
     readOnly: boolean;
 }
 
-/**
- * Classify every connection whose two modules exist (dangling ones are
- * skipped, as the canvas always has): a direct wire when both ends share a
- * page and it is not tagged, else a tag link. `tagged` is ignored for PipeWire
- * and unknown port types and for a tag key that fails `isRefKey` (a port id
- * with '/' or '~'); such a link across pages is read-only.
- * `portType(moduleId, portId)` is a port's stream type, undefined when unknown.
- */
+/** Each connection with both modules present: a direct wire on one page unless tagged, else a
+ *  tag link. `tagged` is ignored for PipeWire, unknown port types and keys failing `isRefKey`;
+ *  such a link across pages is read-only. `portType` is undefined when unknown. */
 export function classifyConnections<C extends ConnectionEnds>(
     connections: readonly C[],
     editor: EditorLayout | undefined,

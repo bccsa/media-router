@@ -1,4 +1,6 @@
 import { ref, computed, type ComputedRef } from 'vue';
+// shared-types is CJS: named imports break under Vite's interop (see stores/engines.ts).
+import * as shared from '@media-router/shared-types';
 import type { EngineState } from '@/stores/engines';
 import type { MenuItem } from '@/components/common/MrContextMenu.vue';
 import { patch } from '@/composables/usePatch';
@@ -6,7 +8,9 @@ import { buildEdgeMenuItems } from '@/utils/moduleMenuItems';
 import { STUB_EDGE_PREFIX } from '@/utils/crossRefTypes';
 import { PCM } from '@/utils/crossRefs';
 
-/** Cross-reference hooks (ADR-0030); omitted = plain wires only. */
+const { isRefKey, refKey } = shared;
+
+/** Cross-reference hooks (ADR-0030). */
 export interface EdgeMenuRefs {
     /** Open a tag's menu at the pointer: `wires` for a click on its stub, `tag` for a right-click on it. */
     openTagMenu: (key: string, x: number, y: number, kind: 'tag' | 'wires') => void;
@@ -77,11 +81,14 @@ export function useEdgeMenu(
         // the map; 302m edges render it as an audioconvert mix-matrix in the
         // consumer's decode branch.
         const items = buildEdgeMenuItems(srcStreamType === PCM || srcStreamType === 'audio/302m');
-        // The menu only opens on wires drawn on the page, so both ends share it.
+        // The menu only opens on wires drawn on the page, so both ends share it. A tag key no
+        // patch path can carry would never settle as a tag (classifyConnections).
         const taggable =
             !!conn &&
             TAGGABLE.has(srcStreamType ?? '') &&
-            TAGGABLE.has(portType(conn.sinkModuleId, conn.sinkPortId) ?? '');
+            TAGGABLE.has(portType(conn.sinkModuleId, conn.sinkPortId) ?? '') &&
+            isRefKey(refKey('out', conn.sourceModuleId, conn.sourcePortId)) &&
+            isRefKey(refKey('in', conn.sinkModuleId, conn.sinkPortId));
         if (taggable)
             items.splice(
                 items.findIndex((i) => i.divider),
