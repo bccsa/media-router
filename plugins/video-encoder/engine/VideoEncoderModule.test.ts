@@ -438,6 +438,33 @@ describe('VideoEncoderModule', () => {
             expect(pipeline('auto', ['software'])).toContain(pin);
         });
 
+        it('converts a raw 4:2:2 capture to I420 for a software encoder only (MR-075)', () => {
+            const formats =
+                "ioctl: VIDIOC_ENUM_FMT\n\tType: Video Capture\n\n\t[0]: 'YUYV' (YUYV 4:2:2)\n" +
+                '\t\tSize: Discrete 1280x720\n\t\t\tInterval: Discrete 0.040s (25.000 fps)\n';
+            const pipeline = (encoderImpl: ImplId | 'auto', h264: ImplId[]) => {
+                VideoEncoderModule.setAvailableImpls({ h264, h265: [], av1: [] });
+                vi.mocked(execFileSync).mockReturnValueOnce(formats);
+                return makeModule().buildPipeline({
+                    device: '/dev/video0',
+                    codec: 'h264',
+                    encoderImpl,
+                    resolution: '1280x720',
+                    framerate: 25,
+                    bitrate: 3000,
+                    keyframeInterval: 50,
+                })!.pipeline;
+            };
+            const toX264 = 'videoconvert n-threads=2 ! video/x-raw,format=I420 ! x264enc';
+            const sw = pipeline('auto', ['software']);
+            expect(sw).toContain('video/x-raw,format=YUY2,width=1280,height=720,framerate=25/1');
+            expect(sw).toContain(toX264);
+            const pi4 = pipeline('auto', ['v4l2', 'software']);
+            expect(pi4).toContain('video/x-raw,format=YUY2,width=1280,height=720,framerate=25/1');
+            expect(pi4).toContain('videoconvert n-threads=2 ! v4l2h264enc');
+            expect(pi4).not.toContain('format=I420');
+        });
+
         it('falls back to a fakesink when no bus channel endpoint is assigned', () => {
             VideoEncoderModule.setAvailableImpls({ h264: ['v4l2'], h265: [], av1: [] });
             const module = makeModule();

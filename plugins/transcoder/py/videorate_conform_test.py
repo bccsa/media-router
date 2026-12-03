@@ -20,6 +20,7 @@ time (from 1 h, and from 10^6 s, a box's uptime), as tsdemux gives the transcode
      image's) at the set rate, where a range alone would fixate 1 fps.
   9. the encoder's string for each raw fourcc it pins, from its source caps on, runs a device's frames in the
      format v4l2src names that fourcc by (YUYV is YUY2, YU12 I420); with the fourcc itself in the caps it stops.
+     The strings are a software encoder's, so a 4:2:2 mode leaves them as I420 (MR-075).
 
 Run: python3 videorate_conform_test.py   (from plugins/transcoder/py)
 """
@@ -267,8 +268,9 @@ for fourcc, pipeline in enc["formats"].items():
     if fmt is None:
         check(f"{fourcc}: no gst-v4l2 name in this suite (add it from gstv4l2object.c)", False)
         continue
+    want = "I420" if fmt in ("NV16", "YUY2", "UYVY") else fmt  # a software encoder's 4:2:2 input (MR-075)
     n, got = device_run(pipeline, fmt)
-    check(f"{fourcc} mode, the device's frames in {fmt}: {n} of 20 out, {got}", n == 20 and got == fmt)
+    check(f"{fourcc} mode, the device's frames in {fmt}: {n} of 20 out, {got}", n == 20 and got == want)
     if fourcc != fmt:
         n, err = device_run(pipeline.replace(f"format={fmt},", f"format={fourcc},", 1), fmt)
         check(f"{fourcc} mode with format={fourcc} in its caps (before B-189) stops: {err}", n is None)

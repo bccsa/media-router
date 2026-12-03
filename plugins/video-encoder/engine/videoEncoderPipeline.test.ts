@@ -219,7 +219,7 @@ describe('buildV4l2SourceForModes', () => {
         const s = buildV4l2SourceForModes('/dev/video0', 1920, 1080, 30, undefined);
         expect(s).toBe(
             `v4l2src device=/dev/video0 do-timestamp=true ! ${QUEUE} ! ` +
-                'queue leaky=2 max-size-buffers=4 max-size-time=0 max-size-bytes=0 ! videorate drop-only=true skip-to-first=true ! video/x-raw,framerate=30/1;video/x-raw,framerate=[1/1,30/1] ! videoscale n-threads=2 ! video/x-raw,width=1920,height=1080 ! videoconvert n-threads=2',
+                'queue leaky=2 max-size-buffers=4 max-size-time=0 max-size-bytes=0 ! videorate drop-only=true skip-to-first=true ! video/x-raw,framerate=30/1;video/x-raw,framerate=[1/1,30/1] ! videoscale n-threads=2 ! video/x-raw,width=1920,height=1080 ! videoconvert n-threads=2 ! video/x-raw,format=I420',
         );
         expect(s).not.toContain('jpegdec');
         expect(s).not.toContain('image/jpeg');
@@ -231,7 +231,7 @@ describe('buildV4l2SourceForModes', () => {
         ]);
         expect(s).toBe(
             `v4l2src device=/dev/video0 do-timestamp=true ! ${QUEUE} ! ` +
-                'queue leaky=2 max-size-buffers=4 max-size-time=0 max-size-bytes=0 ! videorate drop-only=true skip-to-first=true ! video/x-raw,framerate=30/1;video/x-raw,framerate=[1/1,30/1] ! videoscale n-threads=2 ! video/x-raw,width=1920,height=1080 ! videoconvert n-threads=2',
+                'queue leaky=2 max-size-buffers=4 max-size-time=0 max-size-bytes=0 ! videorate drop-only=true skip-to-first=true ! video/x-raw,framerate=30/1;video/x-raw,framerate=[1/1,30/1] ! videoscale n-threads=2 ! video/x-raw,width=1920,height=1080 ! videoconvert n-threads=2 ! video/x-raw,format=I420',
         );
     });
 });
@@ -296,6 +296,108 @@ describe('frame-rate conform (B-186, B-188)', () => {
     });
 });
 
+describe('a software encoder gets 4:2:0 8-bit input (MR-075)', () => {
+    // Given 4:2:2, the convert handed x264enc Y444 and it made High 4:4:4, which the Pi 4
+    // v4l2h264dec refused; with format=I420 it decodes (v105 Pi 4, 2026-12-03).
+    it.each(['YUYV', 'NV16', 'UYVY'])(
+        'a %s mode gets I420 before a software encoder only',
+        (fourcc) => {
+            const modes = [mode(fourcc, 1280, 720, [25])];
+            const sw = buildV4l2SourceForModes(
+                '/dev/video0',
+                1280,
+                720,
+                25,
+                modes,
+                undefined,
+                'software',
+            );
+            expect(sw.endsWith('videoconvert n-threads=2 ! video/x-raw,format=I420')).toBe(true);
+            for (const impl of ['v4l2', 'va'] as const) {
+                const hw = buildV4l2SourceForModes(
+                    '/dev/video0',
+                    1280,
+                    720,
+                    25,
+                    modes,
+                    undefined,
+                    impl,
+                );
+                expect(hw.endsWith('videoconvert n-threads=2')).toBe(true);
+            }
+        },
+    );
+
+    it.each(['NV12', 'YU12', 'YV12'])(
+        'a %s mode (4:2:0 8-bit) goes to a software encoder as it is',
+        (fourcc) => {
+            const modes = [mode(fourcc, 1280, 720, [25])];
+            const s = buildV4l2SourceForModes(
+                '/dev/video0',
+                1280,
+                720,
+                25,
+                modes,
+                undefined,
+                'software',
+            );
+            expect(s.endsWith('videoconvert n-threads=2')).toBe(true);
+        },
+    );
+
+    it('a scaled 4:2:2 capture (rung 2) gets I420 before a software encoder', () => {
+        const modes = [mode('YUYV', 1920, 1080, [25])];
+        const s = buildV4l2SourceForModes(
+            '/dev/video0',
+            1280,
+            720,
+            25,
+            modes,
+            undefined,
+            'software',
+        );
+        expect(s).toContain('video/x-raw,format=YUY2,width=1920,height=1080,framerate=25/1');
+        expect(
+            s.endsWith(
+                'video/x-raw,width=1280,height=720 ! videoconvert n-threads=2 ! video/x-raw,format=I420',
+            ),
+        ).toBe(true);
+    });
+
+    it('an unprobed device gets I420 before a software encoder; none for v4l2 or behind a hardware stage', () => {
+        const sw = buildV4l2SourceForModes(
+            '/dev/video0',
+            1280,
+            720,
+            25,
+            undefined,
+            undefined,
+            'software',
+        );
+        expect(sw.endsWith('videoconvert n-threads=2 ! video/x-raw,format=I420')).toBe(true);
+        const pi4 = buildV4l2SourceForModes(
+            '/dev/video0',
+            1280,
+            720,
+            25,
+            undefined,
+            undefined,
+            'v4l2',
+        );
+        expect(pi4).not.toContain('format=I420');
+        const va = 'vapostproc ! video/x-raw(memory:VAMemory),width=1280,height=720';
+        const hw = buildV4l2SourceForModes(
+            '/dev/video0',
+            1280,
+            720,
+            25,
+            [mode('YUYV', 1920, 1080, [25])],
+            va,
+        );
+        expect(hw.endsWith(va)).toBe(true);
+    });
+});
+
 describe('raw caps name the GStreamer format, not the V4L2 fourcc (B-189)', () => {
     // v4l2src's name for each fourcc: gst-v4l2 1.28.2's `gst_v4l2_formats[]` (gstv4l2object.c).
     const GST_V4L2: Record<string, string> = {
@@ -316,7 +418,9 @@ describe('raw caps name the GStreamer format, not the V4L2 fourcc (B-189)', () =
             mode(fourcc, 1280, 720, [25]),
         ]);
         expect(s).toContain(` ! video/x-raw,format=${gst},width=1280,height=720,framerate=25/1 ! `);
-        expect(s.match(/format=[^,]*/g)).toEqual([`format=${gst}`]);
+        // A 4:2:2 mode also gets I420 before the (default) software encoder (MR-075).
+        const i420 = ['I420', 'NV12', 'YV12'].includes(gst) ? [] : ['format=I420'];
+        expect(s.match(/format=[^,]*/g)).toEqual([`format=${gst}`, ...i420]);
     });
 
     it('pins a YUYV mode as YUY2 and a YU12 mode as I420, the rest of the string unchanged', () => {
@@ -330,8 +434,9 @@ describe('raw caps name the GStreamer format, not the V4L2 fourcc (B-189)', () =
             const s = buildV4l2SourceForModes('/dev/video4', 1920, 1080, 50, [
                 mode(fourcc, 1920, 1080, [25, 50]),
             ]);
+            const i420 = gst === 'YUY2' ? ' ! video/x-raw,format=I420' : '';
             expect(s).toBe(
-                `v4l2src device=/dev/video4 do-timestamp=true ! video/x-raw,format=${gst},width=1920,height=1080,framerate=50/1 ! ${queue} ! ${tail}`,
+                `v4l2src device=/dev/video4 do-timestamp=true ! video/x-raw,format=${gst},width=1920,height=1080,framerate=50/1 ! ${queue} ! ${tail}${i420}`,
             );
         }
     });
