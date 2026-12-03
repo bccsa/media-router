@@ -1,4 +1,4 @@
-import { DEFAULT_PAGE_NAME, refKey, type EditorLayout } from './editorLayout.js';
+import { DEFAULT_PAGE_NAME, isRefKey, refKey, type EditorLayout } from './editorLayout.js';
 
 // Which connections the routing editor (ADR-0030) draws as tag pairs, and the
 // pages they sit on. Pure, shared by the UI (that draws them) and the manager
@@ -65,7 +65,7 @@ export interface TagLink<C extends ConnectionEnds = ConnectionEnds> {
     sinkPage: string;
     /** Both ends share a page; drawn as tags by choice ("Show as cross-reference"). */
     tagged: boolean;
-    /** A PipeWire or unknown port type: a grey tag in no cross-reference. */
+    /** A PipeWire or unknown port type, or a tag key no patch path can carry: a grey tag in no cross-reference. */
     readOnly: boolean;
 }
 
@@ -73,7 +73,8 @@ export interface TagLink<C extends ConnectionEnds = ConnectionEnds> {
  * Classify every connection whose two modules exist (dangling ones are
  * skipped, as the canvas always has): a direct wire when both ends share a
  * page and it is not tagged, else a tag link. `tagged` is ignored for PipeWire
- * and unknown port types; such a link across pages is read-only.
+ * and unknown port types and for a tag key that fails `isRefKey` (a port id
+ * with '/' or '~'); such a link across pages is read-only.
  * `portType(moduleId, portId)` is a port's stream type, undefined when unknown.
  */
 export function classifyConnections<C extends ConnectionEnds>(
@@ -91,7 +92,10 @@ export function classifyConnections<C extends ConnectionEnds>(
             portType(c.sourceModuleId, c.sourcePortId),
             portType(c.sinkModuleId, c.sinkPortId),
         ];
-        const plain = types.every((t) => !!t && t !== PCM);
+        const outKey = refKey('out', c.sourceModuleId, c.sourcePortId);
+        const inKey = refKey('in', c.sinkModuleId, c.sinkPortId);
+        // A key no patch path can carry never settles in a cross-reference: read-only, as PCM.
+        const plain = types.every((t) => !!t && t !== PCM) && isRefKey(outKey) && isRefKey(inKey);
         const sourcePage = pageFor(c.sourceModuleId);
         const sinkPage = pageFor(c.sinkModuleId);
         const cross = sourcePage !== sinkPage;
@@ -102,8 +106,8 @@ export function classifyConnections<C extends ConnectionEnds>(
         }
         links.push({
             connection: c,
-            outKey: refKey('out', c.sourceModuleId, c.sourcePortId),
-            inKey: refKey('in', c.sinkModuleId, c.sinkPortId),
+            outKey,
+            inKey,
             sourcePage,
             sinkPage,
             tagged: tagged && !cross,
