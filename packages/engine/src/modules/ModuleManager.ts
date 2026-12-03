@@ -251,6 +251,7 @@ export class ModuleManager extends EventEmitter {
         if (!mod) return;
         await mod.destroy();
         this.modules.delete(instanceId);
+        this.drainGroups.forget(instanceId);
         this.emit('moduleDeleted', instanceId);
     }
 
@@ -277,6 +278,7 @@ export class ModuleManager extends EventEmitter {
         const promises = Array.from(this.modules.values()).map((m) => m.destroy());
         await Promise.allSettled(promises);
         this.modules.clear();
+        this.drainGroups.forget();
     }
 
     /** Get a module instance. */

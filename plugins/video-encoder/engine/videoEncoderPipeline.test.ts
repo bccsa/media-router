@@ -131,19 +131,32 @@ describe('buildV4l2SourceForModes', () => {
         // jpegdec's 1:4:0:0 went into the SPS VUI and the Pi 4 v4l2h264dec
         // refused the stream "not-negotiated"; videoconvert must convert to a
         // standard colorimetry before x264enc.
-        const hd = buildV4l2SourceForModes('/dev/video0', 1280, 720, 25, [mode('MJPG', 1920, 1080, [25])]);
+        const hd = buildV4l2SourceForModes('/dev/video0', 1280, 720, 25, [
+            mode('MJPG', 1920, 1080, [25]),
+        ]);
         expect(hd.endsWith('videoconvert n-threads=2 ! video/x-raw,colorimetry=bt709')).toBe(true);
-        const sd = buildV4l2SourceForModes('/dev/video0', 640, 360, 25, [mode('MJPG', 640, 360, [25])]);
+        const sd = buildV4l2SourceForModes('/dev/video0', 640, 360, 25, [
+            mode('MJPG', 640, 360, [25]),
+        ]);
         expect(sd.endsWith('videoconvert n-threads=2 ! video/x-raw,colorimetry=bt601')).toBe(true);
         expect(encoderInputColorimetry(1080)).toBe('bt709');
         expect(encoderInputColorimetry(576)).toBe('bt601');
     });
 
     it('no colorimetry pin on raw modes or behind a hardware scale stage', () => {
-        const raw = buildV4l2SourceForModes('/dev/video0', 1280, 720, 25, [mode('NV12', 1280, 720, [25])]);
+        const raw = buildV4l2SourceForModes('/dev/video0', 1280, 720, 25, [
+            mode('NV12', 1280, 720, [25]),
+        ]);
         expect(raw).not.toContain('colorimetry');
         const va = 'vapostproc ! video/x-raw(memory:VAMemory),width=1280,height=720';
-        const hw = buildV4l2SourceForModes('/dev/video0', 1280, 720, 25, [mode('MJPG', 1920, 1080, [25])], va);
+        const hw = buildV4l2SourceForModes(
+            '/dev/video0',
+            1280,
+            720,
+            25,
+            [mode('MJPG', 1920, 1080, [25])],
+            va,
+        );
         expect(hw.endsWith(va)).toBe(true);
         expect(hw).not.toContain('colorimetry');
     });

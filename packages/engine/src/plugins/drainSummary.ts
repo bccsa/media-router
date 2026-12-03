@@ -116,8 +116,12 @@ export function latencyTargetText(d: DrainSummary): string {
             off ? `${off} (held 1 s above its own target)` : 'held 1 s above its own target',
         );
     else {
-        // Rising with an earlier member the furthest: that member rises to the group too.
-        if (d.ppm < 0) parts.push(`rising to its group at ${pct} %`);
+        // Rising with an earlier member the furthest: that member rises to the group too. Own
+        // target (Follow Video just off): the rise winds down, toward no group (B-261).
+        if (d.ppm < 0)
+            parts.push(
+                d.ownTarget ? `ending its rise at ${pct} %` : `rising to its group at ${pct} %`,
+            );
         if (off) parts.push(off);
     }
     const links =

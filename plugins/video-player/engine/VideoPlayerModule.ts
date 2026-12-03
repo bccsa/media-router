@@ -243,8 +243,8 @@ export class VideoPlayerModule extends GstPluginBase {
     private detectedCodec?: string;
     /**
      * Coded size of the live video, from the probe's SPS report — feeds the
-     * `display` status's video / scaling rows. Cleared while the fallback card
-     * is up, so the panel never describes a picture that isn't on screen.
+     * `display` status's video / scaling rows. Cleared on the fallback card and
+     * at an external stop, so the panel never describes a picture not on screen.
      */
     private videoSize?: SurfaceSize;
     /** Decoder rung the CURRENT live pipeline was built with; undefined while
@@ -745,6 +745,8 @@ export class VideoPlayerModule extends GstPluginBase {
             detectedCodec: this.detectedCodec,
             liveDecoderCodec: this.liveDecoderCodec,
         });
+        // Any other error is the latest: the next PLAYING must not put the caps note back over it.
+        if (action.kind !== 'caps-refused') this.capsRefusal.reset();
         if (action.kind === 'ignore') return;
         if (action.kind === 'codec-changed') {
             this.log.info(
@@ -1012,6 +1014,8 @@ export class VideoPlayerModule extends GstPluginBase {
         this.detectedCodec = undefined;
         this.liveDecoder = undefined;
         this.liveDecoderCodec = undefined;
+        // The next source may differ: its size comes from its own probe report.
+        this.videoSize = undefined;
     }
 
     /**
@@ -1350,14 +1354,15 @@ export class VideoPlayerModule extends GstPluginBase {
             source: udpSource ? `bus ${udpSource.port}` : '—',
             state: udpSource ? 'connected' : 'no source',
         });
-        const display = describeRenderPath(
-            (this.config.display as string) ?? '',
-            VideoPlayerModule.sinks,
-        );
-        const screen = resolveOutputSurface(display.target, display.renderer === 'waylandsink');
+        const requested = (this.config.display as string) ?? '';
+        const display = describeRenderPath(requested, VideoPlayerModule.sinks);
+        // The connector rendered on, as the build picks it: with Display unset, waylandsink's
+        // target is the socket name. autovideosink names no screen.
+        const connector = display.renderer === 'autovideosink' ? '' : activeDisplayName(requested);
+        const screen = resolveOutputSurface(connector, display.renderer === 'waylandsink');
         this.setStatusData('display', {
             ...display,
-            ...describeDisplayFit(screen, this.videoSize, connectorHasEdid(display.target)),
+            ...describeDisplayFit(screen, this.videoSize, connectorHasEdid(connector)),
         });
     }
 

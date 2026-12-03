@@ -54,7 +54,7 @@ describe('describeDisplayFit', () => {
 
     it('calls out a missing EDID on the mode', () => {
         expect(describeDisplayFit(XGA, FHD, false)).toEqual({
-            mode: '1024x768 (4:3) — no EDID from the screen (fallback mode); check the HDMI cable',
+            mode: '1024x768 (4:3) — no EDID from the screen; check the cable',
             video: '1920x1080 (16:9)',
             fit: 'scaled to fit 1024x576, black bars top and bottom',
         });
@@ -67,7 +67,7 @@ describe('describeDisplayFit', () => {
             video: '1920x1080 (16:9)',
         });
         expect(describeDisplayFit(undefined, undefined, false)).toEqual({
-            mode: 'no EDID from the screen; check the HDMI cable',
+            mode: 'no EDID from the screen; check the cable',
         });
     });
 });

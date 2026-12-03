@@ -52,10 +52,20 @@ describe('drainGroups', () => {
             edges,
         );
         expect(sorted(g.groups)).toEqual([['dec', 'vp']]);
-        expect(g.neither.size).toBe(0);
         // A player marked own (none offers it) anchors nothing either.
         const alone = drainGroups([{ id: 'vp', anchor: true, own: true }, audio('dec')], edges);
         expect(alone.groups).toEqual([]);
+        // Of two programmes (its mixer takes a second gate with a player of its own): following,
+        // it joins neither; own, it is not counted as of two programmes.
+        const two = [...edges, e('gate2', 'vp2'), e('gate2', 'atx2'), e('atx2', 'out302', A302)];
+        const members = [video('vp'), video('vp2'), audio('dec')];
+        expect(drainGroups([...members, audio('out302')], two).neither.get('out302')).toEqual([
+            'vp',
+            'vp2',
+        ]);
+        const own = drainGroups([...members, { id: 'out302', anchor: false, own: true }], two);
+        expect(sorted(own.groups)).toEqual([['dec', 'vp']]);
+        expect(own.neither.size).toBe(0);
     });
 
     it("a translation station is one group: the gate's video, and its audio through a transcoder and a 302M mixer that also takes a mic", () => {
@@ -351,6 +361,31 @@ describe('DrainGroupLoop', () => {
             [DRAIN_GROUP_ALONE_NS, {}],
             [DRAIN_GROUP_ALONE_NS, { own: true }],
         ]);
+    });
+
+    it('a member of two programmes, Follow Video off and on: told own, then neither again, once each (B-261)', () => {
+        const two = [e('g1', 'v1'), e('g2', 'v2'), e('g1', 'mix'), e('g2', 'mix')];
+        const mix = member('mix', false, 50);
+        const log = vi.fn();
+        const loop = new DrainGroupLoop({
+            members: () => [member('v1', true, 1).m, member('v2', true, 1).m, mix.m],
+            edges: () => two,
+            log,
+        });
+        loop.tick();
+        mix.m.own = true;
+        loop.tick();
+        loop.tick();
+        expect(loop.current().neither.size).toBe(0);
+        mix.m.own = false;
+        loop.tick();
+        loop.tick();
+        expect(mix.applied).toEqual([
+            [DRAIN_GROUP_ALONE_NS, { neither: ['V1', 'V2'] }],
+            [DRAIN_GROUP_ALONE_NS, { own: true }],
+            [DRAIN_GROUP_ALONE_NS, { neither: ['V1', 'V2'] }],
+        ]);
+        expect(log).toHaveBeenCalledOnce(); // "in sync with neither" logged once per module
     });
 
     it("early members (targets below 0, a network ingest's lead) are grouped at the max all the same (B-177)", () => {
@@ -689,6 +724,159 @@ describe('DrainGroupLoop: one sender over two links of different latency (fix B,
         expect(out.applied[0]).toEqual([1500e6, { with: ['VP'], spreadMs: 1400 }]);
     });
 
+    it("Follow Video off on link A's output takes link A out of the split: its player then runs up to 1 s later (B-261, as built)", () => {
+        // Two Trust links of one sender timeline: a player on each, the 302M output on link A.
+        const two = [e('srt-in', 'vp-a'), e('rist-in', 'vp-b'), e('srt-in', 'out302', A302)];
+        const vpA = member('vp-a', true, 100);
+        const vpB = member('vp-b', true, 1500);
+        const out = member('out302', false, 120);
+        const log = vi.fn();
+        const loop = new DrainGroupLoop({
+            members: () => [vpA.m, vpB.m, out.m],
+            edges: () => two,
+            keyOf: keys,
+            log,
+        });
+        loop.tick();
+        // Following: link A (its player and its output) is a programme of its own, split off.
+        expect(vpA.applied.at(-1)).toEqual([120e6, { with: ['OUT302'], linksMs: 1400 }]);
+        expect(log.mock.calls.at(-1)?.[0]).toContain('each link in sync on its own');
+        out.m.own = true;
+        loop.tick();
+        // Own: no link carries a programme of its own, so the timeline is one group again, at
+        // link B's 1.5 s; the element holds vp-a at its own + 1 s (1.1 s), 1 s later than before.
+        expect(vpA.applied.at(-1)).toEqual([1500e6, { with: ['VP-B'], spreadMs: 1400 }]);
+        expect(out.applied.at(-1)).toEqual([DRAIN_GROUP_ALONE_NS, { own: true }]);
+        expect(log).toHaveBeenCalledTimes(2);
+        expect(log.mock.calls[1][0]).toBe(
+            'OUT302, VP-A, VP-B: one group across the links again, 1.4 s apart: no link carries a programme of its own, a member rises at most 1 s toward the latest',
+        );
+        expect(log.mock.calls[1][0]).not.toContain('within 1 s');
+        expect(log.mock.calls[1][1]).toMatchObject({ spreadMs: 1400 });
+        out.m.own = false;
+        loop.tick();
+        expect(vpA.applied.at(-1)).toEqual([120e6, { with: ['OUT302'], linksMs: 1400 }]);
+    });
+
+    it('a split group that gains a member and stays split logs the new split only, no end', () => {
+        const ms: Record<string, number> = {
+            'vp-srt': 220,
+            'dec-srt': 700,
+            'vp-rist': 1150,
+            'dec-rist': 1535,
+        };
+        let ids = Object.keys(ms);
+        const log = vi.fn();
+        const loop = new DrainGroupLoop({
+            members: () => ids.map((id) => member(id, id.startsWith('vp'), ms[id]).m),
+            edges: () => [...links, e('srt-in', 'dec2-srt')],
+            keyOf: keys,
+            log,
+        });
+        loop.tick();
+        ms['dec2-srt'] = 650;
+        ids = [...ids, 'dec2-srt'];
+        loop.tick();
+        expect(log.mock.calls.map((c) => c[0] as string)).toEqual([
+            expect.stringContaining('each link in sync on its own'),
+            expect.stringContaining('each link in sync on its own'),
+        ]);
+    });
+
+    it('a split whose group is gone (a member stopped, no group left) is logged as ended, not "within 1 s"', () => {
+        const ms: Record<string, number> = { 'vp-srt': 220, 'dec-srt': 700, 'dec-rist': 1535 };
+        let ids = Object.keys(ms);
+        const log = vi.fn();
+        const loop = new DrainGroupLoop({
+            members: () => ids.map((id) => member(id, id.startsWith('vp'), ms[id]).m),
+            edges: () => links.filter((x) => x.sinkModuleId !== 'vp-rist'),
+            keyOf: keys,
+            log,
+        });
+        loop.tick();
+        expect(log.mock.calls[0][0]).toContain('each link in sync on its own');
+        ids = ['dec-srt', 'dec-rist']; // the only player stopped: no group at all
+        loop.tick();
+        expect(log.mock.calls[1][0]).toBe(
+            // Sorted ids; a member gone is named by its id.
+            'DEC-RIST, DEC-SRT, vp-srt: no longer split by link: its group changed',
+        );
+    });
+
+    it('a deleted member ends its split with a log line, as at a stop (re-review 1)', () => {
+        const ms: Record<string, number> = { 'vp-srt': 220, 'dec-srt': 700, 'dec-rist': 1535 };
+        let ids = Object.keys(ms);
+        const log = vi.fn();
+        const loop = new DrainGroupLoop({
+            members: () => ids.map((id) => member(id, id.startsWith('vp'), ms[id]).m),
+            edges: () =>
+                links.filter((x) => x.sinkModuleId !== 'vp-rist' && ids.includes(x.sinkModuleId)),
+            keyOf: keys,
+            log,
+        });
+        loop.tick();
+        ids = ['dec-srt', 'dec-rist']; // the only player deleted
+        loop.forget('vp-srt');
+        loop.tick();
+        expect(log.mock.calls.map((c) => c[0] as string)).toEqual([
+            expect.stringContaining('each link in sync on its own'),
+            'DEC-RIST, DEC-SRT, vp-srt: no longer split by link: its group changed',
+        ]);
+    });
+
+    it('a member deleted and made again with no tick between keeps its split hysteresis (re-review 1)', () => {
+        // Four members split; one deleted and made again before the next tick, now 955 ms apart.
+        const four: Record<string, number> = {
+            'vp-srt': 220,
+            'dec-srt': 700,
+            'vp-rist': 1150,
+            'dec-rist': 1535,
+        };
+        const vp = member('vp-srt', true);
+        const loop2 = new DrainGroupLoop({
+            members: () =>
+                Object.keys(four).map((id) =>
+                    id === 'vp-srt'
+                        ? { ...vp.m, publishedMs: four[id] }
+                        : member(id, id.startsWith('vp'), four[id]).m,
+                ),
+            edges: () => links,
+            keyOf: keys,
+            log: vi.fn(),
+        });
+        loop2.tick();
+        loop2.forget('vp-srt');
+        four['vp-srt'] = 580;
+        loop2.tick();
+        expect(vp.applied.at(-1)?.[1]).toMatchObject({ linksMs: 955 });
+    });
+
+    it('a split whose members are now two groups (the RIST ingest left the timeline) logs its group changed, not "within 1 s" (re-review 4)', () => {
+        const ms: Record<string, number> = {
+            'vp-srt': 220,
+            'dec-srt': 700,
+            'vp-rist': 1150,
+            'dec-rist': 1535,
+        };
+        let tl: Record<string, string> = { 'srt-in': TL_A, 'rist-in': TL_A };
+        const log = vi.fn();
+        const loop = new DrainGroupLoop({
+            members: () => Object.keys(ms).map((id) => member(id, id.startsWith('vp'), ms[id]).m),
+            edges: () => links,
+            keyOf: (id) => (tl[id] ? `tl:${tl[id]}` : id),
+            log,
+        });
+        loop.tick();
+        tl = { 'srt-in': TL_A, 'rist-in': TL_B };
+        loop.tick();
+        const said = log.mock.calls.map((c) => c[0] as string);
+        expect(said[0]).toContain('each link in sync on its own');
+        expect(said.at(-1)).toBe(
+            'DEC-RIST, DEC-SRT, VP-RIST, VP-SRT: no longer split by link: its group changed',
+        );
+        expect(said.some((t) => t.includes('within 1 s'))).toBe(false);
+    });
+
     it('a member a split leaves alone is told so: the RIST decoder with no RIST player', () => {
         const ms: Record<string, number> = { 'vp-srt': 220, 'dec-srt': 700, 'dec-rist': 1535 };
         const m = Object.fromEntries(
@@ -714,7 +902,100 @@ class Member extends GstPluginBase {
     drainElementNames(): string[] {
         return ['outasrc'];
     }
+    async onLiveConfigUpdate(changes: Record<string, unknown>): Promise<void> {
+        this.applyFollowVideoLiveUpdate(changes);
+    }
 }
+
+describe('GstPluginBase: the Follow Video log (#874 review)', () => {
+    function running() {
+        const mod = new Member();
+        const info = vi.fn();
+        const drainChanged = vi.fn();
+        Object.assign(mod as unknown as Record<string, unknown>, {
+            childProcess: { isRunning: true, setProperty: vi.fn(async () => undefined) },
+            log: { info, debug: vi.fn(), warn: vi.fn(), error: vi.fn() },
+            services: { drainChanged },
+        });
+        const lines = () => info.mock.calls.map((c) => c[1]);
+        return { mod, lines, drainChanged };
+    }
+
+    it('logs only a change: off names the group it leaves; on waits for the regroup to name the group', async () => {
+        const { mod, lines, drainChanged } = running();
+        await mod.applyLatencyGroupTarget(180e6, { with: ['Video Player'] });
+        await mod.onLiveConfigUpdate({ followVideo: true }); // already on: nothing to say
+        expect(lines()).toEqual([]);
+        expect(drainChanged).not.toHaveBeenCalled();
+        await mod.onLiveConfigUpdate({ followVideo: false });
+        await mod.onLiveConfigUpdate({ followVideo: false });
+        expect(lines()).toEqual([
+            'Follow Video off: out of its A/V group with Video Player, its own target',
+        ]);
+        expect(drainChanged).toHaveBeenCalledTimes(1);
+        await mod.applyLatencyGroupTarget(DRAIN_GROUP_ALONE_NS, { own: true });
+        await mod.onLiveConfigUpdate({ followVideo: true });
+        expect(lines()).toHaveLength(1);
+        await mod.applyLatencyGroupTarget(DRAIN_GROUP_ALONE_NS, { own: true }); // before the regroup
+        expect(lines()).toHaveLength(1);
+        await mod.applyLatencyGroupTarget(180e6, { with: ['Video Player'] });
+        await mod.applyLatencyGroupTarget(180e6, { with: ['Video Player'] });
+        expect(lines()).toEqual([
+            'Follow Video off: out of its A/V group with Video Player, its own target',
+            'Follow Video on: back in its A/V group with Video Player',
+        ]);
+    });
+
+    it('with no group, neither line claims one', async () => {
+        const { mod, lines } = running();
+        await mod.applyLatencyGroupTarget(DRAIN_GROUP_ALONE_NS, {});
+        await mod.onLiveConfigUpdate({ followVideo: false });
+        await mod.applyLatencyGroupTarget(DRAIN_GROUP_ALONE_NS, { own: true });
+        await mod.onLiveConfigUpdate({ followVideo: true });
+        await mod.applyLatencyGroupTarget(DRAIN_GROUP_ALONE_NS, {});
+        expect(lines()).toEqual([
+            'Follow Video off: its own target (it was in no A/V group)',
+            'Follow Video on: in no A/V group, its own target as before',
+        ]);
+    });
+
+    it('off, on, off before the regroup: the cancelled on is logged as such, no group wrongly denied (re-review 3)', async () => {
+        const { mod, lines } = running();
+        await mod.applyLatencyGroupTarget(180e6, { with: ['Video Player'] });
+        await mod.onLiveConfigUpdate({ followVideo: false });
+        await mod.applyLatencyGroupTarget(DRAIN_GROUP_ALONE_NS, { own: true });
+        await mod.onLiveConfigUpdate({ followVideo: true });
+        await mod.onLiveConfigUpdate({ followVideo: false }); // inside the 50 ms window
+        await mod.applyLatencyGroupTarget(DRAIN_GROUP_ALONE_NS, { own: true });
+        expect(lines()).toEqual([
+            'Follow Video off: out of its A/V group with Video Player, its own target',
+            'Follow Video on, then off again: its own target as before',
+        ]);
+    });
+
+    it('a stop drops an on the regroup had not logged; an on while stopped is logged at once (re-review 3)', async () => {
+        const { mod, lines } = running();
+        await mod.applyLatencyGroupTarget(180e6, { with: ['Video Player'] });
+        await mod.onLiveConfigUpdate({ followVideo: false });
+        await mod.applyLatencyGroupTarget(DRAIN_GROUP_ALONE_NS, { own: true });
+        await mod.onLiveConfigUpdate({ followVideo: true });
+        Object.assign((mod as unknown as { childProcess: object }).childProcess, {
+            stop: vi.fn(async () => undefined),
+        });
+        await mod.onStop();
+        await mod.onLiveConfigUpdate({ followVideo: false });
+        await mod.onLiveConfigUpdate({ followVideo: true });
+        Object.assign(mod as unknown as Record<string, unknown>, {
+            childProcess: { isRunning: true, setProperty: vi.fn(async () => undefined) },
+        });
+        await mod.applyLatencyGroupTarget(180e6, { with: ['Video Player'] }); // first tick after the start
+        expect(lines()).toEqual([
+            'Follow Video off: out of its A/V group with Video Player, its own target',
+            'Follow Video off: its own target (it was in no A/V group)',
+            'Follow Video on: in its A/V group, if any, from the next start',
+        ]);
+    });
+});
 
 describe('GstPluginBase.applyLatencyGroupTarget', () => {
     it('sets group-target-ns on the declared drain elements, and the group for the row', async () => {

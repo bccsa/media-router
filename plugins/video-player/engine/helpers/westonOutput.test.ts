@@ -105,7 +105,7 @@ describe('resolveWestonSurface', () => {
         fs.rmSync(tmp, { recursive: true, force: true });
     });
 
-    it('swaps the portrait panel mode into the compositor\'s landscape canvas (rotate-90)', () => {
+    it("swaps the portrait panel mode into the compositor's landscape canvas (rotate-90)", () => {
         // The live bug: Pi 5 DSI panel, kernel preferred 720x1280, weston
         // rotates it 90° so the logical canvas is 1280x720. A 720x1280 surface
         // gets fit-scaled into that and the video shows as a small band.
@@ -168,6 +168,34 @@ describe('resolveWestonSurface', () => {
         resolveConnectorModeMock.mockReturnValue({ width: 1920, height: 1080 });
         const file = ini(['[output]', 'name=HDMI-A-1', 'mode=1280x720@59.94'].join('\n'));
         expect(resolveWestonSurface('HDMI-A-1', file)).toEqual({ width: 1280, height: 720 });
+    });
+
+    it("reads a modeline's hdisplay and vdisplay: the device-manager's form for a screen with no EDID (#865 review)", () => {
+        // The kernel's no-EDID list: its preferred mode is 1024x768, which the compositor does not drive.
+        resolveConnectorModeMock.mockReturnValue({ width: 1024, height: 768 });
+        // device-manager resolveWestonMode('1920x1080', 60, ['1024x768']): the CEA-861 timing.
+        const cea = ini(
+            [
+                '[output]',
+                'name=HDMI-A-1',
+                'mode=148.5 1920 2008 2052 2200 1080 1084 1089 1125 +hsync +vsync',
+            ].join('\n'),
+        );
+        expect(resolveWestonSurface('HDMI-A-1', cea)).toEqual({ width: 1920, height: 1080 });
+        expect(resolveConnectorModeMock).not.toHaveBeenCalled();
+        // Its CVT-RB fallback (1600x900@60), rotated.
+        const cvt = ini(
+            [
+                '[output]',
+                'name=HDMI-A-1',
+                'mode=97.75 1600 1648 1680 1760 900 903 908 926 +hsync -vsync',
+                'transform=rotate-90',
+            ].join('\n'),
+        );
+        expect(resolveWestonSurface('HDMI-A-1', cvt)).toEqual({ width: 900, height: 1600 });
+        // Too few fields is no modeline: the kernel's mode.
+        const junk = ini(['[output]', 'name=HDMI-A-1', 'mode=1920 1080'].join('\n'));
+        expect(resolveWestonSurface('HDMI-A-1', junk)).toEqual({ width: 1024, height: 768 });
     });
 
     it('applies the transform to a manual mode as well', () => {

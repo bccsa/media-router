@@ -6,6 +6,7 @@ describe('decoderCapsRefusedNote', () => {
         const note = decoderCapsRefusedNote('v4l2h264dec');
         expect(note).toContain('v4l2h264dec');
         expect(note).toContain('not-negotiated');
+        expect(note).toContain('v4l2h264dec, or an element after it, refused');
         expect(note).toMatch(/colour description/);
         expect(note).toMatch(/BT\.709/);
     });

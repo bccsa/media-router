@@ -185,22 +185,57 @@ export abstract class GstPluginBase extends EventEmitter implements PluginModule
         return this.config.followVideo !== false;
     }
 
-    /** A Follow Video change regroups within the engine's coalescing delay (B-261); no restart. */
+    /** The group the engine last set, Follow Video as last acted on (a volume update assigns all
+     *  changes first), and an on not yet logged: the regroup says if there is a group (B-261). */
+    private drainGroupNow: DrainGroupView | undefined;
+    private followVideoActed = true;
+    private followVideoOnUnlogged = false;
+
+    /** A Follow Video change regroups within the engine's coalescing delay (B-261); no restart.
+     *  Logged once per change: off at once, on at the regroup (stopped: at once). */
     protected applyFollowVideoLiveUpdate(changes: Record<string, unknown>): void {
         if (!('followVideo' in changes)) return;
+        const was = this.followVideoActed;
         Object.assign(this.config, { followVideo: changes.followVideo });
-        this.log.info(
-            { followVideo: changes.followVideo !== false },
-            changes.followVideo === false
-                ? 'Follow Video off: its own target, out of its A/V group'
-                : 'Follow Video on: back in its A/V group',
-        );
+        if (this.followsVideo() === was) return;
+        this.followVideoActed = !was;
+        if (was && this.followVideoOnUnlogged) {
+            // An on the regroup had not yet logged: the off before it named the group.
+            this.followVideoOnUnlogged = false;
+            this.log.info(
+                { followVideo: false },
+                'Follow Video on, then off again: its own target as before',
+            );
+        } else if (was) {
+            const others = this.childProcess ? this.drainGroupNow?.with : undefined;
+            this.log.info(
+                { followVideo: false },
+                others?.length
+                    ? `Follow Video off: out of its A/V group with ${others.join(', ')}, its own target`
+                    : 'Follow Video off: its own target (it was in no A/V group)',
+            );
+        } else if (this.childProcess) this.followVideoOnUnlogged = true;
+        else
+            this.log.info(
+                { followVideo: true },
+                'Follow Video on: in its A/V group, if any, from the next start',
+            );
         this.services?.drainChanged?.();
     }
 
     /** The engine's group target (ns, below 0 too; DRAIN_GROUP_ALONE_NS: alone) on every drain
      *  element, refreshed every 2 s while grouped; the group, for the Latency target row. */
     async applyLatencyGroupTarget(targetNs: number, group?: DrainGroupView): Promise<void> {
+        this.drainGroupNow = group;
+        if (this.followVideoOnUnlogged && !group?.own) {
+            this.followVideoOnUnlogged = false;
+            this.log.info(
+                { followVideo: true },
+                group?.with?.length
+                    ? `Follow Video on: back in its A/V group with ${group.with.join(', ')}`
+                    : 'Follow Video on: in no A/V group, its own target as before',
+            );
+        }
         this.timing.setDrainGroup(group);
         for (const name of this.drainElementNames()) {
             await this.setElementProperty(
@@ -273,6 +308,7 @@ export abstract class GstPluginBase extends EventEmitter implements PluginModule
     async onInit(config: Record<string, unknown>, services?: ModuleServices): Promise<void> {
         this.config = config;
         this.services = services ?? null;
+        this.followVideoActed = this.followsVideo();
         // Once per instance: a logger pipes a stream into stderr for good, and a restart that
         // applies changed settings runs onInit again (B-191).
         if (services?.instanceId && this.log === defaultLog) {
@@ -839,6 +875,7 @@ export abstract class GstPluginBase extends EventEmitter implements PluginModule
     async onStop(): Promise<void> {
         this.houseClockUnbind?.();
         this.houseClockSent = '';
+        this.followVideoOnUnlogged = false;
         this.liveness.stop();
         this.notAnsweringOver = null;
         this.vuStall.reset();

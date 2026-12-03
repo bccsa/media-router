@@ -263,7 +263,12 @@ export function connectorHasEdid(
         (e) => /^card\d+-/.test(e) && e.replace(/^card\d+-/, '') === connectorName,
     );
     if (!entry) return undefined;
+    // Only a connected HDMI or DisplayPort screen owes an EDID: a DSI panel or a Writeback
+    // connector has none by design.
+    if (!/^(HDMI|DP)-/.test(connectorName)) return undefined;
     try {
+        if (fs.readFileSync(path.join(dir, entry, 'status'), 'utf-8').trim() !== 'connected')
+            return undefined;
         // sysfs reports size 0 for this binary attribute whatever it holds, so
         // read it rather than stat it.
         const edid = fs.readFileSync(path.join(dir, entry, 'edid'));
