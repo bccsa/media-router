@@ -932,6 +932,43 @@ describe('GstPluginBase: the Follow Video log (#874 review)', () => {
             'Follow Video on: in no A/V group, its own target as before',
         ]);
     });
+
+    it('off, on, off before the regroup: the cancelled on is logged as such, no group wrongly denied (re-review 3)', async () => {
+        const { mod, lines } = running();
+        await mod.applyLatencyGroupTarget(180e6, { with: ['Video Player'] });
+        await mod.onLiveConfigUpdate({ followVideo: false });
+        await mod.applyLatencyGroupTarget(DRAIN_GROUP_ALONE_NS, { own: true });
+        await mod.onLiveConfigUpdate({ followVideo: true });
+        await mod.onLiveConfigUpdate({ followVideo: false }); // inside the 50 ms window
+        await mod.applyLatencyGroupTarget(DRAIN_GROUP_ALONE_NS, { own: true });
+        expect(lines()).toEqual([
+            'Follow Video off: out of its A/V group with Video Player, its own target',
+            'Follow Video on, then off again: its own target as before',
+        ]);
+    });
+
+    it('a stop drops an on the regroup had not logged; an on while stopped is logged at once (re-review 3)', async () => {
+        const { mod, lines } = running();
+        await mod.applyLatencyGroupTarget(180e6, { with: ['Video Player'] });
+        await mod.onLiveConfigUpdate({ followVideo: false });
+        await mod.applyLatencyGroupTarget(DRAIN_GROUP_ALONE_NS, { own: true });
+        await mod.onLiveConfigUpdate({ followVideo: true });
+        Object.assign((mod as unknown as { childProcess: object }).childProcess, {
+            stop: vi.fn(async () => undefined),
+        });
+        await mod.onStop();
+        await mod.onLiveConfigUpdate({ followVideo: false });
+        await mod.onLiveConfigUpdate({ followVideo: true });
+        Object.assign(mod as unknown as Record<string, unknown>, {
+            childProcess: { isRunning: true, setProperty: vi.fn(async () => undefined) },
+        });
+        await mod.applyLatencyGroupTarget(180e6, { with: ['Video Player'] }); // first tick after the start
+        expect(lines()).toEqual([
+            'Follow Video off: out of its A/V group with Video Player, its own target',
+            'Follow Video off: its own target (it was in no A/V group)',
+            'Follow Video on: in its A/V group, if any, from the next start',
+        ]);
+    });
 });
 
 describe('GstPluginBase.applyLatencyGroupTarget', () => {

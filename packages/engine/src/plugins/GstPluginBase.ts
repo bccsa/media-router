@@ -192,15 +192,21 @@ export abstract class GstPluginBase extends EventEmitter implements PluginModule
     private followVideoOnUnlogged = false;
 
     /** A Follow Video change regroups within the engine's coalescing delay (B-261); no restart.
-     *  Logged once per change: off at once, on at the regroup. */
+     *  Logged once per change: off at once, on at the regroup (stopped: at once). */
     protected applyFollowVideoLiveUpdate(changes: Record<string, unknown>): void {
         if (!('followVideo' in changes)) return;
         const was = this.followVideoActed;
         Object.assign(this.config, { followVideo: changes.followVideo });
         if (this.followsVideo() === was) return;
         this.followVideoActed = !was;
-        this.followVideoOnUnlogged = !was;
-        if (was) {
+        if (was && this.followVideoOnUnlogged) {
+            // An on the regroup had not yet logged: the off before it named the group.
+            this.followVideoOnUnlogged = false;
+            this.log.info(
+                { followVideo: false },
+                'Follow Video on, then off again: its own target as before',
+            );
+        } else if (was) {
             const others = this.childProcess ? this.drainGroupNow?.with : undefined;
             this.log.info(
                 { followVideo: false },
@@ -208,7 +214,12 @@ export abstract class GstPluginBase extends EventEmitter implements PluginModule
                     ? `Follow Video off: out of its A/V group with ${others.join(', ')}, its own target`
                     : 'Follow Video off: its own target (it was in no A/V group)',
             );
-        }
+        } else if (this.childProcess) this.followVideoOnUnlogged = true;
+        else
+            this.log.info(
+                { followVideo: true },
+                'Follow Video on: in its A/V group, if any, from the next start',
+            );
         this.services?.drainChanged?.();
     }
 
@@ -864,6 +875,7 @@ export abstract class GstPluginBase extends EventEmitter implements PluginModule
     async onStop(): Promise<void> {
         this.houseClockUnbind?.();
         this.houseClockSent = '';
+        this.followVideoOnUnlogged = false;
         this.liveness.stop();
         this.notAnsweringOver = null;
         this.vuStall.reset();
