@@ -803,6 +803,54 @@ describe('DrainGroupLoop: one sender over two links of different latency (fix B,
         );
     });
 
+    it('a deleted member ends its split with a log line, as at a stop (re-review 1)', () => {
+        const ms: Record<string, number> = { 'vp-srt': 220, 'dec-srt': 700, 'dec-rist': 1535 };
+        let ids = Object.keys(ms);
+        const log = vi.fn();
+        const loop = new DrainGroupLoop({
+            members: () => ids.map((id) => member(id, id.startsWith('vp'), ms[id]).m),
+            edges: () =>
+                links.filter((x) => x.sinkModuleId !== 'vp-rist' && ids.includes(x.sinkModuleId)),
+            keyOf: keys,
+            log,
+        });
+        loop.tick();
+        ids = ['dec-srt', 'dec-rist']; // the only player deleted
+        loop.forget('vp-srt');
+        loop.tick();
+        expect(log.mock.calls.map((c) => c[0] as string)).toEqual([
+            expect.stringContaining('each link in sync on its own'),
+            'DEC-RIST, DEC-SRT, vp-srt: no longer split by link: its group changed',
+        ]);
+    });
+
+    it('a member deleted and made again with no tick between keeps its split hysteresis (re-review 1)', () => {
+        // Four members split; one deleted and made again before the next tick, now 955 ms apart.
+        const four: Record<string, number> = {
+            'vp-srt': 220,
+            'dec-srt': 700,
+            'vp-rist': 1150,
+            'dec-rist': 1535,
+        };
+        const vp = member('vp-srt', true);
+        const loop2 = new DrainGroupLoop({
+            members: () =>
+                Object.keys(four).map((id) =>
+                    id === 'vp-srt'
+                        ? { ...vp.m, publishedMs: four[id] }
+                        : member(id, id.startsWith('vp'), four[id]).m,
+                ),
+            edges: () => links,
+            keyOf: keys,
+            log: vi.fn(),
+        });
+        loop2.tick();
+        loop2.forget('vp-srt');
+        four['vp-srt'] = 580;
+        loop2.tick();
+        expect(vp.applied.at(-1)?.[1]).toMatchObject({ linksMs: 955 });
+    });
+
     it('a member a split leaves alone is told so: the RIST decoder with no RIST player', () => {
         const ms: Record<string, number> = { 'vp-srt': 220, 'dec-srt': 700, 'dec-rist': 1535 };
         const m = Object.fromEntries(

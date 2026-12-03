@@ -157,7 +157,8 @@ export class DrainGroupLoop {
     }
 
     /** A module deleted, or every module with no id (destroyAll): what it was told and logged goes,
-     *  so a module made again under the same id is told afresh. */
+     *  so a module made again under the same id is told afresh. A link split stays with its group:
+     *  the next tick ends or keeps it, as at a stop. */
     forget(id?: string): void {
         if (id === undefined) {
             this.key = this.keys = '';
@@ -169,7 +170,6 @@ export class DrainGroupLoop {
         }
         this.alone.delete(id);
         this.logged.delete(id);
-        for (const sig of [...this.split]) if (sig.split(' ').includes(id)) this.split.delete(sig);
     }
 
     tick(): void {
