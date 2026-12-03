@@ -29,7 +29,7 @@ export function draggedNodes(event: NodeDragPayload): Node[] {
 export function useGraphDrag(
     engineId: () => string,
     activeDrags: Set<string>,
-    onTagsMoved?: (moved: TagMove[]) => void,
+    onTagsMoved: (moved: TagMove[]) => void,
 ) {
     function onNodeDragStart(event: NodeDragPayload) {
         for (const n of draggedNodes(event)) activeDrags.add(n.id);
@@ -41,7 +41,7 @@ export function useGraphDrag(
         const tags = moved.filter((n) => n.type === XREF_NODE_TYPE);
         const modules = moved.filter((n) => n.type !== XREF_NODE_TYPE);
         if (tags.length > 0) {
-            onTagsMoved?.(tags.map((n) => ({ key: n.id, x: n.position.x, y: n.position.y })));
+            onTagsMoved(tags.map((n) => ({ key: n.id, x: n.position.x, y: n.position.y })));
         }
         if (modules.length === 0) return;
         patch.modulePositions(

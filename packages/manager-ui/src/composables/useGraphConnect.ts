@@ -94,7 +94,7 @@ const endsOf = (c: Connection): [PortRef, PortRef] => [
 export function useGraphConnect(
     engineId: () => string,
     engine: ComputedRef<EngineState | undefined>,
-    onPaneDrop?: (origin: LinkOrigin, x: number, y: number) => void,
+    onPaneDrop: (origin: LinkOrigin, x: number, y: number) => void,
 ) {
     const toast = useToast();
     let origin: LinkOrigin | null = null;
@@ -130,7 +130,7 @@ export function useGraphConnect(
     function onConnectEnd(event?: MouseEvent | TouchEvent) {
         const from = origin;
         origin = null;
-        if (!from || connected || !event || !onPaneDrop) return;
+        if (!from || connected || !event) return;
         const at = releasePoint(event);
         if (at && isEmptyPane(document.elementFromPoint(at.x, at.y))) onPaneDrop(from, at.x, at.y);
     }

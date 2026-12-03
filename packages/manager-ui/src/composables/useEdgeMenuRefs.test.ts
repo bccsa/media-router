@@ -47,10 +47,10 @@ const click = (edgeId: string) => ({
     edge: { id: edgeId },
 });
 
-function setup(withRefs = true) {
+function setup() {
     const refs: EdgeMenuRefs = { openTagMenu: vi.fn(), setTagged: vi.fn() };
     const onClickOpen = vi.fn();
-    const menu = useEdgeMenu(() => 'eng-1', engine, onClickOpen, withRefs ? refs : undefined);
+    const menu = useEdgeMenu(() => 'eng-1', engine, onClickOpen, refs);
     const actions = () => menu.edgeMenuItems.value.map((i) => i.action);
     return { menu, refs, onClickOpen, actions };
 }
@@ -77,12 +77,6 @@ describe('useEdgeMenu with cross-reference tags', () => {
         menu.onEdgeClick(click('ts'));
         expect(actions()).toEqual(['editLabel', 'showAsRef', '', 'delete']);
         menu.onEdgeClick(click('pcm'));
-        expect(actions()).not.toContain('showAsRef');
-    });
-
-    it('offers nothing new without cross-reference hooks', () => {
-        const { menu, actions } = setup(false);
-        menu.onEdgeClick(click('aud'));
         expect(actions()).not.toContain('showAsRef');
     });
 

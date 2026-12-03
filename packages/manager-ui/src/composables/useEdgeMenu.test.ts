@@ -57,7 +57,7 @@ const click = (edgeId: string) => ({
 
 function setup() {
     const onClickOpen = vi.fn();
-    const menu = useEdgeMenu(() => 'eng-1', computed(makeEngine), onClickOpen);
+    const menu = useEdgeMenu(() => 'eng-1', computed(makeEngine), onClickOpen, noTagHooks());
     return { menu, onClickOpen };
 }
 

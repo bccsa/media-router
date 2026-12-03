@@ -104,7 +104,7 @@ describe('useGraphConnect', () => {
 
     function setup() {
         const engine = computed(() => makeEngine());
-        return useGraphConnect(() => 'eng-1', engine);
+        return useGraphConnect(() => 'eng-1', engine, vi.fn());
     }
 
     it('onConnect persists a valid drag from either end', () => {
