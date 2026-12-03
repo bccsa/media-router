@@ -125,10 +125,16 @@ export function buildV4l2SourceForModes(
     const tail =
         `queue leaky=2 max-size-buffers=4 max-size-time=0 max-size-bytes=0 ! ` +
         `videorate drop-only=true skip-to-first=true ! ${rateCaps('video/x-raw', framerate)} ! ${stage}`;
+    // Given 4:2:2, the convert hands x264enc Y444 and it makes High 4:4:4, which the Pi 4 decoder
+    // refuses (MR-075): a software encoder gets I420. Behind the software stage only, as below.
+    const toI420 =
+        impl === 'software' && stage === softwareScaleStage(width, height)
+            ? ' ! video/x-raw,format=I420'
+            : '';
     if (!mode) {
         // Probe failed or the device names nothing we can pin — let v4l2src
         // negotiate freely and rely on the conversion tail to bridge.
-        return `${src} ! ${queue} ! ${tail}`;
+        return `${src} ! ${queue} ! ${tail}${toI420}`;
     }
     // Pick the closest framerate the device actually offers for the chosen
     // mode. `videorate` then conforms it to `framerate` for the encoder, or
@@ -185,7 +191,10 @@ export function buildV4l2SourceForModes(
         // removed; re-add one only together with the kernel-level fix.
         return `${src} ! image/jpeg,width=${mode.width},height=${mode.height},framerate=${captureFps}/1${preDrop} ! ${queue} ! jpegparse ! jpegdec ! ${tail}${colorimetry}`;
     }
-    return `${src} ! video/x-raw,format=${gstVideoFormat(mode.pixelFormat)},width=${mode.width},height=${mode.height},framerate=${captureFps}/1 ! ${queue} ! ${tail}`;
+    const format = gstVideoFormat(mode.pixelFormat);
+    // x264enc takes I420, NV12 and YV12 (4:2:0 8-bit) as they are.
+    const i420 = ['I420', 'NV12', 'YV12'].includes(format) ? '' : toI420;
+    return `${src} ! video/x-raw,format=${format},width=${mode.width},height=${mode.height},framerate=${captureFps}/1 ! ${queue} ! ${tail}${i420}`;
 }
 
 /**
