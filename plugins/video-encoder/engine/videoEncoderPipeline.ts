@@ -18,18 +18,15 @@ function softwareScaleStage(width: number, height: number): string {
 export { pickCaptureMode, type CaptureMode } from './captureModes.js';
 
 /**
- * Whole colorimetry for the encoder input on the MJPG rung. `jpegdec` labels
- * its frames with only what a JPEG states — full range and the BT.601 matrix,
- * transfer and primaries UNKNOWN (`1:4:0:0`) — and x264enc writes that partial
- * description straight into the SPS VUI. GStreamer 1.28's `v4l2h264dec` (the
- * Pi 4 hardware decoder) offers a fixed list of whole colorimetries on its
- * sink pad, so when `h264parse` reads that VUI about a second into the stream
- * the decoder refuses the caps and the player stops "not-negotiated", on every
- * retry. Pinned after the software `videoconvert`, the convert does the real
- * range/matrix conversion (not a relabel). GStreamer's own default by height:
- * BT.709 above SD, BT.601 at SD.
+ * Software encoders only (#868): x264enc writes jpegdec's partial `1:4:0:0` into the VUI and the
+ * Pi 4 v4l2h264dec refuses it (x265enc writes it too). The Pi 4 and VA encoders write no colour
+ * description, so there the conversion would only correct levels (+1.3 cores on a Pi 4).
  */
-export function encoderInputColorimetry(height: number): 'bt709' | 'bt601' {
+export function encoderInputColorimetry(
+    height: number,
+    impl: ImplId,
+): 'bt709' | 'bt601' | undefined {
+    if (impl !== 'software') return undefined;
     return height > 576 ? 'bt709' : 'bt601';
 }
 
@@ -84,6 +81,7 @@ export function buildV4l2SourceForModes(
     framerate: number,
     modes: CaptureMode[] | undefined,
     scaleStage: string = softwareScaleStage(width, height),
+    impl: ImplId = 'software',
 ): string {
     // `do-timestamp=true` (v1 parity): stamp each captured buffer with the
     // pipeline clock at capture time instead of trusting driver timestamps.
@@ -160,6 +158,14 @@ export function buildV4l2SourceForModes(
     // and the tail's scale stage does the conforming. A raw mode's format is
     // GStreamer's name for its fourcc, as v4l2src gives it (B-189).
     if (mode.pixelFormat === 'MJPG') {
+        // I420 keeps 4:2:0 8-bit: with the colorimetry alone the convert picks Y444_10LE, and the
+        // High 4:4:4 stream x264enc then makes is refused by the Pi 4 decoder too. No pin behind a
+        // hardware stage: its caps must touch the encoder (vapostproc's VA memory).
+        const pin =
+            stage === softwareScaleStage(width, height)
+                ? encoderInputColorimetry(height, impl)
+                : undefined;
+        const colorimetry = pin ? ` ! video/x-raw,format=I420,colorimetry=${pin}` : '';
         // `jpegparse` re-frames the stream on the actual JPEG markers instead
         // of trusting the driver's buffer boundaries. Load-bearing for the ATEM
         // Mini Pro: it can latch into a state where every UVC frame arrives
@@ -177,12 +183,6 @@ export function buildV4l2SourceForModes(
         // WirePlumber's V4L2 monitor disabled and audio off it STILL wedged
         // (2026-09-02). A seam that probed it and ignored the answer was
         // removed; re-add one only together with the kernel-level fix.
-        // Colorimetry pin only behind the software stage: a hardware stage's
-        // caps must touch the encoder (vapostproc's VA memory).
-        const colorimetry =
-            stage === softwareScaleStage(width, height)
-                ? ` ! video/x-raw,colorimetry=${encoderInputColorimetry(height)}`
-                : '';
         return `${src} ! image/jpeg,width=${mode.width},height=${mode.height},framerate=${captureFps}/1${preDrop} ! ${queue} ! jpegparse ! jpegdec ! ${tail}${colorimetry}`;
     }
     return `${src} ! video/x-raw,format=${gstVideoFormat(mode.pixelFormat)},width=${mode.width},height=${mode.height},framerate=${captureFps}/1 ! ${queue} ! ${tail}`;
@@ -217,6 +217,7 @@ export function buildV4l2Source(
     height: number,
     framerate: number,
     scaleStage: string = softwareScaleStage(width, height),
+    impl: ImplId = 'software',
 ): string {
     let modes: CaptureMode[] | undefined;
     try {
@@ -228,5 +229,5 @@ export function buildV4l2Source(
     } catch {
         /* probe failed — leave `modes` undefined for bare negotiation */
     }
-    return buildV4l2SourceForModes(device, width, height, framerate, modes, scaleStage);
+    return buildV4l2SourceForModes(device, width, height, framerate, modes, scaleStage, impl);
 }
