@@ -3,6 +3,93 @@
 Operator-facing notes per release, newest first. What changed on the box,
 what to expect, what to do. Engineering detail is in `docs/adr/`.
 
+A `## v2.0.0.N` section that is in the tagged commit becomes the notes of the GitHub
+pre-release created when tag v2.0.0.N is pushed (`.github/workflows/release-on-tag.yml`);
+without one, GitHub's generated notes are used. Write the section before tagging: a later
+edit does not update a release that exists. Keep those sections free of internal detail:
+no box, site or host names, no addresses, no internal tracker ids.
+
+## v2.0.0.105 — 2026-12-04
+
+One RAUC bundle per machine (Raspberry Pi 4, Raspberry Pi 5, Intel x86, generic x86), plus the matching install images. These notes compare it with v2.0.0.104. To roll back, install v2.0.0.104 from the Device Manager.
+
+### Features
+- **Routing editor: pages and cross-reference tags (#873, for #871).**
+  - A tab strip at the bottom of the routing editor. Pages can be added, renamed, reordered and deleted. A delete asks which page gets the modules.
+  - "Move to `<page>`" and "Move to new page" in the module and selection menus. A move that would split a PipeWire (302M PCM) wire across pages is blocked, with a reason.
+  - A wire between modules on different pages is drawn as a tag pair: an output tag at the source port and an input tag at the sink port. A tag shows a number, or a name if someone gives it one.
+  - Tap a tag to jump to its other end, unlink it, or link to another page. The Delete key never removes tags.
+  - New and cloned modules land on the current page. The Modules finder searches all pages.
+  - The layout is stored in the profile under a new `editor` key. It is saved, exported, copied and versioned with the profile, and sent to engines, which store it and ignore it. Engines from v2.0.0.95 to v2.0.0.104 are safe with a v105 manager.
+  - Hardening:
+    - Only a rollback replaces the whole layout; browsers and engines make single edits.
+    - An import keeps the layout's valid entries for the imported graph. A layout still over 256 KB gets the default single page, and the import shows a note; the graph is always imported.
+    - Unusual module or port ids cannot make the layout loop.
+  - Known behaviour: a rollback to a profile version saved before pages existed resets the layout to one page.
+- **Follow Video (#874).**
+  - A new per-output setting on the Audio Output (302M) and the Audio Decoder. It is on by default, so nothing changes until someone turns it off.
+  - On: the output stays in its A/V group and keeps lip sync with the Video Player, as in v104. It may be held up to 1 s above its own latency target.
+  - Off: the output leaves its group and runs at its own target. The Latency target row ends "its own target (Follow Video off)". No restart is needed.
+  - The regroup is immediate, but an output that was held 1 s high plays down to its own target at 0.5 %, which takes about 4-5 minutes.
+  - With two video links of one sender timeline, turning Follow Video off on one link's audio output stops the per-link split, so that link's Video Player may run up to 1 s later. A translation station with one ingest is not affected.
+- **Video Player display status (#865, closes #866).**
+  - The Display section shows three new rows: Screen mode, Video (coded size) and Scaling (for example "scaled to fit 1024x576, black bars top and bottom").
+  - If the screen sends no EDID, the Screen mode row says so and says to check the cable. This is the usual sign of a damaged HDMI cable: a 4:3 fallback mode, and no HDMI audio.
+  - The rows also appear when Display is unset. The EDID note shows only for a connected HDMI or DP screen, not for a DSI panel. A modeline in weston.ini is read correctly. The video size is cleared when the player stops.
+- **ClarioCast and its listener app.**
+  - New ClarioCast settings: a venue id (derived per box), the sync range, a starting sync delay per venue and per channel, and a volume boost limit. They reach the listener apps through config.json and apply live, with no stream restarted. Their defaults keep v104's listener behaviour.
+  - Listener web app: playback continues when the phone's screen turns off; a privacy policy page at /privacy, never stored on the device; the slider knob no longer shows through the player's overlays; layout and focus fixes for phones on their side.
+  - One pipeline per stream is kept: a dead, dark or non-Opus input does not stop the other streams.
+  - The web app is dated by the commit it was built from, so phones never take an older build over a newer one.
+
+### Fixes
+- **Burn-in subtitles no longer hold video back by seconds.** A cue is sent once, then kept alive on the teletext stream's own time.
+- **A source splice no longer adds latency to the outputs.** When a source looped or spliced, every muxer fed by a transcoder rose by about 190 ms for 3-4.5 minutes, and every such RIST output's latency budget ratcheted up. A short content gap is no longer treated as a stall, and a muxer waits on a missing language route only for its own gap.
+- **Copied profiles show their modules as running after a profile switch** (manager). Before, the modules of a just-activated copied profile could stay shown as stopped.
+- **Pi 4 Video Player: no green band.** waylandsink sends no interlace flags on progressive video and never wraps a padded buffer as wl_shm. This also stops the lateness from slowly growing.
+- **The Video Player stays visible after a weston restart.** The kiosk background always stays below every app.
+- **x86 boxes with a second disk boot from the right disk.**
+  - GRUB, the initramfs and the mounts use only the disk GRUB booted from, even when another disk carries the same partition labels or is a dd clone.
+  - The update bundle carries an install check that refuses an update whose target slot is on a different disk; this applies when updating from v98-v104 too.
+  - Limit: a v98-v104 box with a second labelled disk cannot take v105 until that disk is removed or wiped.
+- **Installer and partition resize:** an ISO install grows root_b and recreates the data partition; the resize script gets the partition number from lsblk.
+- **Mixer inputs behind an Audio Transcoder or Audio Processing no longer resample twice (#876, #878, #879).**
+  - Before, such a mixer input could stay at "Clock correction ... (source)" for good and resample audio already on house rate; on a loaded Pi 4 that costs about 1 % of a core per input.
+  - The 302M leaf of the Audio Transcoder, and Audio Processing with one programme source and no key, now stamp by sample count.
+  - As a backstop, an engaged decode ASRC returns to bypass once its source is back on house rate for 60 s ("source clock back on house rate: passing unchanged").
+  - Known limit (#877): a source 100-200 ppm off can still leave a mixer input engaged at under 1 ppm.
+- **MJPG capture on boxes that encode in software: full colour description (#868, part of #867).**
+  - A Pi 4 Video Player refused H.264 streams from MJPG capture boxes that encode with x264 (a Pi 5, or an x86 box on x264): no picture, "Internal data stream error". Such a box now converts the picture to TV-range BT.709 (BT.601 at SD), 4:2:0 8-bit (I420), before encoding, and labels the stream fully.
+  - The same rule covers the x265 and AV1 software encoders, which are not on the v105 images, so it is not tested there.
+  - Cost: a software colour conversion on every frame, about +0.45 core at 1080p25 on a Pi 5 (measured on a development build, not on the v105 image).
+  - Pi 4 capture boxes (hardware encoder) and the Intel VA encoder are unchanged from v104: no conversion and no extra CPU.
+- **Raw 4:2:2 captures on boxes that encode in software play on a Pi 4 (#883).** A Video Encoder on x264 capturing a raw YUYV, NV16 or UYVY mode made High 4:4:4 streams, which a Pi 4 Video Player cannot play. Such captures are now converted to I420 before encoding. 4:2:0 captures, MJPG captures and the Pi 4 and VA encoders are unchanged.
+- **Hardware decoder caps refusal is named (#869, part of #867).** When the Pi 4 hardware decoder refuses the stream format, the Video Player card says so ("Hardware decoder ... refused the stream format (not-negotiated)") instead of "Internal data stream error". The player still retries, and the picture comes back once the source is fixed.
+- **A stop during a module's start no longer orphans it (#822, closes #821).** A Restart, Stop or Disable that landed while a module was still starting could leave a hidden copy running, holding its port. Start, stop and destroy now run one at a time per module.
+- **Serial getty skipped on serial ports with no UART behind them.** A ttyS port that reports no UART (for example on a virtual machine) no longer restarts a getty every 10 s. Real serial consoles on the Pi 4, Pi 5 and x86 are unchanged.
+
+### Deploy notes
+- The update is the usual RAUC A/B update.
+- The fix for modules shown as stopped after a profile switch is in the manager: it takes effect where the managing manager runs v105. An engine reconnect clears the display on an older manager.
+- Follow Video is on by default. Turn it off only on outputs where headphone latency matters more than lip sync, such as a translation station's headphones.
+- ClarioCast listeners (web app):
+  - A listener offline or paused for 5 minutes goes back to the channel list; reopen the channel and press Play. v104 retried forever.
+  - The app does not run inside Facebook, Instagram, Messenger, LinkedIn, LINE, WeChat, Snapchat or TikTok in-app browsers, or in Android in-app web views; open the link or QR code in Safari or Chrome.
+  - A phone that used the v104 app keeps it until all its tabs are closed.
+
+### Known limitations
+- After a reboot, SRT and RIST inputs can show "Source clock off by 100 ppm" for up to about an hour while the box's clock is corrected gradually. It is harmless and clears by itself.
+- x86: resize-rootfs.service shows as failed after every boot. It changes nothing.
+- x86: a box running from slot A does not fall back to slot B by itself if it hangs at boot; choose "Slot B" in the 5-second GRUB menu.
+- MJPG captures on a Pi 4 box (such as an ATEM) keep v104's levels: blacks crushed and whites clipped. The Pi 4 encoder driver does not pass the full-range colour description on, so players read the stream as TV range. The Intel VA encoder is expected to behave the same (not measured).
+- Known engine follow-ups: a Stop in the stop half of a consumer bounce can leave the module running (a second Stop clears it); a Restart that runs just after a start ends can be dropped.
+
+### Tested
+- Raspberry Pi 4: install and boot; the video encoder paths and ClarioCast per stream on real capture devices.
+- x86 (legacy BIOS) under a v2.0.0.101 manager: install and two boots; 30-minute soak with seven ClarioCast streams; the listener app's browser path end to end; CPU unchanged from v104.
+- Raspberry Pi 5 and generic x86 bundles: built and verified (signature, version, adaptive updates), not boot-tested.
+
+
 ## Unreleased — house-clock timing, Phase 5 (v2.0.0.104)
 
 Draft: Phase 5 is being built. Lines are added as its parts land.

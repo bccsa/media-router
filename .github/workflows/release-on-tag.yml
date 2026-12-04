@@ -1,0 +1,59 @@
+name: Release on tag
+
+# A pushed v2.0.0.* tag becomes a GitHub pre-release (v2 is alpha). Its notes are the
+# "## <tag>" section of docs/release-notes.md at the tag, else GitHub's generated notes.
+# GitHub runs this only for a tag on a commit that contains this file, and only when at
+# most three tags are pushed at once; run it by hand with the tag to catch up a missed one.
+on:
+    push:
+        tags: ['v2.0.0.*']
+    workflow_dispatch:
+        inputs:
+            tag:
+                description: 'Existing tag to release, for example v2.0.0.106'
+                required: true
+
+permissions:
+    contents: write
+
+jobs:
+    release:
+        runs-on: ubuntu-latest
+        steps:
+            - uses: actions/checkout@v4
+              with:
+                  ref: ${{ inputs.tag || github.ref }}
+                  fetch-depth: 0
+                  persist-credentials: false
+
+            - name: Create the pre-release
+              env:
+                  GH_TOKEN: ${{ github.token }}
+                  TAG: ${{ inputs.tag || github.ref_name }}
+              run: |
+                  set -eu
+                  if gh release view "$TAG" > /dev/null 2>&1; then
+                      echo "Release $TAG already exists; nothing to do."
+                      exit 0
+                  fi
+                  # The highest earlier version among the tags this tag contains.
+                  prev=$(git tag -l 'v2.0.0.*' --sort=-v:refname --merged "$TAG" | grep -vxF "$TAG" | head -n 1 || true)
+                  # The section from "## <tag>" (followed by a space or the line end) to the next "## ".
+                  if [ -f docs/release-notes.md ]; then
+                      awk -v t="## $TAG" '
+                          /^## / { if (on) exit; if (index($0, t) == 1 && substr($0, length(t) + 1, 1) ~ /^[[:space:]]?$/) { on = 1; next } }
+                          on { print }
+                      ' docs/release-notes.md > notes.md
+                  else
+                      : > notes.md
+                  fi
+                  if grep -q '[^[:space:]]' notes.md; then
+                      if [ -n "$prev" ]; then
+                          printf '\n**Full Changelog**: %s/%s/compare/%s...%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$prev" "$TAG" >> notes.md
+                      fi
+                      gh release create "$TAG" --title "$TAG" --prerelease --verify-tag --notes-file notes.md
+                  elif [ -n "$prev" ]; then
+                      gh release create "$TAG" --title "$TAG" --prerelease --verify-tag --generate-notes --notes-start-tag "$prev"
+                  else
+                      gh release create "$TAG" --title "$TAG" --prerelease --verify-tag --generate-notes
+                  fi
