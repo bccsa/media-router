@@ -19,7 +19,7 @@ import {
     type InputEntry,
 } from './mpegtsMuxerPipeline.js';
 import { MpegTsMuxerModule } from './MpegTsMuxerModule.js';
-import { ignoredOffsets } from './muxerInputs.js';
+import { ignoredOffsets, MAX_INPUTS } from './muxerInputs.js';
 import {
     MAX_ES_PID,
     MIN_ES_PID,
@@ -109,9 +109,10 @@ describe('mpegtsMuxerPipeline helpers', () => {
                 { id: 'input-0', key: 0, label: 'Input 1', name: '', language: '' },
             ]);
         });
-        it('clamps to the schema maxItems (16 — one PID slot per class per input)', () => {
-            const many = Array.from({ length: 20 }, () => ({}));
-            expect(inputEntries({ inputs: many })).toHaveLength(16);
+        it('clamps to the schema maxItems (32)', () => {
+            const many = Array.from({ length: 40 }, () => ({}));
+            expect(inputEntries({ inputs: many })).toHaveLength(32);
+            expect(inputEntries({ inputs: many }).at(-1)!.id).toBe('input-31');
         });
 
         describe('legacy configs (videoStreams / audioStreams, pre-generic)', () => {
@@ -971,7 +972,7 @@ describe('MpegTsMuxerModule', () => {
                 .mediaRouter.configSchema.properties;
             expect(schema.inputs).toMatchObject({
                 type: 'array',
-                maxItems: 16,
+                maxItems: MAX_INPUTS,
                 'x-liveUpdatable': true,
             });
             expect(schema.inputs.items.properties.name).toMatchObject({ type: 'string' });
@@ -1270,14 +1271,14 @@ describe('operator PID (one PID per input) + duplicate checking', () => {
         ).toThrow(/PID 0x1f0 is the metadata PID/);
         expect(configPidConflicts(inputEntries({ inputs: [{ pid: 0x1f0 }] }))).toHaveLength(1);
         expect(configPidConflicts(inputEntries({ inputs: [{ pid: 0x1ed }] }))).toEqual([]);
-        // Automatic PIDs step over it (16 inputs: 0x100..0x178).
+        // Automatic PIDs step over it (32 inputs: 0x100..0x200, skipping 0x1f0).
         expect(
-            configPidConflicts(inputEntries({ inputs: Array.from({ length: 16 }, () => ({})) })),
+            configPidConflicts(inputEntries({ inputs: Array.from({ length: 32 }, () => ({})) })),
         ).toEqual([]);
     });
 
-    it('automatic PIDs never conflict with each other (16 inputs)', () => {
-        const sources = Array.from({ length: 16 }, (_, i) => ({
+    it('automatic PIDs never conflict with each other (32 inputs)', () => {
+        const sources = Array.from({ length: 32 }, (_, i) => ({
             sinkPortId: `input-${i}`,
             port: 40001 + i,
         }));

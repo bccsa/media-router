@@ -52,7 +52,7 @@ const LEGACY_AUDIO_PORT_PREFIX = 'audio-';
 const OUTPUT_PORT_ID = 'mpegts-out';
 
 /** Generic input count cap — the schema's `inputs.maxItems`. */
-export const MAX_INPUTS = 16;
+export const MAX_INPUTS = 32;
 /** Legacy list caps (the old schema's maxItems), kept so old configs read the same. */
 const LEGACY_MAX_STREAMS: Record<'video' | 'audio', number> = { video: 8, audio: 16 };
 
