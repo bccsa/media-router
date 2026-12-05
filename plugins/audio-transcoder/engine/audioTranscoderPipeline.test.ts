@@ -165,12 +165,46 @@ describe('buildPipeline (audio transcoder)', () => {
     });
 });
 
+describe('buildPipeline — channel count', () => {
+    const build = (channels: number, outs = outputs('aac', 'opus', 'pcm')) =>
+        buildPipeline({ source: SOURCE, outputs: outs, channels, volume: 1, tsAlignment: 7 })!
+            .pipeline;
+
+    it('pins the module channel count on the trunk even without a channel map (mono mixdown)', () => {
+        expect(build(1)).toContain('audioconvert ! audio/x-raw,channels=1 ! volume name=vol');
+        expect(build(2)).toContain('audioconvert ! audio/x-raw,channels=2 ! volume name=vol');
+    });
+
+    it.each([0, 3, NaN])('a junk module channel count (%s) falls back to stereo', (channels) => {
+        expect(build(channels)).toContain(
+            'audioconvert ! audio/x-raw,channels=2 ! volume name=vol',
+        );
+    });
+
+    it('an AAC channel override re-pins its own leaf only', () => {
+        const outs = outputs('aac', 'aac', 'opus');
+        outs[0].rendition.channels = 1;
+        const p = build(2, outs);
+        expect(p).toContain('audioconvert ! audio/x-raw,channels=1 ! avenc_aac');
+        expect(p.match(/audio\/x-raw,channels=1/g)).toHaveLength(1);
+        expect(p).toContain(
+            't. ! queue leaky=0 max-size-time=500000000 max-size-buffers=0 max-size-bytes=0 flush-on-eos=true ! audioconvert ! avenc_aac',
+        );
+    });
+
+    it('a stereo AAC override up-mixes a mono trunk on that leaf', () => {
+        const outs = outputs('aac');
+        outs[0].rendition.channels = 2;
+        expect(build(1, outs)).toContain('audioconvert ! audio/x-raw,channels=2 ! avenc_aac');
+    });
+});
+
 describe('buildPipeline — the formula demux and the decode ASRC (house-clock WI-P3-12)', () => {
     const FRONT =
         'unixfdsrc socket-path=/tmp/mr-bus-40001-abc123.sock ! mrlateness name=lat_busin_40001_2e8841 reference=house ! queue leaky=2 max-size-time=5000000000 max-size-buffers=0 max-size-bytes=40000000' +
         ' ! mrtsdemux name=demux media=audio ! queue leaky=0 max-size-time=75000000 max-size-buffers=0 max-size-bytes=0';
     const TRUNK =
-        'audioconvert ! volume name=vol volume=1.00 ! level post-messages=true peak-falloff=120 peak-ttl=50000000 interval=100000000 ! tee name=t';
+        'audioconvert ! audio/x-raw,channels=2 ! volume name=vol volume=1.00 ! level post-messages=true peak-falloff=120 peak-ttl=50000000 interval=100000000 ! tee name=t';
     const build = (probedCodec: string, ...codecs: Array<'opus' | 'aac' | 'pcm'>) =>
         buildPipeline({
             source: { ...SOURCE, probedCodec },

@@ -36,6 +36,28 @@ describe('readRenditions', () => {
     });
 });
 
+describe('readRenditions — AAC channel override', () => {
+    const read = (codec: string, channels: unknown) =>
+        readRenditions({ renditions: [{ codec, channels }] })[0].channels;
+
+    it('keeps 1 (mono) and 2 (stereo) on AAC renditions', () => {
+        expect(read('aac', 1)).toBe(1);
+        expect(read('aac', '2')).toBe(2);
+    });
+
+    it('treats 0 ("module setting"), unset and junk as no override', () => {
+        expect(read('aac', 0)).toBeUndefined();
+        expect(read('aac', undefined)).toBeUndefined();
+        expect(read('aac', 6)).toBeUndefined();
+        expect(read('aac', 'x; rm')).toBeUndefined();
+    });
+
+    it('ignores the override on Opus and PCM renditions', () => {
+        expect(read('opus', 1)).toBeUndefined();
+        expect(read('pcm', 1)).toBeUndefined();
+    });
+});
+
 describe('renditionLabel', () => {
     it('accepts any bitrate and clamps it to the codec range (#664)', () => {
         const r = readRenditions({

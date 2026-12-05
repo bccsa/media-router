@@ -24,6 +24,9 @@ export interface Rendition {
     inbandFec?: boolean;
     packetLoss?: number;
     audioType?: number;
+    /** AAC channel override (1 = mono mixdown, 2 = stereo); absent = the
+     *  module's `channels`. Opus picks its own coding width; 302M is stereo. */
+    channels?: 1 | 2;
 }
 
 /** A rendition with its allocated bus channel. */
@@ -76,6 +79,7 @@ export function readRenditions(config: Record<string, unknown>): Rendition[] {
             inbandFec: typeof e.inbandFec === 'boolean' ? e.inbandFec : undefined,
             packetLoss: toOptionalNumber(e.packetLoss),
             audioType: toOptionalNumber(e.audioType),
+            channels: codec === 'aac' ? readChannelOverride(e.channels) : undefined,
         };
     });
 }
@@ -93,6 +97,12 @@ export function clampBitrateKbps(codec: string, kbps: unknown): number {
     const n = Math.round(Number(kbps));
     if (!Number.isFinite(n) || n <= 0) return r.default;
     return Math.min(r.max, Math.max(r.min, n));
+}
+
+/** 1 or 2 is an override; anything else (0 = "module setting", unset, junk) is none. */
+function readChannelOverride(value: unknown): 1 | 2 | undefined {
+    const n = Number(value);
+    return n === 1 || n === 2 ? n : undefined;
 }
 
 function toOptionalNumber(value: unknown): number | undefined {

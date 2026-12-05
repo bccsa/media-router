@@ -138,7 +138,7 @@ describe('AudioTranscoderModule.buildPipeline', () => {
                 ' ! mrtsdemux name=demux media=audio' +
                     ' ! queue leaky=0 max-size-time=75000000 max-size-buffers=0 max-size-bytes=0' +
                     ` ! ${chain} ! audioconvert ! mrasrc name=asrc bypass-below-ppm=0.5` +
-                    ' ! audioconvert ! volume name=vol volume=1.00' +
+                    ' ! audioconvert ! audio/x-raw,channels=2 ! volume name=vol volume=1.00' +
                     ' ! level post-messages=true peak-falloff=120 peak-ttl=50000000 interval=100000000 ! tee name=t',
             );
             // One leaf per rendition behind the tee, in order, each its own encoder and bus egress.
@@ -164,7 +164,7 @@ describe('AudioTranscoderModule.buildPipeline', () => {
             pcmBitDepth: 24,
         })!.pipeline;
         expect(p).toContain(
-            ' ! avdec_s302m ! audioconvert ! mrasrc name=asrc bypass-below-ppm=0.5 ! audioconvert ! volume',
+            ' ! avdec_s302m ! audioconvert ! mrasrc name=asrc bypass-below-ppm=0.5 ! audioconvert ! audio/x-raw,channels=2 ! volume',
         );
         expect(p).toContain(
             ' tee name=t t. ! queue leaky=0 max-size-time=500000000 max-size-buffers=0 max-size-bytes=0 flush-on-eos=true' +
@@ -199,6 +199,29 @@ describe('AudioTranscoderModule.buildPipeline', () => {
         );
         // Matrix rows must match the negotiated channel count → pinned caps.
         expect(desc!.pipeline).toContain('audio/x-raw,channels=2');
+    });
+
+    it('channels=1 mixes every rendition down to mono with no channel map; an AAC override narrows one rendition', () => {
+        const { module } = makeModule({});
+        module.probeResult = { codec: 'aac', channels: 2 };
+        const mono = module.buildPipeline({
+            renditions: [{ codec: 'aac', bitrate: 64 }],
+            channels: 1,
+        });
+        expect(mono!.pipeline).toContain('audioconvert ! audio/x-raw,channels=1 ! volume name=vol');
+        const perRendition = module.buildPipeline({
+            renditions: [
+                { codec: 'aac', bitrate: 128 },
+                { codec: 'aac', bitrate: 64, channels: 1 },
+            ],
+            channels: 2,
+        });
+        expect(perRendition!.pipeline).toContain(
+            'audioconvert ! audio/x-raw,channels=2 ! volume name=vol',
+        );
+        expect(perRendition!.pipeline).toContain(
+            'audioconvert ! audio/x-raw,channels=1 ! avenc_aac perfect-timestamp=true bitrate=64000',
+        );
     });
 
     it('matrix input dimension comes from the probe, not a stereo pin (5.1 source)', () => {

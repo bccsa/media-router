@@ -95,6 +95,20 @@
                                 "x-advanced": true,
                                 "title": "Audio Type",
                                 "description": "Auto picks by frame size"
+                            },
+                            "channels": {
+                                "type": "number",
+                                "enum": [0, 1, 2],
+                                "x-enumLabels": {
+                                    "0": "Module setting",
+                                    "1": "Mono (mixdown)",
+                                    "2": "Stereo"
+                                },
+                                "default": 0,
+                                "x-showWhen": "codec=aac",
+                                "x-advanced": true,
+                                "title": "Channels",
+                                "description": "Overrides the module's Channels for this rendition; Mono mixes left and right down"
                             }
                         }
                     }
@@ -125,7 +139,8 @@
                     "minimum": 1,
                     "maximum": 2,
                     "default": 2,
-                    "description": "PCM 302M renditions are stereo"
+                    "title": "Channels",
+                    "description": "Opus/AAC output channels (1 = mono mixdown); an AAC rendition can override it. PCM 302M is always stereo"
                 },
                 "sampleRate": {
                     "type": "number",
