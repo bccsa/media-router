@@ -56,6 +56,7 @@ export interface TranscoderSource {
 export interface AudioTranscoderPipelineInputs {
     source: TranscoderSource;
     outputs: AudioTranscoderOutput[];
+    /** Output width of every rendition: 1 = mono, anything else = stereo. */
     channels: number;
     volume: number; // 0..1.5 gst scale
     tsAlignment: number;
@@ -96,6 +97,23 @@ export function decoderChainFor(codec: string | undefined): string {
     }
 }
 
+/** FFmpeg's lambda per qscale unit (`FF_QP2LAMBDA`). */
+const FF_QP2LAMBDA = 118;
+
+/**
+ * `avenc_aac global-quality` for an AAC VBR rendition: the quality the Luminary
+ * media converter gives `ffmpeg -q:a` for the same bitrate (kbps / 128, 0.1-2,
+ * one decimal), as the lambda ffmpeg stores for it. 64 kbps -> q 0.5 -> 59;
+ * the rate then follows the content (speech at q 0.5: about 88 kbps). The image's
+ * gst-libav patch turns a global quality into FFmpeg's fixed-qscale (VBR) mode;
+ * stock gst-libav keeps the rate control on and encodes at the encoder's default
+ * rate (128 kbps stereo, 69 kbps mono).
+ */
+export function aacVbrGlobalQuality(bitrateKbps: number): number {
+    const q = Number(Math.max(0.1, Math.min(2, bitrateKbps / 128)).toFixed(1));
+    return Math.trunc(FF_QP2LAMBDA * q);
+}
+
 /** Opus/AAC/302M encode tail for one rendition (Opus and AAC: the audio-encoder's element settings —
  *  see issue #676 for the aac-is/aac-ms integer form).
  *
@@ -111,7 +129,15 @@ function encodeTail(
     pcmFormat: S302mFormat,
 ): string {
     if (r.codec === 'aac') {
-        return `audioconvert ! avenc_aac perfect-timestamp=true bitrate=${r.bitrate * 1000} aac-is=0 aac-ms=0 ! mpegtsmux latency=0 alignment=${tsAlignment}`;
+        // A channel override re-pins this leaf's width; its audioconvert does
+        // the mixdown (or up-mix) from the trunk.
+        const pin = r.channels ? ` ! audio/x-raw,channels=${r.channels}` : '';
+        // VBR leaves `bitrate` at the encoder's default, as `ffmpeg -q:a` does:
+        // with a quality set, that default only feeds the psychoacoustic model.
+        const rate = r.vbr
+            ? `global-quality=${aacVbrGlobalQuality(r.bitrate)}`
+            : `bitrate=${r.bitrate * 1000}`;
+        return `audioconvert${pin} ! avenc_aac perfect-timestamp=true ${rate} aac-is=0 aac-ms=0 ! mpegtsmux latency=0 alignment=${tsAlignment}`;
     }
     if (r.codec === 'pcm') {
         return build302mEncodeBranch({ format: pcmFormat, countStamps: true });
@@ -153,16 +179,19 @@ export function buildPipeline(
         ` ! queue leaky=0 max-size-time=${bufferNs} max-size-buffers=0 max-size-bytes=0` +
         ` ! ${decoderChainFor(fe.probedCodec)} ! audioconvert` +
         ` ! ${buildAsrc({ name: ASRC_NAME, bypassBelowPpm: DECODE_BYPASS_PPM })}`;
-    // A connection channel map renders as a `mix-matrix` on the trunk's
-    // audioconvert, with pinned output caps — the matrix row count must
-    // match the negotiated channel count.
+    // The trunk always pins the configured channel count, so every rendition
+    // is encoded at that width (1 = mono downmix by audioconvert). Unpinned,
+    // the encoders took the source's width and `channels` did nothing. A
+    // connection channel map renders as a `mix-matrix` on the same
+    // audioconvert; its row count must match the pinned count.
+    const channels = input.channels === 1 ? 1 : 2;
     const trunkMatrix = fe.channelMap?.length
-        ? mixMatrixClause(fe.channelMap, fe.sourceChannels ?? 2, input.channels) +
-          ` ! audio/x-raw,channels=${input.channels}`
+        ? mixMatrixClause(fe.channelMap, fe.sourceChannels ?? 2, channels)
         : '';
 
     const trunk =
-        `audioconvert${trunkMatrix} ! volume name=vol volume=${input.volume.toFixed(2)}` +
+        `audioconvert${trunkMatrix} ! audio/x-raw,channels=${channels}` +
+        ` ! volume name=vol volume=${input.volume.toFixed(2)}` +
         ' ! level post-messages=true peak-falloff=120 peak-ttl=50000000 interval=100000000' +
         ' ! tee name=t';
 

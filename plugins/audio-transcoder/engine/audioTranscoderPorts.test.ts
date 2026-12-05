@@ -36,6 +36,45 @@ describe('readRenditions', () => {
     });
 });
 
+describe('readRenditions — AAC channel override', () => {
+    const read = (codec: string, channels: unknown) =>
+        readRenditions({ renditions: [{ codec, channels }] })[0].channels;
+
+    it('keeps 1 (mono) and 2 (stereo) on AAC renditions', () => {
+        expect(read('aac', 1)).toBe(1);
+        expect(read('aac', '2')).toBe(2);
+    });
+
+    it('treats 0 ("module setting"), unset and junk as no override', () => {
+        expect(read('aac', 0)).toBeUndefined();
+        expect(read('aac', undefined)).toBeUndefined();
+        expect(read('aac', 6)).toBeUndefined();
+        expect(read('aac', 'x; rm')).toBeUndefined();
+    });
+
+    it('ignores the override on Opus and PCM renditions', () => {
+        expect(read('opus', 1)).toBeUndefined();
+        expect(read('pcm', 1)).toBeUndefined();
+    });
+});
+
+describe('readRenditions — AAC VBR', () => {
+    const read = (codec: string, vbr: unknown) =>
+        readRenditions({ renditions: [{ codec, vbr }] })[0].vbr;
+
+    it('keeps VBR on AAC renditions only when set to true', () => {
+        expect(read('aac', true)).toBe(true);
+        expect(read('aac', false)).toBeUndefined();
+        expect(read('aac', 'true')).toBeUndefined();
+        expect(read('aac', undefined)).toBeUndefined();
+    });
+
+    it('ignores VBR on Opus and PCM renditions', () => {
+        expect(read('opus', true)).toBeUndefined();
+        expect(read('pcm', true)).toBeUndefined();
+    });
+});
+
 describe('renditionLabel', () => {
     it('accepts any bitrate and clamps it to the codec range (#664)', () => {
         const r = readRenditions({
@@ -67,6 +106,9 @@ describe('renditionLabel', () => {
         expect(renditionLabel({ name: 'Main', codec: 'opus', bitrate: 128 })).toBe('Main');
         expect(renditionLabel({ name: '', codec: 'opus', bitrate: 128 })).toBe('Opus 128k');
         expect(renditionLabel({ name: '', codec: 'aac', bitrate: 96 })).toBe('AAC 96k');
+        expect(renditionLabel({ name: '', codec: 'aac', bitrate: 64, vbr: true })).toBe(
+            'AAC 64k VBR',
+        );
         expect(renditionLabel({ name: '', codec: 'pcm', bitrate: 128 })).toBe('PCM 302M');
     });
 });

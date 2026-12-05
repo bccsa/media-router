@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { buildPipeline, decoderChainFor } from './audioTranscoderPipeline.js';
+import { aacVbrGlobalQuality, buildPipeline, decoderChainFor } from './audioTranscoderPipeline.js';
 import type { AudioTranscoderOutput } from './audioTranscoderPorts.js';
 
 function outputs(...codecs: Array<'opus' | 'aac' | 'pcm'>): AudioTranscoderOutput[] {
@@ -165,12 +165,73 @@ describe('buildPipeline (audio transcoder)', () => {
     });
 });
 
+describe('buildPipeline — channel count', () => {
+    const build = (channels: number, outs = outputs('aac', 'opus', 'pcm')) =>
+        buildPipeline({ source: SOURCE, outputs: outs, channels, volume: 1, tsAlignment: 7 })!
+            .pipeline;
+
+    it('pins the module channel count on the trunk even without a channel map (mono mixdown)', () => {
+        expect(build(1)).toContain('audioconvert ! audio/x-raw,channels=1 ! volume name=vol');
+        expect(build(2)).toContain('audioconvert ! audio/x-raw,channels=2 ! volume name=vol');
+    });
+
+    it.each([0, 3, NaN])('a junk module channel count (%s) falls back to stereo', (channels) => {
+        expect(build(channels)).toContain(
+            'audioconvert ! audio/x-raw,channels=2 ! volume name=vol',
+        );
+    });
+
+    it('an AAC channel override re-pins its own leaf only', () => {
+        const outs = outputs('aac', 'aac', 'opus');
+        outs[0].rendition.channels = 1;
+        const p = build(2, outs);
+        expect(p).toContain('audioconvert ! audio/x-raw,channels=1 ! avenc_aac');
+        expect(p.match(/audio\/x-raw,channels=1/g)).toHaveLength(1);
+        expect(p).toContain(
+            't. ! queue leaky=0 max-size-time=500000000 max-size-buffers=0 max-size-bytes=0 flush-on-eos=true ! audioconvert ! avenc_aac',
+        );
+    });
+
+    it('a stereo AAC override up-mixes a mono trunk on that leaf', () => {
+        const outs = outputs('aac');
+        outs[0].rendition.channels = 2;
+        expect(build(1, outs)).toContain('audioconvert ! audio/x-raw,channels=2 ! avenc_aac');
+    });
+});
+
+describe('buildPipeline — AAC VBR', () => {
+    const build = (outs: AudioTranscoderOutput[]) =>
+        buildPipeline({ source: SOURCE, outputs: outs, channels: 2, volume: 1, tsAlignment: 7 })!
+            .pipeline;
+
+    it('a VBR rendition sets a global quality and leaves the bitrate at the encoder default', () => {
+        const outs = outputs('aac', 'aac');
+        outs[0].rendition.bitrate = 64;
+        outs[0].rendition.vbr = true;
+        const p = build(outs);
+        expect(p).toContain('avenc_aac perfect-timestamp=true global-quality=59 aac-is=0 aac-ms=0');
+        expect(p).toContain('avenc_aac perfect-timestamp=true bitrate=128000 aac-is=0 aac-ms=0');
+        expect(p.match(/global-quality=/g)).toHaveLength(1);
+    });
+
+    it.each([
+        [6, 11], // q clamps up to 0.1
+        [64, 59], // q 0.5
+        [96, 94], // q 0.75 -> 0.8
+        [128, 118], // q 1.0
+        [192, 177], // q 1.5
+        [320, 236], // q clamps down to 2.0
+    ])('%i kbps gives the lambda ffmpeg stores for its -q:a (%i)', (kbps, lambda) => {
+        expect(aacVbrGlobalQuality(kbps)).toBe(lambda);
+    });
+});
+
 describe('buildPipeline — the formula demux and the decode ASRC (house-clock WI-P3-12)', () => {
     const FRONT =
         'unixfdsrc socket-path=/tmp/mr-bus-40001-abc123.sock ! mrlateness name=lat_busin_40001_2e8841 reference=house ! queue leaky=2 max-size-time=5000000000 max-size-buffers=0 max-size-bytes=40000000' +
         ' ! mrtsdemux name=demux media=audio ! queue leaky=0 max-size-time=75000000 max-size-buffers=0 max-size-bytes=0';
     const TRUNK =
-        'audioconvert ! volume name=vol volume=1.00 ! level post-messages=true peak-falloff=120 peak-ttl=50000000 interval=100000000 ! tee name=t';
+        'audioconvert ! audio/x-raw,channels=2 ! volume name=vol volume=1.00 ! level post-messages=true peak-falloff=120 peak-ttl=50000000 interval=100000000 ! tee name=t';
     const build = (probedCodec: string, ...codecs: Array<'opus' | 'aac' | 'pcm'>) =>
         buildPipeline({
             source: { ...SOURCE, probedCodec },
