@@ -20,7 +20,7 @@
             "properties": {
                 "inputs": {
                     "type": "array",
-                    "maxItems": 16,
+                    "maxItems": 194,
                     "default": [{ "name": "" }],
                     "description": "Each input gets a fixed output PID, so downstream PIDs never change",
                     "items": {

@@ -51,8 +51,23 @@ const LEGACY_VIDEO_PORT_PREFIX = 'video-';
 const LEGACY_AUDIO_PORT_PREFIX = 'audio-';
 const OUTPUT_PORT_ID = 'mpegts-out';
 
-/** Generic input count cap — the schema's `inputs.maxItems`. */
-export const MAX_INPUTS = 16;
+/**
+ * Generic input count cap — the schema's `inputs.maxItems` — set by the PMT,
+ * the only real limit: one section of at most 1021 bytes (ISO 13818-1) lists
+ * every stream. 13 bytes go to its header and CRC and 34 to the house-clock
+ * descriptor the network egress adds (`ts_hcdesc.h`); each input is at least
+ * one 5-byte stream entry (AAC with no language; h264 and Opus take 15, a
+ * language adds 6). So 194 is the most that can ever fit, and richer streams
+ * fit fewer (~70 for h264 + AAC with languages). Past the size, the egress
+ * drops the house-clock descriptor, then cannot write a PMT at all.
+ */
+const PMT_SECTION_MAX = 1021;
+const PMT_FIXED_BYTES = 13;
+const HOUSE_CLOCK_DESCRIPTOR_BYTES = 34;
+const MIN_STREAM_ENTRY_BYTES = 5;
+export const MAX_INPUTS = Math.floor(
+    (PMT_SECTION_MAX - PMT_FIXED_BYTES - HOUSE_CLOCK_DESCRIPTOR_BYTES) / MIN_STREAM_ENTRY_BYTES,
+);
 /** Legacy list caps (the old schema's maxItems), kept so old configs read the same. */
 const LEGACY_MAX_STREAMS: Record<'video' | 'audio', number> = { video: 8, audio: 16 };
 

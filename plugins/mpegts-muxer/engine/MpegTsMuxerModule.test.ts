@@ -19,7 +19,7 @@ import {
     type InputEntry,
 } from './mpegtsMuxerPipeline.js';
 import { MpegTsMuxerModule } from './MpegTsMuxerModule.js';
-import { ignoredOffsets } from './muxerInputs.js';
+import { ignoredOffsets, MAX_INPUTS } from './muxerInputs.js';
 import {
     MAX_ES_PID,
     MIN_ES_PID,
@@ -109,9 +109,11 @@ describe('mpegtsMuxerPipeline helpers', () => {
                 { id: 'input-0', key: 0, label: 'Input 1', name: '', language: '' },
             ]);
         });
-        it('clamps to the schema maxItems (16 — one PID slot per class per input)', () => {
-            const many = Array.from({ length: 20 }, () => ({}));
-            expect(inputEntries({ inputs: many })).toHaveLength(16);
+        it('clamps to the schema maxItems: what one PMT can list (194)', () => {
+            expect(MAX_INPUTS).toBe(194);
+            const many = Array.from({ length: MAX_INPUTS + 10 }, () => ({}));
+            expect(inputEntries({ inputs: many })).toHaveLength(MAX_INPUTS);
+            expect(inputEntries({ inputs: many }).at(-1)!.id).toBe(`input-${MAX_INPUTS - 1}`);
         });
 
         describe('legacy configs (videoStreams / audioStreams, pre-generic)', () => {
@@ -971,7 +973,7 @@ describe('MpegTsMuxerModule', () => {
                 .mediaRouter.configSchema.properties;
             expect(schema.inputs).toMatchObject({
                 type: 'array',
-                maxItems: 16,
+                maxItems: MAX_INPUTS,
                 'x-liveUpdatable': true,
             });
             expect(schema.inputs.items.properties.name).toMatchObject({ type: 'string' });
@@ -1270,14 +1272,16 @@ describe('operator PID (one PID per input) + duplicate checking', () => {
         ).toThrow(/PID 0x1f0 is the metadata PID/);
         expect(configPidConflicts(inputEntries({ inputs: [{ pid: 0x1f0 }] }))).toHaveLength(1);
         expect(configPidConflicts(inputEntries({ inputs: [{ pid: 0x1ed }] }))).toEqual([]);
-        // Automatic PIDs step over it (16 inputs: 0x100..0x178).
+        // Automatic PIDs step over it (MAX_INPUTS inputs: 0x100..0x708, skipping 0x1f0).
         expect(
-            configPidConflicts(inputEntries({ inputs: Array.from({ length: 16 }, () => ({})) })),
+            configPidConflicts(
+                inputEntries({ inputs: Array.from({ length: MAX_INPUTS }, () => ({})) }),
+            ),
         ).toEqual([]);
     });
 
-    it('automatic PIDs never conflict with each other (16 inputs)', () => {
-        const sources = Array.from({ length: 16 }, (_, i) => ({
+    it('automatic PIDs never conflict with each other (MAX_INPUTS inputs)', () => {
+        const sources = Array.from({ length: MAX_INPUTS }, (_, i) => ({
             sinkPortId: `input-${i}`,
             port: 40001 + i,
         }));

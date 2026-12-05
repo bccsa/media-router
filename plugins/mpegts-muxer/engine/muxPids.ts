@@ -26,7 +26,7 @@ export type MuxRouteMedia = 'video' | 'audio' | 'klv' | 'subtitle' | 'data';
 export const TS_KLV_PID_BASE = 0x180;
 export const TS_SUBTITLE_PID_BASE = 0x1a0;
 export const TS_DATA_PID_BASE = 0x1c0;
-/** Slots per route class on LEGACY ports — also the cap on a muxer's input count. */
+/** Slots per route class on LEGACY ports (generic inputs take one PID each, capped by MAX_INPUTS). */
 export const MUX_SLOTS_PER_CLASS = 16;
 export { TS_METADATA_PID };
 
