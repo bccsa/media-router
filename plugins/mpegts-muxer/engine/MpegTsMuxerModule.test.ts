@@ -109,10 +109,11 @@ describe('mpegtsMuxerPipeline helpers', () => {
                 { id: 'input-0', key: 0, label: 'Input 1', name: '', language: '' },
             ]);
         });
-        it('clamps to the schema maxItems (32)', () => {
-            const many = Array.from({ length: 40 }, () => ({}));
-            expect(inputEntries({ inputs: many })).toHaveLength(32);
-            expect(inputEntries({ inputs: many }).at(-1)!.id).toBe('input-31');
+        it('clamps to the schema maxItems: what one PMT can list (194)', () => {
+            expect(MAX_INPUTS).toBe(194);
+            const many = Array.from({ length: MAX_INPUTS + 10 }, () => ({}));
+            expect(inputEntries({ inputs: many })).toHaveLength(MAX_INPUTS);
+            expect(inputEntries({ inputs: many }).at(-1)!.id).toBe(`input-${MAX_INPUTS - 1}`);
         });
 
         describe('legacy configs (videoStreams / audioStreams, pre-generic)', () => {
@@ -1271,14 +1272,16 @@ describe('operator PID (one PID per input) + duplicate checking', () => {
         ).toThrow(/PID 0x1f0 is the metadata PID/);
         expect(configPidConflicts(inputEntries({ inputs: [{ pid: 0x1f0 }] }))).toHaveLength(1);
         expect(configPidConflicts(inputEntries({ inputs: [{ pid: 0x1ed }] }))).toEqual([]);
-        // Automatic PIDs step over it (32 inputs: 0x100..0x200, skipping 0x1f0).
+        // Automatic PIDs step over it (MAX_INPUTS inputs: 0x100..0x708, skipping 0x1f0).
         expect(
-            configPidConflicts(inputEntries({ inputs: Array.from({ length: 32 }, () => ({})) })),
+            configPidConflicts(
+                inputEntries({ inputs: Array.from({ length: MAX_INPUTS }, () => ({})) }),
+            ),
         ).toEqual([]);
     });
 
-    it('automatic PIDs never conflict with each other (32 inputs)', () => {
-        const sources = Array.from({ length: 32 }, (_, i) => ({
+    it('automatic PIDs never conflict with each other (MAX_INPUTS inputs)', () => {
+        const sources = Array.from({ length: MAX_INPUTS }, (_, i) => ({
             sinkPortId: `input-${i}`,
             port: 40001 + i,
         }));
