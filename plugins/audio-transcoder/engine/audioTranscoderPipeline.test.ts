@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { buildPipeline, decoderChainFor } from './audioTranscoderPipeline.js';
+import { aacVbrGlobalQuality, buildPipeline, decoderChainFor } from './audioTranscoderPipeline.js';
 import type { AudioTranscoderOutput } from './audioTranscoderPorts.js';
 
 function outputs(...codecs: Array<'opus' | 'aac' | 'pcm'>): AudioTranscoderOutput[] {
@@ -196,6 +196,33 @@ describe('buildPipeline — channel count', () => {
         const outs = outputs('aac');
         outs[0].rendition.channels = 2;
         expect(build(1, outs)).toContain('audioconvert ! audio/x-raw,channels=2 ! avenc_aac');
+    });
+});
+
+describe('buildPipeline — AAC VBR', () => {
+    const build = (outs: AudioTranscoderOutput[]) =>
+        buildPipeline({ source: SOURCE, outputs: outs, channels: 2, volume: 1, tsAlignment: 7 })!
+            .pipeline;
+
+    it('a VBR rendition sets a global quality and leaves the bitrate at the encoder default', () => {
+        const outs = outputs('aac', 'aac');
+        outs[0].rendition.bitrate = 64;
+        outs[0].rendition.vbr = true;
+        const p = build(outs);
+        expect(p).toContain('avenc_aac perfect-timestamp=true global-quality=59 aac-is=0 aac-ms=0');
+        expect(p).toContain('avenc_aac perfect-timestamp=true bitrate=128000 aac-is=0 aac-ms=0');
+        expect(p.match(/global-quality=/g)).toHaveLength(1);
+    });
+
+    it.each([
+        [6, 11], // q clamps up to 0.1
+        [64, 59], // q 0.5
+        [96, 94], // q 0.75 -> 0.8
+        [128, 118], // q 1.0
+        [192, 177], // q 1.5
+        [320, 236], // q clamps down to 2.0
+    ])('%i kbps gives the lambda ffmpeg stores for its -q:a (%i)', (kbps, lambda) => {
+        expect(aacVbrGlobalQuality(kbps)).toBe(lambda);
     });
 });
 

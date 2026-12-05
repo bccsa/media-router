@@ -27,6 +27,9 @@ export interface Rendition {
     /** AAC channel override (1 = mono mixdown, 2 = stereo); absent = the
      *  module's `channels`. Opus picks its own coding width; 302M is stereo. */
     channels?: 1 | 2;
+    /** AAC quality VBR: `bitrate` picks the quality instead of the rate (see
+     *  `aacVbrGlobalQuality`). Opus has its own VBR; 302M is fixed-rate. */
+    vbr?: boolean;
 }
 
 /** A rendition with its allocated bus channel. */
@@ -80,6 +83,7 @@ export function readRenditions(config: Record<string, unknown>): Rendition[] {
             packetLoss: toOptionalNumber(e.packetLoss),
             audioType: toOptionalNumber(e.audioType),
             channels: codec === 'aac' ? readChannelOverride(e.channels) : undefined,
+            vbr: codec === 'aac' && e.vbr === true ? true : undefined,
         };
     });
 }
@@ -115,7 +119,7 @@ function toOptionalNumber(value: unknown): number | undefined {
 export function renditionLabel(r: Rendition): string {
     if (r.name.trim()) return r.name.trim();
     if (r.codec === 'pcm') return 'PCM 302M';
-    return `${r.codec === 'opus' ? 'Opus' : 'AAC'} ${r.bitrate}k`;
+    return `${r.codec === 'opus' ? 'Opus' : 'AAC'} ${r.bitrate}k${r.vbr ? ' VBR' : ''}`;
 }
 
 /**

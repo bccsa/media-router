@@ -97,6 +97,23 @@ export function decoderChainFor(codec: string | undefined): string {
     }
 }
 
+/** FFmpeg's lambda per qscale unit (`FF_QP2LAMBDA`). */
+const FF_QP2LAMBDA = 118;
+
+/**
+ * `avenc_aac global-quality` for an AAC VBR rendition: the quality the Luminary
+ * media converter gives `ffmpeg -q:a` for the same bitrate (kbps / 128, 0.1-2,
+ * one decimal), as the lambda ffmpeg stores for it. 64 kbps -> q 0.5 -> 59;
+ * the rate then follows the content (speech at q 0.5: about 88 kbps). The image's
+ * gst-libav patch turns a global quality into FFmpeg's fixed-qscale (VBR) mode;
+ * stock gst-libav keeps the rate control on and encodes at the encoder's default
+ * rate (128 kbps stereo, 69 kbps mono).
+ */
+export function aacVbrGlobalQuality(bitrateKbps: number): number {
+    const q = Number(Math.max(0.1, Math.min(2, bitrateKbps / 128)).toFixed(1));
+    return Math.trunc(FF_QP2LAMBDA * q);
+}
+
 /** Opus/AAC/302M encode tail for one rendition (Opus and AAC: the audio-encoder's element settings —
  *  see issue #676 for the aac-is/aac-ms integer form).
  *
@@ -115,7 +132,12 @@ function encodeTail(
         // A channel override re-pins this leaf's width; its audioconvert does
         // the mixdown (or up-mix) from the trunk.
         const pin = r.channels ? ` ! audio/x-raw,channels=${r.channels}` : '';
-        return `audioconvert${pin} ! avenc_aac perfect-timestamp=true bitrate=${r.bitrate * 1000} aac-is=0 aac-ms=0 ! mpegtsmux latency=0 alignment=${tsAlignment}`;
+        // VBR leaves `bitrate` at the encoder's default, as `ffmpeg -q:a` does:
+        // with a quality set, that default only feeds the psychoacoustic model.
+        const rate = r.vbr
+            ? `global-quality=${aacVbrGlobalQuality(r.bitrate)}`
+            : `bitrate=${r.bitrate * 1000}`;
+        return `audioconvert${pin} ! avenc_aac perfect-timestamp=true ${rate} aac-is=0 aac-ms=0 ! mpegtsmux latency=0 alignment=${tsAlignment}`;
     }
     if (r.codec === 'pcm') {
         return build302mEncodeBranch({ format: pcmFormat, countStamps: true });

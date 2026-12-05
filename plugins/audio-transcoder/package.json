@@ -109,6 +109,14 @@
                                 "x-advanced": true,
                                 "title": "Channels",
                                 "description": "Overrides the module's Channels for this rendition; Mono mixes left and right down"
+                            },
+                            "vbr": {
+                                "type": "boolean",
+                                "default": false,
+                                "x-showWhen": "codec=aac",
+                                "x-advanced": true,
+                                "title": "VBR",
+                                "description": "Constant quality instead of a fixed rate: Bitrate sets the quality (q = Bitrate/128) and the rate follows the content"
                             }
                         }
                     }
