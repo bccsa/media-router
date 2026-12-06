@@ -114,6 +114,7 @@ int64_t IdentityStamp::stamp(const uint8_t* data, size_t len, int64_t house_now,
     if (st.stamped && st.floor - house_now > AHEAD_MAX_NS) {
         note_off_clock(st, -1, st.floor - house_now, house_now);
         st.floor = house_now;
+        st.has_late = false;
     }
     bool any_pes = false, timing = false;
     int64_t s = 0;
@@ -131,6 +132,8 @@ int64_t IdentityStamp::stamp(const uint8_t* data, size_t len, int64_t house_now,
         }
         timing = true;
         s = h;
+        st.has_late = true;
+        st.late = house_now - h;
         if (!st.has_first) {
             st.has_first = true;
             st.first_pid = pid;
@@ -139,7 +142,7 @@ int64_t IdentityStamp::stamp(const uint8_t* data, size_t len, int64_t house_now,
         }
         break;
     }
-    if (!timing) s = (any_pes || !st.stamped) ? house_now : st.floor;
+    if (!timing) s = !(any_pes || !st.stamped) ? st.floor : st.has_late ? house_now - st.late : house_now;
     if (s < st.floor) s = st.floor;
     st.floor = s;
     st.stamped = true;

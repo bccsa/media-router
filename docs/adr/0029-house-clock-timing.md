@@ -1910,8 +1910,9 @@ work items.
   its first PCR carrier; its first timing PES (`timing_pes`: a video or
   audio stream_id, or any PES on the timing PID) gives
   `house_from_mux_pts(PTS, house_now)`; a buffer whose PES are none timing
-  is stamped at arrival; a PES-less buffer repeats the stream's last stamp
-  (arrival when it is the stream's first). Stamps never fall within a
+  is stamped at arrival less the stream's lateness at its last timing PES
+  (B-264; at arrival before any); a PES-less buffer repeats the stream's last
+  stamp (arrival when it is the stream's first). Stamps never fall within a
   stream, and the floor starts at 0, because libmrbus reads a negative stamp
   as "stamp at send". API: `stamp(data, len, house_now, stream)`,
   `first(stream, &pid, &stamp, &pts)` (the stamp before the floor, the old
@@ -1976,7 +1977,13 @@ work items.
   mid-stream to a buffer of private PES alone (a KLV or teletext cue at a
   muxer's egress): it is stamped at arrival, and the A/V buffers after it
   are held at that stamp until their content passes it, for at most the
-  egress's content lag. Neither loader checks `mrtsstamp`'s version either,
+  egress's content lag. B-264 (2026-12-06): on an ingest whose audio is
+  private (Opus, 0xBD) in buffers of its own, that is every audio buffer, so
+  the floor sat at arrival for good: a RIST input under Trust, its content
+  1.5 s old, read 1 ms late at its egress, and the splitter after it, which
+  stamps by its outputs' own PES, was charged the whole 1.5 s. Such a buffer
+  now rides the stream's last timing lateness. Neither loader checks
+  `mrtsstamp`'s version either,
   so a stale 2.x copy would load and stamp anchored, without an alarm.
 
 ### The splitter passes the stream through (WI-P2-4)

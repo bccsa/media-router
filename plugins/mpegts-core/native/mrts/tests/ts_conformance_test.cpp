@@ -70,7 +70,7 @@ const std::vector<Pin>& pins() {
              std::string bus;
              ts_gen::gap_marker(&bus);
              return Bytes(bus.begin(), bus.end());
-         }, 31894, 0xfbd87421u},
+         }, 31894, 0xac3d9cf6u},   // B-264: one untimed buffer on the content timeline
         {"video-hole-1s", [] { return ts_gen::video_hole_1s(); }, 683004, 0x2b636cd5u},
         {"private-novdesc", [] { return ts_gen::private_novdesc(); }, 338400, 0x9cfd4076u},
         {"pmt-version-bump", [] { return ts_gen::pmt_version_bump(); }, 562308, 0x69824475u},

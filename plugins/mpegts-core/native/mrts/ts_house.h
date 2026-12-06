@@ -93,7 +93,9 @@ class IdentityStamp {
     };
 
     // Timing PES: a video/audio stream_id, or on the stream's first PCR carrier.
-    // PES, none timing: `house_now`; no PES: the last stamp (`house_now` first).
+    // PES, none timing: `house_now` less the stream's lateness at its last timing PES (B-264: at
+    // `house_now` itself the floor took a late stream's untimed audio to arrival, and every timing
+    // PES after it with it), `house_now` before any; no PES: the last stamp (`house_now` first).
     // Monotone per stream, never below 0 (to libmrbus a negative stamp is "now").
     int64_t stamp(const uint8_t* data, size_t len, int64_t house_now, int stream = 0);
     // `stream`'s first timing PES: pid, identity stamp (before the floor), PTS.
@@ -109,6 +111,8 @@ class IdentityStamp {
         int timing_pid = -1;
         bool stamped = false;             // `floor` is the last stamp
         int64_t floor = 0;
+        bool has_late = false;            // `late`: house_now - stamp at its last timing PES
+        int64_t late = 0;
         bool has_first = false;
         int first_pid = 0;
         int64_t first_stamp = 0, first_pts = 0;
