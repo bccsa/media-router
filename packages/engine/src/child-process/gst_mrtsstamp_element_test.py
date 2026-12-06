@@ -461,9 +461,14 @@ bus.wait(seen, len(ladder))
 bus.drain(pipe, src)
 teardown()
 stamps = [p for p, _ in seen]
-check("off clock: the stale PES leave their buffers at the floor, the ladder stamps on exactly",
-      stamps == [house(c0), house(c0 + STEP), house(c0 + STEP), house(c0 + 3 * STEP),
-                 house(c0 + 3 * STEP), house(c0 + 5 * STEP)])
+# B-264: a buffer whose PES time nothing rides the stream's last lateness: its last stamp plus the
+# arrival time since (the pushes come microseconds to a few ms apart), never below the floor.
+check("off clock: the stale PES leave their buffers on the stream's last lateness, the ladder stamps "
+      "on exactly",
+      [stamps[i] for i in (0, 1, 3, 5)] == [house(c0), house(c0 + STEP), house(c0 + 3 * STEP),
+                                           house(c0 + 5 * STEP)]
+      and 0 <= stamps[2] - house(c0 + STEP) < 50 * Gst.MSECOND
+      and 0 <= stamps[4] - house(c0 + 3 * STEP) < 50 * Gst.MSECOND)
 off = bus.of("mrtsstamp-off-clock")
 now0 = house(c0) - Gst.SECOND
 want_s = (_tl.house_from_mux_pts((MUX + stale) % (1 << 33), now0) - now0) / 1e9

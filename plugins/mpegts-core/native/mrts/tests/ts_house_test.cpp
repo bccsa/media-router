@@ -346,6 +346,8 @@ struct Unguarded {
         int timing_pid = -1;
         bool stamped = false;
         int64_t floor = 0;
+        bool has_late = false;   // B-264
+        int64_t late = 0;
         bool has_first = false;
         int first_pid = 0;
         int64_t first_stamp = 0, first_pts = 0;
@@ -368,6 +370,8 @@ struct Unguarded {
             if (!timing_pes(pkt, pid, st.timing_pid)) continue;
             timing = true;
             s = house_from_mux_pts(h.pts, now);
+            st.has_late = true;
+            st.late = now - s;
             if (!st.has_first) {
                 st.has_first = true;
                 st.first_pid = pid;
@@ -376,7 +380,7 @@ struct Unguarded {
             }
             break;
         }
-        if (!timing) s = (any || !st.stamped) ? now : st.floor;
+        if (!timing) s = !(any || !st.stamped) ? st.floor : st.has_late ? now - st.late : now;
         if (s < st.floor) s = st.floor;
         st.floor = s;
         st.stamped = true;
@@ -764,12 +768,14 @@ int main() {
         378174138755555, 378174162755555, 378174162755555, 378174203755555, 378174203755555,
         378174203755555, 378174203755555, 378174203755555, 378174208744444, 378174344744444,
         378174255744444, 378174332755555, 378174272744444, 378174272744444, 378174344744444,
-        378174411744444, 378174417744444, 378174497744444, 378174323744444, 378174497744444,
+        378174411744444, 378174417744444, 378174497744444, 378174323744444, 378174539744444,
         378174349744444, 378174488744444, 378174372744444, 378174570744444, 378174488744444,
-        378174570744444, 378174541744444, 378174552744444, 378174552744444, 378174603744444,
+        378174570744444, 378174541744444, 378174552744444, 378174581744444, 378174603744444,
         378174570744444, 378174372744444};
-    const uint64_t CORPUS_SUM = 0x047423b83c74b0a7ULL;
-    const uint64_t CORPUS_SUM_B203 = 0xdd81f13eb5fbd702ULL;   // recorded at B-203's build
+    // B-264 re-recorded the corpus head and both sums (0x047423b83c74b0a7, B-203's 0xdd81f13eb5fbd702):
+    // a buffer of untimed PES only now takes the stream's last lateness, not arrival.
+    const uint64_t CORPUS_SUM = 0x270cb68b028b3238ULL;
+    const uint64_t CORPUS_SUM_B203 = 0xb70edc1511caff19ULL;   // B-203's guard, at B-264's build
     auto run = [](IdentityStamp& id, const std::vector<std::pair<int64_t, Bytes>>& bufs) {
         std::vector<int64_t> out;
         for (const auto& b : bufs) out.push_back(stamp_of(id, b.second, b.first));
@@ -823,6 +829,33 @@ int main() {
         CHECK("identity (B-203): the whole corpus under the guard, as recorded", r.sum == CORPUS_SUM_B203);
     }
 
+    // B-264, the field's case (a RIST ingest under Trust): video on the PCR carrier 1.5 s behind
+    // house time, Opus (private, not timing) in buffers of its own between. Untimed buffers ride
+    // the video's lateness, so the floor stays on the content timeline; at arrival they took it to
+    // arrival and every video stamp after it with it (the egress read 1 ms late, the splitter 1.5 s).
+    {
+        IdentityStamp id;
+        const int V = 0x64, A = 0xC8;
+        const int64_t LATE = 1500 * MS;
+        bool on_content = true;
+        int64_t prev = 0;
+        for (int i = 0; i < 50; i++) {
+            const int64_t now = H + i * 20 * MS;
+            const Bytes v = i == 0 ? cat({pcr_pkt(V, P(now - LATE) * 300), pes(V, P(now - LATE), 0xE0)})
+                                   : pes(V, P(now - LATE), 0xE0);
+            const int64_t sv = stamp_of(id, v, now);
+            const int64_t sa = stamp_of(id, pes(A, P(now - LATE + 5 * MS), 0xBD), now + 10 * MS);
+            on_content = on_content && sv == now - LATE && sa == now + 10 * MS - LATE && sa >= prev;
+            prev = sa;
+        }
+        CHECK("untimed (B-264): a late stream's Opus-only buffers take its video's 1.5 s, the stamps stay on "
+              "the content timeline",
+              on_content);
+        IdentityStamp fresh;
+        CHECK("untimed (B-264): ... before any timing PES they are stamped at arrival",
+              stamp_of(fresh, pes(A, P(H - LATE), 0xBD), H) == H);
+    }
+
     // Per stream: its own timing PID, first record and floor.
     {
         IdentityStamp id;
@@ -836,8 +869,9 @@ int main() {
               a1 == H && b1 == H + 500 * MS);
         const int64_t b2 = stamp_of(id, pes(A, P(H + 600 * MS), 0xBD), H + 700 * MS, B);
         const int64_t a2 = stamp_of(id, pes(B, P(H + 600 * MS), 0xBD), H + 710 * MS, A);
-        CHECK("per stream: ... and not the other's: there that PID's PES is stamped at arrival",
-              b2 == H + 700 * MS && a2 == H + 710 * MS);
+        CHECK("per stream: ... and not the other's: there that PID's PES is stamped at arrival less the "
+              "stream's last lateness (B-264: B 200 ms early, A 200 ms late)",
+              b2 == H + 900 * MS && a2 == H + 510 * MS);
     }
     {
         // mr-tssplit: the video output carries the source PCR, the KLV output the same
@@ -892,8 +926,9 @@ int main() {
         CHECK("stream: a PCR after the PES in the same buffer makes that PID timing",
               stamp_of(id, pcr_after, G + 300 * MS) == G + 240 * MS);
         const Bytes second = cat({pcr_pkt(0x104, 0), pes(0x104, P(G + 280 * MS), 0xBD)});
-        CHECK("stream: the timing PID stays the first PCR carrier",
-              stamp_of(id, second, G + 310 * MS) == G + 310 * MS &&
+        CHECK("stream: the timing PID stays the first PCR carrier (0x104's PES times nothing: arrival less"
+              " the stream's 60 ms, B-264)",
+              stamp_of(id, second, G + 310 * MS) == G + 250 * MS &&
                   stamp_of(id, pes(0x103, P(G + 320 * MS), 0xBD), G + 330 * MS) == G + 320 * MS);
         const int64_t p = P(G + 360 * MS);
         CHECK("stream: a DTS changes nothing, the stamp is the PTS's",
@@ -983,8 +1018,10 @@ int main() {
         const int64_t later = stamp_of(id, pes(0x100, P(H0 + 100 * MS)), H0 + 40 * MS);
         IdentityStamp::OffClock e;
         const bool told = id.take_episode(0, &e);
-        CHECK("off clock: a PES 4.37 h ahead stamps its buffer at house now, the floor stays",
-              before == H0 - 940 * MS && leaked == H0 && next == H0 + 80 * MS && later == H0 + 100 * MS);
+        CHECK("off clock: a PES 4.37 h ahead stamps its buffer at house now less the stream's lateness (60 ms"
+              " early, B-264), the floor stays",
+              before == H0 - 940 * MS && leaked == H0 + 60 * MS && next == H0 + 80 * MS &&
+                  later == H0 + 100 * MS);
         CHECK("off clock: ... counted once, one episode naming its PID and how far ahead it read",
               id.off_clock(0) == 1 && told && e.pid == 0x100 && e.count == 1 &&
                   e.offset_ns - (WRAP - OUT - 1 * S) > -12 * 1000 && e.offset_ns - (WRAP - OUT - 1 * S) < 12 * 1000 &&
