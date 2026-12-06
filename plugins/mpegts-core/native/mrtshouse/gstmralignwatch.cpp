@@ -587,7 +587,7 @@ static void aw_burst(Run& r, gint64 now) {
     r.burst = true;
     r.burst_until = now + mrts::PaceGroup::PACE_CEILING_NS;
     const gint64 quiet = r.quiet_started ? now - r.quiet_from : 0;
-    r.burst_late_max = quiet + std::max<gint64>(r.pace, 0) + FREEZE_NS;
+    r.burst_late_max = quiet + r.pace + FREEZE_NS;
 }
 
 /* Under the lock, clocked: the task's wake is overdue by more than FREEZE_NS, whichever thread
@@ -605,11 +605,13 @@ static void aw_thaw(GstMrAlignWatch* self, gint64 now) {
                     r.input.c_str(), (now - r.due_at) / GST_MSECOND);
 }
 
-/* Under the lock: a burst ends at an arrival due within a pace (caught up), at one later than its
- * silence explains (its own lateness, B-205's to judge), or at its bound. */
+/* Under the lock: a burst ends at an arrival due within a pace (caught up; under an early group's
+ * pace of < 0, at the pace, B-263), at one later than its silence explains (its own lateness,
+ * B-205's to judge), or at its bound. */
 static void aw_burst_check(Run& r, const Item& it, gint64 now) {
     if (!r.burst) return;
-    const bool caught_up = it.timed && it.lateness <= 2 * r.pace + RELEASE_SLACK_NS;
+    const bool caught_up =
+        it.timed && it.lateness <= r.pace + std::max<gint64>(r.pace, 0) + RELEASE_SLACK_NS;
     const bool own = it.timed && it.lateness > r.burst_late_max;
     if (now >= r.burst_until || caught_up || own) r.burst = false;
 }
@@ -2518,8 +2520,9 @@ static void gst_mralignwatch_class_init(GstMrAlignWatchClass* klass) {
     g_object_class_install_property(
         gobject_class, PROP_PACE,
         g_param_spec_int64("pace", "Pace (ns)",
-                           "The pace group's: data leaves at its running time + this.", 0,
-                           G_MAXINT64, 0, ro));
+                           "The pace group's: data leaves at its running time + this; below 0 "
+                           "when every input is early (B-263).",
+                           -mrts::PaceGroup::PACE_CEILING_NS, G_MAXINT64, 0, ro));
     g_object_class_install_property(
         gobject_class, PROP_PACE_TARGET,
         g_param_spec_int64("pace-target", "Pace target (ns)",

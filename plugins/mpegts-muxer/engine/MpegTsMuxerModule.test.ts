@@ -385,7 +385,7 @@ describe('mpegtsMuxerPipeline helpers', () => {
             // The aligners live in the hook-built branches only.
             expect(result.pipeline).not.toContain('mralignwatch');
         });
-        it('seeds every route aligner of an input with its producer lateness (ns, clamped 0..1 h)', () => {
+        it('seeds every route aligner of an input with its producer lateness (ns, up to 1 h; none early)', () => {
             const result = buildPipeline({
                 sources: [
                     { sinkPortId: 'input-0', port: 40001, seedLatenessMs: 212.5 },
@@ -404,7 +404,7 @@ describe('mpegtsMuxerPipeline helpers', () => {
             );
             expect(seeds).toEqual([
                 ['212500000', '212500000', '212500000', '212500000'],
-                ['0', '0', '0', '0'],
+                ['none', 'none', 'none', 'none'],
                 ['3600000000000', '3600000000000', '3600000000000', '3600000000000'],
                 ['none', 'none', 'none', 'none'],
                 ['none', 'none', 'none', 'none'],

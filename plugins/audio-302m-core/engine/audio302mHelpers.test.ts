@@ -364,8 +364,9 @@ describe('build302mMixBranch — the watchdog in front of the aggregator', () =>
         expect(seeded(12.3456789)).toMatch(/ seed-lateness=12345679$/);
         expect(seeded(0.0000004)).toMatch(/ seed-lateness=0$/);
         expect(seeded(0)).toMatch(/ seed-lateness=0$/);
-        // Inside the element's range: an early producer seeds 0, a seed past 1 h is 1 h.
-        expect(seeded(-3)).toMatch(/ seed-lateness=0$/);
+        // An early producer seeds nothing: its own arrivals take the pace below 0 (B-263). A seed
+        // past 1 h is 1 h.
+        expect(seeded(-3)).not.toContain('seed-lateness');
         expect(seeded(5_000_000)).toMatch(/ seed-lateness=3600000000000$/);
         for (const none of [undefined, Number.NaN, Number.POSITIVE_INFINITY]) {
             expect(seeded(none)).not.toContain('seed-lateness');
