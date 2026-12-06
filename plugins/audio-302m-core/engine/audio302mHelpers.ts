@@ -234,10 +234,11 @@ export function liveInputBranchFor(
     return liveMixInputBranch(mixerName, { ...source, seedLatenessMs: undefined }, opts);
 }
 
-/** `seed-lateness` in ns, within the 0..1 h the element takes; none without a seed. */
+/** `seed-lateness` in ns, within the 0..1 h the element takes; none without a seed, nor for an
+ *  early producer: its first arrivals set a pace below 0 (B-263), which a seed of 0 would hold. */
 function seedClause(seedMs: number | undefined): string {
-    if (typeof seedMs !== 'number' || !Number.isFinite(seedMs)) return '';
-    const ms = Math.min(Math.max(seedMs, 0), 3_600_000);
+    if (typeof seedMs !== 'number' || !Number.isFinite(seedMs) || seedMs < 0) return '';
+    const ms = Math.min(seedMs, 3_600_000);
     return ` seed-lateness=${Math.round(ms * 1_000_000)}`;
 }
 

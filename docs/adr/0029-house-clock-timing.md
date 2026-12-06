@@ -2161,8 +2161,17 @@ work items.
      aligner's start backlog then latched every pace downstream at
      802–866 ms. Now a backlog, its drain and a stall shorter than W weigh
      nothing, and a lasting slowdown is taken in about half a second.
-  9. *A pace floor of 0*: an early input is not released before its running
-     time.
+  9. *No pace floor* (B-263, 2026-12-06, the owner's decision over the floor
+     of 0 this rule first set: "an early input is not released before its
+     running time"). The target is the most any member showed, below 0 when
+     every member is early, never under −`PACE_CEILING_NS` (past it a member
+     is re-anchored, B-205) and 0 while no member showed any. The floor held a
+     whole route behind early content: on a translation station whose RIST
+     source came 3.6 s ahead of the house clock (a sender's ratcheted D_e,
+     kept by the restamp), every headphone output added 3.6 s while the video
+     player showed the same feed on arrival. One member on time still holds
+     the others to it. An early producer seeds no pace (a seed of 0 would hold
+     0 for the window), and an Audio Output (302M) launch seeds none.
   10. *A member that joins a running group* (a group runs once any member
       has pushed something timed; a live add, a relink, a channel-map
       replace) is gapped from its first tick while it catches up, and goes

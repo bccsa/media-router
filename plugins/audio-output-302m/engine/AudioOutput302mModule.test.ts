@@ -417,7 +417,7 @@ describe('AudioOutput302mModule: a launch catches up, whatever its sources went 
         }
     });
 
-    it('a launch seeds every pace at 0, whatever a producer last read (B-167: no D to hold them to)', () => {
+    it('a launch seeds no pace, whatever a producer last read (B-167, B-263: an early one sets it)', () => {
         const { module } = makeModule({ sources: 3 });
         module.services.mediaRouter.getModuleBusSources = vi.fn(() => [
             { ...source(0), seedLatenessMs: 4300 },
@@ -426,8 +426,8 @@ describe('AudioOutput302mModule: a launch catches up, whatever its sources went 
         ]);
         const text = launched(module.buildPipeline({ device: 'alsa_output.usb-foo' })!);
         // A read off a producer's outage burst is stale; one that really is late lifts the
-        // pace itself once it delivers. A source with no reading has no seed.
-        expect(text.match(/ seed-lateness=\d+/g)).toEqual([' seed-lateness=0', ' seed-lateness=0']);
+        // pace itself once it delivers, an early one lowers it under 0 (B-263).
+        expect(text).not.toContain('seed-lateness');
     });
 });
 
