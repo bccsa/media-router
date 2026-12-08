@@ -10,10 +10,10 @@
  * `encoderManifest.ts`.
  */
 
-import { readClampedNumber } from './configNumber.js';
 import { buildV4l2Branch } from './encoderBranchV4l2.js';
 import { buildVaBranch } from './encoderBranchVa.js';
 import { buildSoftwareBranch } from './encoderBranchSoftware.js';
+import { encoderAsRun, type VbrTuning } from './encoderTuning.js';
 
 export { buildV4l2ExtraControls } from './encoderBranchV4l2.js';
 
@@ -53,64 +53,16 @@ export function resolveImpl(
     return available[0];
 }
 
-/**
- * CBR (constant bitrate): fixed-bandwidth UDP/MPEG-TS can't absorb the bursts a
- * VBR encoder emits on fast motion — they overrun the downstream jitter buffer
- * and read as packet loss. CBR caps the peak at the target and, on VA-API and
- * x265 (`strict-cbr`), pads to hold the rate. `cpbSeconds` sets the buffer. VBR
- * targets the bitrate as the AVERAGE with a 1.5x peak. The V4L2 (bcm2835) path
- * pins VBR — see `buildV4l2ExtraControls`.
- *
- * x264 exception (GStreamer >= 1.26, a follow-up fixes it): x264enc assigns its
- * own `nal-hrd` property after the option-string (so `nal-hrd=cbr` there is
- * dead) and its `pass` switch overwrites the option-string VBV with vbv-maxrate
- * = bitrate, vbv-bufsize = 600 ms. x264 CBR and VBR are therefore one config
- * today: no padding, peak 1.0x, 600 ms buffer, `cpbSeconds` ignored.
- *
- * QVBR (quality-targeted VBR): the bitrate is a CEILING, not a target — the
- * encoder aims at a quality level (`quality`, CRF-like, lower = better) and
- * spends less than the ceiling on easy content. Peak = bitrate, buffer =
- * bitrate x cpbSeconds, no padding. VA-API maps it to the driver's QVBR mode
- * (or capped VBR without it), x264/x265/svtav1 to capped CRF; V4L2 stays VBR.
- * See {@link effectiveRateControl}.
- */
-export type RateControl = 'cbr' | 'vbr' | 'qvbr';
+import type { EffectiveRateControl, RateControl } from './encoderRateControl.js';
 
-/** Allowed rate-control modes — also used to validate untrusted config. */
-export const RATE_CONTROLS: RateControl[] = ['cbr', 'vbr', 'qvbr'];
-
-/** QVBR quality when none is configured (CRF-like scale, lower = better). */
-export const QVBR_QUALITY_DEFAULT = 25;
-
-/**
- * Read a QVBR quality value from untrusted config: rounded and clamped to 1–51
- * (VA-API `qpi` / x265 CRF range); blank or non-numeric = `undefined`.
- */
-export function readQvbrQuality(value: unknown): number | undefined {
-    return readClampedNumber(value, 1, 51, true);
-}
-
-/**
- * The rate control the encoder actually runs — what status text must show.
- * `capped-vbr` is VA-API VBR with target-percentage=100 (peak = bitrate): QVBR
- * where the driver lacks it, and always on `vaav1enc` (its QVBR quality is a
- * 0–255 qindex, not this 1–51 scale). V4L2 is always VBR.
- */
-export type EffectiveRateControl = RateControl | 'capped-vbr';
-
-export function effectiveRateControl(opts: {
-    codec: CodecId;
-    impl: ImplId;
-    rateControl?: RateControl;
-    vaQvbr?: boolean;
-}): EffectiveRateControl {
-    const { codec, impl, rateControl, vaQvbr = true } = opts;
-    if (impl === 'v4l2') return 'vbr';
-    if (rateControl === 'vbr') return 'vbr';
-    if (rateControl !== 'qvbr') return 'cbr';
-    if (impl === 'va') return vaQvbr && codec !== 'av1' ? 'qvbr' : 'capped-vbr';
-    return 'qvbr';
-}
+export {
+    RATE_CONTROLS,
+    QVBR_QUALITY_DEFAULT,
+    readQvbrQuality,
+    effectiveRateControl,
+    isQualityMode,
+} from './encoderRateControl.js';
+export type { RateControl, EffectiveRateControl } from './encoderRateControl.js';
 
 /**
  * x264/x265 speed↔quality preset, ordered fastest→slowest. Faster presets cost
@@ -151,9 +103,9 @@ export const H264_PROFILES: H264Profile[] = ['auto', 'baseline', 'main', 'high']
 /**
  * Options for {@link buildEncoderBranch}. `codec`, `impl`, `bitrateKbps`, `kif`
  * and `name` are required; the rest default to the transcoder's ABR-safe values
- * (CBR, ultrafast, auto profile, scenecut 40). `name` lets each rendition's
- * encoder get a distinct element name (`venc_0`, `venc_1`, …) so several coexist
- * in one pipeline.
+ * (CBR, ultrafast, auto profile, scenecut 40, no VBR tuning). `name` lets each
+ * rendition's encoder get a distinct element name (`venc_0`, `venc_1`, …) so
+ * several coexist in one pipeline.
  */
 export interface EncoderBranchOptions {
     codec: CodecId;
@@ -181,7 +133,7 @@ export interface EncoderBranchOptions {
      *  bitstream (`interlaced=true`); VA-API/V4L2 have no interlaced encode mode,
      *  so the flag is ignored there and their output stays progressive-flagged. */
     interlacedOutput?: boolean;
-    /** QVBR only: the quality target, 1–51, lower = better (default
+    /** QVBR / CQ only: the quality target, 1–51, lower = better (default
      *  {@link QVBR_QUALITY_DEFAULT}). VA-API `qpi` (the driver's quality
      *  factor), x264 CRF (capped at x264enc's 50), x265 CRF, SVT-AV1 CRF. */
     quality?: number;
@@ -190,6 +142,13 @@ export interface EncoderBranchOptions {
      *  the launch string.) Probed by `ProbedEncoders`; default true. When false,
      *  QVBR on VA falls back to `rate-control=vbr target-percentage=100`. */
     vaQvbr?: boolean;
+    /** Does this host's VA driver offer ICQ (uncapped quality) for this codec's
+     *  VA element? Probed like `vaQvbr`; default true. When false, CQ on VA
+     *  falls back to QVBR (or capped VBR) at the bitrate. */
+    vaIcq?: boolean;
+    /** VBR quality tuning as configured (validated by `readVbrTuning`); what
+     *  runs is `appliedTuning` of it. Omitted = all defaults. */
+    tuning?: Partial<VbrTuning>;
 }
 
 /** {@link EncoderBranchOptions} with every default applied and the rate control
@@ -206,19 +165,22 @@ export interface ResolvedBranch {
     sceneCut: number;
     cpbSeconds: number;
     interlacedOutput: boolean;
+    /** QVBR / CQ quality as run ({@link encoderAsRun}): on VA inside min/max QP, x264 ≤ 50. */
     quality: number;
+    /** As run ({@link encoderAsRun}): all defaults unless the rendition is tunable. */
+    tuning: VbrTuning;
     /** Rate cap (kbps): 1.5x bitrate for VBR, else the bitrate. */
     vbvMax: number;
     /** HRD buffer (kbit): vbvMax x cpbSeconds. */
     cpbKbit: number;
 }
 
-/**
- * Build one encoder fragment ending at the parsed elementary stream.
- */
+/** Build one encoder fragment ending at the parsed elementary stream. */
 export function buildEncoderBranch(opts: EncoderBranchOptions): string {
     const { codec, impl, bitrateKbps, rateControl = 'cbr', cpbSeconds = 1 } = opts;
-    const rc = effectiveRateControl({ codec, impl, rateControl, vaQvbr: opts.vaQvbr });
+    const h264Profile = opts.h264Profile ?? 'auto';
+    // Re-validates quality and tuning: a stray value must never splice into the string.
+    const { rc, tuning, quality } = encoderAsRun({ ...opts, rateControl, h264Profile });
     // VBR bounds bursts with a VBV cap at 1.5x so it can't overrun the
     // downstream UDP/SRT buffer too hard; CBR and QVBR pin the peak at bitrate.
     const vbvMax = rateControl === 'vbr' ? Math.round(bitrateKbps * 1.5) : bitrateKbps;
@@ -229,12 +191,12 @@ export function buildEncoderBranch(opts: EncoderBranchOptions): string {
         name: opts.name,
         rc,
         speedPreset: opts.speedPreset ?? 'ultrafast',
-        h264Profile: opts.h264Profile ?? 'auto',
+        h264Profile,
         sceneCut: opts.sceneCut ?? 40,
         cpbSeconds,
         interlacedOutput: opts.interlacedOutput ?? false,
-        // Re-validated here: a stray value must never splice into the string.
-        quality: readQvbrQuality(opts.quality) ?? QVBR_QUALITY_DEFAULT,
+        quality,
+        tuning,
         vbvMax,
         cpbKbit: Math.max(1, Math.round(vbvMax * cpbSeconds)),
     };

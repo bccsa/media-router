@@ -10,7 +10,7 @@ import {
     type ResolvedEncode,
     type TranscoderOutput,
 } from './transcoderPorts.js';
-import { resolveImpl } from '@media-router/engine';
+import { VBR_TUNING_DEFAULTS, resolveImpl } from '@media-router/engine';
 
 const r = (over: Partial<Rendition> = {}): Rendition => ({
     name: '',
@@ -31,6 +31,8 @@ const enc = (over: Partial<ResolvedEncode> = {}): ResolvedEncode => ({
     cpbSeconds: 1,
     quality: 25,
     vaQvbr: true,
+    vaIcq: true,
+    tuning: {},
     ...over,
 });
 
@@ -62,7 +64,7 @@ describe('readRenditions', () => {
     it('falls back to one provisional rendition when the key is absent (pre-start)', () => {
         // Empty/unconfigured config → one default rendition so a port shows on add.
         expect(readRenditions({})).toEqual([
-            { name: '720p', width: 1280, height: 720, bitrate: 2500 },
+            { name: '720p', width: 1280, height: 720, bitrate: 2500, tuning: VBR_TUNING_DEFAULTS },
         ]);
         expect(readRenditions({ renditions: 'nope' })).toHaveLength(1);
     });
@@ -89,6 +91,7 @@ describe('readRenditions', () => {
             speedPreset: undefined,
             h264Profile: undefined,
             sceneCut: undefined,
+            tuning: VBR_TUNING_DEFAULTS, // the VBR recipe; CBR ignores it
         });
     });
 
@@ -299,19 +302,61 @@ describe('buildPipeline', () => {
         );
     });
 
-    it('reads a qvbr override and its quality, clamped to 1–51; junk quality inherits', () => {
+    it('reads a qvbr override and its quality, 0 (Auto) kept, else clamped to 1–51; junk quality inherits', () => {
         const res = readRenditions({
             renditions: [
                 { width: 1920, height: 1080, bitrate: 4841, rateControl: 'qvbr', quality: 22 },
                 { width: 1280, height: 720, bitrate: 2500, quality: 99 },
                 { width: 854, height: 480, bitrate: 1200, quality: 'best' },
                 { width: 640, height: 360, bitrate: 800, quality: '' },
+                { width: 640, height: 360, bitrate: 800, quality: 0 },
+                { width: 640, height: 360, bitrate: 800, quality: -3 },
             ],
         });
         expect(res[0]).toMatchObject({ rateControl: 'qvbr', quality: 22 });
         expect(res[1].quality).toBe(51);
         expect(res[2].quality).toBeUndefined();
         expect(res[3].quality).toBeUndefined();
+        expect(res[4].quality).toBe(0); // Auto, not clamped to 1
+        expect(res[5].quality).toBe(0);
+    });
+
+    it('keeps valid VBR tuning and drops junk to its default', () => {
+        const [good, junk] = readRenditions({
+            renditions: [
+                {
+                    ...r(),
+                    bFrames: 2,
+                    refFrames: '4',
+                    trellis: 'on',
+                    minQp: 18,
+                    maxQp: 40,
+                    lookahead: 20,
+                    psyTune: 'film',
+                },
+                {
+                    ...r(),
+                    bFrames: 'x',
+                    refFrames: 9,
+                    trellis: 'max',
+                    minQp: '',
+                    maxQp: null,
+                    lookahead: 15,
+                    psyTune: 'touhou',
+                },
+            ],
+        });
+        expect(good.tuning).toEqual({
+            bFrames: 2,
+            refFrames: 4,
+            trellis: 'on',
+            minQp: 18,
+            maxQp: 40,
+            lookahead: 20,
+            psyTune: 'film',
+        });
+        // Out of range numbers clamp (refFrames 9 → 5); anything else takes the VBR default.
+        expect(junk.tuning).toEqual({ ...VBR_TUNING_DEFAULTS, refFrames: 5 });
     });
 
     it('passes the GOP frame count straight through as key-int-max', () => {
@@ -563,6 +608,8 @@ describe('subtitle burn-in', () => {
                 cpbSeconds: 1,
                 quality: 25,
                 vaQvbr: true,
+                vaIcq: true,
+                tuning: {},
             },
         },
     ];

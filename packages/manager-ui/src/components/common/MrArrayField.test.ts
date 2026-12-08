@@ -277,3 +277,86 @@ describe('MrArrayField — x-unique / x-autoAssign (muxer input PID)', () => {
         expect(wrapper.text()).toContain('PID 4096 is reserved');
     });
 });
+
+describe('MrArrayField — x-requires with x-autoBy (per-rendition VBR tuning)', () => {
+    const autoBy = { field: 'codec', map: { h264: 'software', h265: 'va' } };
+    const renditionSchema = {
+        type: 'object',
+        properties: {
+            name: { type: 'string', default: '' },
+            codec: { type: 'string', enum: ['h264', 'h265'], 'x-advanced': true },
+            encoderImpl: {
+                type: 'string',
+                enum: ['auto', 'va', 'software'],
+                'x-advanced': true,
+                'x-autoBy': autoBy,
+            },
+            lookahead: {
+                type: 'number',
+                title: 'Lookahead',
+                default: 0,
+                'x-advanced': true,
+                'x-showWhen': 'rateControl=vbr,qvbr',
+                'x-requires': 'encoderImpl=software,auto&codec=h264,h265',
+            },
+            refFrames: {
+                type: 'number',
+                title: 'Reference frames',
+                default: 0,
+                'x-advanced': true,
+            },
+        },
+    };
+    const globalKeys = ['codec', 'encoderImpl', 'rateControl', 'renditions'];
+
+    async function expanded(item: Record<string, unknown>, globalConfig: Record<string, unknown>) {
+        const wrapper = mount(MrArrayField, {
+            props: { modelValue: [item], schema: renditionSchema, globalKeys, globalConfig },
+        });
+        const toggle = wrapper.findAll('button').find((b) => b.text().includes('Advanced'))!;
+        await toggle.trigger('click');
+        return wrapper.text();
+    }
+
+    it('a rendition on auto hides a software-only field on H.265 (auto = va)', async () => {
+        const text = await expanded(
+            { name: 'A', codec: 'h265', encoderImpl: 'auto' },
+            { rateControl: 'vbr' },
+        );
+        expect(text).not.toContain('Lookahead');
+    });
+
+    it('a rendition on auto shows it on H.264 (auto = software)', async () => {
+        const text = await expanded(
+            { name: 'A', codec: 'h264', encoderImpl: 'auto' },
+            { rateControl: 'vbr' },
+        );
+        expect(text).toContain('Lookahead');
+    });
+
+    it("an item inheriting encoderImpl and codec resolves through the module's values", async () => {
+        const global = { codec: 'h264', encoderImpl: 'auto', rateControl: 'qvbr' };
+        expect(await expanded({ name: 'A' }, global)).toContain('Lookahead');
+        expect(await expanded({ name: 'A' }, { ...global, codec: 'h265' })).not.toContain(
+            'Lookahead',
+        );
+        // x-showWhen still applies alongside: CBR hides it whatever the encoder.
+        expect(await expanded({ name: 'A' }, { ...global, rateControl: 'cbr' })).not.toContain(
+            'Lookahead',
+        );
+    });
+
+    it('a field without x-requires behaves as before, seeded with its own default', async () => {
+        const wrapper = mount(MrArrayField, {
+            props: { modelValue: [], schema: renditionSchema, globalKeys },
+        });
+        await wrapper.find('button').trigger('click');
+        // No module-level twin → not an override: Add seeds its default.
+        expect(wrapper.emitted('update:modelValue')![0][0]).toEqual([
+            { name: '', lookahead: 0, refFrames: 0 },
+        ]);
+        expect(await expanded({ name: 'A', codec: 'h265' }, { encoderImpl: 'v4l2' })).toContain(
+            'Reference frames',
+        );
+    });
+});

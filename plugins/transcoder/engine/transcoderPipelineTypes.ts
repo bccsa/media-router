@@ -11,8 +11,10 @@ export interface TranscoderPipelineInputs {
     input: { port: number; socketPath?: string };
     /** One output per rendition. Each carries its own fully-resolved encoder
      *  settings (`encode`: codec / impl / rateControl / speedPreset / h264Profile
-     *  / sceneCut) — resolved in TranscoderModule (override ?? global) so this
-     *  builder never sees `auto`/undefined and holds no encode defaults itself. */
+     *  / sceneCut / quality / VBR tuning) — resolved in TranscoderModule
+     *  (override ?? global, Auto quality worked out) so this builder never sees
+     *  `auto`/undefined and holds no encode defaults itself; it forwards them
+     *  to `buildEncoderBranch`. */
     outputs: TranscoderOutput[];
     framerate: number;
     /** Keyframe interval in FRAMES — passed straight to the encoder as

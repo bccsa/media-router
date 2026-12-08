@@ -88,27 +88,39 @@ describe('ProbedEncoders.probe', () => {
     });
 });
 
-describe('ProbedEncoders VA QVBR', () => {
-    it('probes rate-control=qvbr on each installed VA element only', async () => {
+describe('ProbedEncoders VA QVBR / ICQ', () => {
+    it('probes rate-control=qvbr and =icq on each installed VA element only', async () => {
         probeMock.mockImplementation(async (name: string) => name.startsWith('va'));
         const enumMock = gstElementEnumHasValue as unknown as ReturnType<typeof vi.fn>;
         enumMock.mockReset();
-        enumMock.mockImplementation(async (el: string) => el === 'vah264enc');
+        enumMock.mockImplementation(
+            async (el: string, _prop: string, mode: string) =>
+                (el === 'vah264enc' && mode === 'qvbr') || (el === 'vah265enc' && mode === 'icq'),
+        );
         const host = await ProbedEncoders.probe(ENCODER_ELEMENTS);
         expect(host.vaQvbr).toEqual({ h264: true, h265: false, av1: false });
-        expect(enumMock.mock.calls.map((c) => c.slice(1))).toEqual([
-            ['rate-control', 'qvbr'],
-            ['rate-control', 'qvbr'],
-            ['rate-control', 'qvbr'],
+        expect(host.vaIcq).toEqual({ h264: false, h265: true, av1: false });
+        expect(enumMock.mock.calls.map((c) => c.join(' ')).sort()).toEqual([
+            'vaav1enc rate-control icq',
+            'vaav1enc rate-control qvbr',
+            'vah264enc rate-control icq',
+            'vah264enc rate-control qvbr',
+            'vah265enc rate-control icq',
+            'vah265enc rate-control qvbr',
         ]);
     });
 
     it('defaults to none: unprobed and forTest', () => {
-        expect(ProbedEncoders.unprobed().vaQvbr).toEqual({ h264: false, h265: false, av1: false });
+        const none = { h264: false, h265: false, av1: false };
+        expect(ProbedEncoders.unprobed().vaQvbr).toEqual(none);
+        expect(ProbedEncoders.unprobed().vaIcq).toEqual(none);
         expect(ProbedEncoders.forTest({}, {}, { h265: true }).vaQvbr).toEqual({
-            h264: false,
+            ...none,
             h265: true,
-            av1: false,
+        });
+        expect(ProbedEncoders.forTest({}, {}, {}, { h264: true }).vaIcq).toEqual({
+            ...none,
+            h264: true,
         });
     });
 });

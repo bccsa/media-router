@@ -14,3 +14,10 @@ export function readClampedNumber(
     const n = integer ? Math.round(Number(value)) : Number(value);
     return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : undefined;
 }
+
+/** A string from untrusted config if it is one of `allowed`, else `undefined`. */
+export function readEnum<T extends string>(value: unknown, allowed: readonly T[]): T | undefined {
+    return typeof value === 'string' && (allowed as readonly string[]).includes(value)
+        ? (value as T)
+        : undefined;
+}

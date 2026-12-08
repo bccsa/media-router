@@ -623,6 +623,16 @@ ${modes}
         await expect(gstElementEnumHasValue('vaenc-a', 'qpi', 'qvbr')).resolves.toBe(false);
     });
 
+    it('probes several values of one element with a single gst-inspect run', async () => {
+        execFileMock.mockImplementation((_cmd, _args, _opts, cb: ExecCallback) =>
+            callBack(cb, null, inspect(withQvbr)),
+        );
+        await expect(gstElementEnumHasValue('vaenc-d', 'rate-control', 'qvbr')).resolves.toBe(true);
+        await expect(gstElementEnumHasValue('vaenc-d', 'rate-control', 'cbr')).resolves.toBe(true);
+        await expect(gstElementEnumHasValue('vaenc-d', 'rate-control', 'icq')).resolves.toBe(false);
+        expect(execFileMock).toHaveBeenCalledTimes(1);
+    });
+
     it('a driver without the mode, or no element, reads false', async () => {
         execFileMock.mockImplementation((_cmd, _args, _opts, cb: ExecCallback) =>
             callBack(cb, null, inspect(withoutQvbr)),

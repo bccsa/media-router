@@ -34,17 +34,21 @@ export async function probeEncoderAvailability(
 
 /**
  * Reflect a probed availability map into a plugin manifest in place: narrow the
- * `codec` enum to codecs with at least one installed encoder, and build the
- * `encoderImpl` `x-enumBy` map so the UI dropdown only offers impls the host can
- * honour per codec. No-op when the schema has no `properties`.
+ * `codec` enum to codecs with at least one installed encoder. On the top-level
+ * `encoderImpl` and on `renditions.items.properties.encoderImpl`, write:
+ * - `x-enumBy` — the impls this host offers per codec (`auto` + installed), so
+ *   the module dropdown offers only those;
+ * - `x-autoBy` (`{ field: 'codec', map: { <codec>: <impl> } }`) — what `auto`
+ *   resolves to per codec on THIS box (codecs with no encoder left out).
+ * The manager UI reads an `auto` value — or an impl not offered for the codec,
+ * which the engine replaces too — as that impl before matching `x-showWhen` /
+ * `x-requires`, so a field only its encoder honours hides per codec.
+ * No-op when the schema has no `properties`.
  *
- * Also fixes the `auto` entry of any `x-showWhen: "encoderImpl=…"` visibility
- * rule: fields like scene-cut are only honoured by some impls, and whether
- * `auto` lands on such an impl is only known after probing THIS box. `auto` is
- * kept in the show-list when auto-resolution picks one of the field's impls and
- * removed otherwise (resolved for H.264 as the representative codec — the
- * impl-sensitive fields are the x264/x265 software knobs, and auto resolves the
- * same way for H.264 and H.265 on real hardware).
+ * Older UIs read neither key, so the `auto` entry of each top-level
+ * `encoderImpl=…` clause in `x-showWhen` is fixed here too: kept when
+ * auto-resolution for H.264 (the representative codec) picks one of the
+ * clause's impls and removed otherwise.
  */
 export function applyEncoderAvailabilityToManifest(
     manifest: Record<string, any>,
@@ -59,30 +63,47 @@ export function applyEncoderAvailabilityToManifest(
     if (props.codec && availableCodecs.length > 0) {
         props.codec.enum = availableCodecs;
     }
-    if (props.encoderImpl) {
-        const implMap: Record<string, string[]> = {};
-        for (const c of Object.keys(availability) as CodecId[]) {
-            implMap[c] = ['auto', ...availability[c]];
-        }
-        props.encoderImpl['x-enumBy'] = { field: 'codec', map: implMap };
+    const implMap: Record<string, string[]> = {};
+    for (const c of Object.keys(availability) as CodecId[]) {
+        implMap[c] = ['auto', ...availability[c]];
+    }
+    const autoBy = { field: 'codec', map: autoImplByCodec(availability) };
+    for (const impl of [props.encoderImpl, props.renditions?.items?.properties?.encoderImpl]) {
+        if (!impl) continue;
+        impl['x-enumBy'] = { field: 'codec', map: implMap };
+        impl['x-autoBy'] = autoBy;
     }
 
     const autoImpl = resolveImpl('h264', 'auto', availability.h264 ?? []);
     for (const prop of Object.values(props) as Array<Record<string, unknown>>) {
         const rule = prop?.['x-showWhen'];
         if (typeof rule !== 'string' || !rule.includes('encoderImpl=')) continue;
-        // Per `&`-joined clause (all must match), only the encoderImpl one changes.
-        prop['x-showWhen'] = rule
-            .split('&')
-            .map((clause) => {
-                if (!clause.startsWith('encoderImpl=')) return clause;
-                const impls = clause
-                    .slice('encoderImpl='.length)
-                    .split(',')
-                    .filter((v) => v !== 'auto');
-                if (autoImpl && impls.includes(autoImpl)) impls.push('auto');
-                return `encoderImpl=${impls.join(',')}`;
-            })
-            .join('&');
+        prop['x-showWhen'] = withAutoClause(rule, autoImpl);
     }
+}
+
+/** What `auto` resolves to per codec; codecs with no installed encoder are left out. */
+function autoImplByCodec(availability: Record<CodecId, ImplId[]>): Record<string, ImplId> {
+    const map: Record<string, ImplId> = {};
+    for (const codec of Object.keys(availability) as CodecId[]) {
+        const impl = resolveImpl(codec, 'auto', availability[codec]);
+        if (impl) map[codec] = impl;
+    }
+    return map;
+}
+
+/** Per `&`-joined clause, only the encoderImpl one changes: `auto` listed iff `autoImpl` is. */
+function withAutoClause(rule: string, autoImpl: ImplId | null): string {
+    return rule
+        .split('&')
+        .map((clause) => {
+            if (!clause.startsWith('encoderImpl=')) return clause;
+            const impls = clause
+                .slice('encoderImpl='.length)
+                .split(',')
+                .filter((v) => v !== 'auto');
+            if (autoImpl && impls.includes(autoImpl)) impls.push('auto');
+            return `encoderImpl=${impls.join(',')}`;
+        })
+        .join('&');
 }

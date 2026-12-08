@@ -238,7 +238,7 @@ describe('buildPipeline', () => {
         expect(desc.pipeline).toContain('x265enc'); // rendition 1 codec override
     });
 
-    it('resolves QVBR quality per rendition: override, else the global, else 25', () => {
+    it('resolves QVBR quality per rendition: override, else the global, else Auto', () => {
         TranscoderModule.setAvailableImpls({ h264: ['va'], h265: ['va'], av1: [] }, { h264: true });
         const { module } = makeModule();
         const desc = module.buildPipeline({
@@ -255,17 +255,88 @@ describe('buildPipeline', () => {
         expect(desc.pipeline).toContain(
             'bitrate=2500 rate-control=qvbr target-percentage=100 qpi=30',
         );
+        // No quality anywhere = Auto: 720p50 at 2500 kbps (0.054 bits per pixel) → 26.
         const dflt = makeModule().module.buildPipeline({
             rateControl: 'qvbr',
             renditions: [{ width: 1280, height: 720, bitrate: 2500 }],
         })!;
-        expect(dflt.pipeline).toContain('qpi=25');
+        expect(dflt.pipeline).toContain('qpi=26');
         // An unknown global mode still falls back to CBR.
         const junk = makeModule().module.buildPipeline({
             rateControl: 'abr',
             renditions: [{ width: 1280, height: 720, bitrate: 2500 }],
         })!;
         expect(junk.pipeline).toContain('rate-control=cbr');
+    });
+
+    it('Auto quality: each rung its own from its bits per pixel, per codec and frame rate', () => {
+        TranscoderModule.setAvailableImpls(
+            { h264: ['va'], h265: ['va'], av1: ['software'] },
+            { h264: true, h265: true },
+        );
+        const qualities = (config: Record<string, unknown>) => {
+            const desc = makeModule().module.buildPipeline({ rateControl: 'qvbr', ...config })!;
+            return [...desc.pipeline.matchAll(/ (?:qpi|crf)=(\d+)/g)].map((m) => Number(m[1]));
+        };
+        const ladder = [
+            { width: 1920, height: 1080, bitrate: 4841 },
+            { width: 1280, height: 720, bitrate: 2500 },
+            { width: 854, height: 480, bitrate: 1200 },
+            { width: 854, height: 480, bitrate: 600 },
+        ];
+        expect(qualities({ renditions: ladder })).toEqual([26, 26, 25, 28]);
+        // An explicit Auto (0) is Auto, not clamped to 1 — module or rendition.
+        expect(qualities({ quality: 0, renditions: ladder })).toEqual([26, 26, 25, 28]);
+        expect(qualities({ quality: 30, renditions: [{ ...ladder[0], quality: 0 }] })).toEqual([
+            26,
+        ]);
+        // H.265 needs about half the H.264 rate: 3 lower. AV1 keeps the fixed default.
+        expect(
+            qualities({
+                renditions: [
+                    { ...ladder[0], codec: 'h265' },
+                    { ...ladder[0], codec: 'av1' },
+                ],
+            }),
+        ).toEqual([23, 25]);
+        // Half the frames at the same rate = twice the bits per pixel.
+        expect(qualities({ framerate: 25, renditions: [ladder[0]] })).toEqual([23]);
+        // A set quality, 1–51, is kept as set.
+        expect(
+            qualities({ quality: 1, renditions: [ladder[0], { ...ladder[1], quality: 51 }] }),
+        ).toEqual([1, 51]);
+    });
+
+    it('runs and shows the Auto quality and the applied VBR tuning per rendition', () => {
+        TranscoderModule.setAvailableImpls({ h264: ['va'], h265: [], av1: [] }, { h264: true });
+        const { module } = makeModule();
+        const { pipeline } = module.buildPipeline({
+            rateControl: 'qvbr',
+            renditions: [
+                {
+                    width: 1920,
+                    height: 1080,
+                    bitrate: 4841,
+                    encoderImpl: 'va',
+                    bFrames: 2,
+                    refFrames: 4,
+                    trellis: 'on',
+                    lookahead: 40, // software only: VA ignores it
+                },
+                { width: 1280, height: 720, bitrate: 2500, rateControl: 'cbr', bFrames: 2 },
+            ],
+        })!;
+        // The tuning reaches the encoder (its spelling: encoderBranchTuning.test.ts).
+        const [hd, cbr] = pipeline.split(' ! vah264enc ').slice(1);
+        expect(hd).toMatch(/qpi=26 .*b-frames=2 .*ref-frames=4/);
+        expect(cbr).toContain('rate-control=cbr ');
+        expect(cbr).toContain('b-frames=0 ');
+        expect((module as any).setStatusData).toHaveBeenCalledWith(
+            'encoder',
+            expect.objectContaining({
+                renditions: '1920x1080@4841k [va, q26, b2, ref4, trellis], 1280x720@2500k [cbr]',
+            }),
+        );
     });
 
     it('a mixed ladder: global cbr, one rendition overriding to qvbr inherits the global quality', () => {
@@ -284,6 +355,41 @@ describe('buildPipeline', () => {
         );
         expect(desc.pipeline).toContain('bitrate=2500 rate-control=cbr ');
         expect((module as any).setHealth).toHaveBeenLastCalledWith('ok');
+    });
+
+    it('CQ (quality, no cap): VA ICQ with Auto and the VBR defaults; QVBR + warning without ICQ', () => {
+        TranscoderModule.setAvailableImpls(
+            { h264: ['va', 'software'], h265: [], av1: [] },
+            { h264: true },
+            { h264: true },
+        );
+        const { module } = makeModule();
+        const config = {
+            rateControl: 'cq',
+            encoderImpl: 'va',
+            renditions: [
+                { name: 'HD', width: 1920, height: 1080, bitrate: 4841 },
+                { name: 'SW', width: 1280, height: 720, bitrate: 2500, encoderImpl: 'software' },
+            ],
+        };
+        const desc = module.buildPipeline(config)!;
+        // Auto from the bitrate: 1080p50 at 4841 kbps → 26; no bitrate on the VA encoder.
+        expect(desc.pipeline).toContain(
+            'vah264enc name=venc_0 rate-control=icq qpi=26 target-usage=7 key-int-max=50 b-frames=2 ref-frames=3 trellis=true',
+        );
+        expect(desc.pipeline).toContain(
+            'x264enc name=venc_1 tune=zerolatency bitrate=50000 pass=qual quantizer=26',
+        );
+        expect((module as any).setHealth).toHaveBeenLastCalledWith('ok');
+
+        TranscoderModule.setAvailableImpls({ h264: ['va'], h265: [], av1: [] }, { h264: true });
+        const fallback = makeModule().module;
+        const fb = fallback.buildPipeline({ ...config, renditions: [config.renditions[0]] })!;
+        expect(fb.pipeline).toContain(
+            'bitrate=4841 rate-control=qvbr target-percentage=100 qpi=26',
+        );
+        // makeModule stubs setHealth: read the standing warning it would show.
+        expect((fallback as any).rcWarning).toBe('No uncapped quality for HD: held to the bitrate');
     });
 
     it('VA driver without QVBR: capped VBR and a warning that stands over ok and PLAYING', () => {
@@ -305,7 +411,7 @@ describe('buildPipeline', () => {
             renditions: [{ name: 'HD', width: 1920, height: 1080, bitrate: 4841 }],
         })!;
         expect(desc.pipeline).toContain(
-            'bitrate=4841 rate-control=vbr target-percentage=100 target-usage=7 key-int-max=50 b-frames=0 cpb-size=4841',
+            'bitrate=4841 rate-control=vbr target-percentage=100 target-usage=7 key-int-max=50 b-frames=2 cpb-size=4841 ref-frames=3 trellis=true',
         );
         const warning = 'No VA-API QVBR for HD: VBR capped at the bitrate, quality ignored';
         expect(module.getState().health).toBe('warning');

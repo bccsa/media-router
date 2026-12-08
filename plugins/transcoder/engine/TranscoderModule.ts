@@ -5,8 +5,8 @@ import {
     ProbedEncoders,
     SPEED_PRESETS,
     RATE_CONTROLS,
-    QVBR_QUALITY_DEFAULT,
-    readQvbrQuality,
+    QUALITY_AUTO,
+    readQualitySetting,
     ThroughputPoller,
     bitrateBadge,
     busSrcTapName,
@@ -19,6 +19,7 @@ import {
     type RateControl,
     type SpeedPreset,
     type ThroughputSample,
+    type VaIcqAvailability,
     type VaQvbrAvailability,
 } from '@media-router/engine';
 import {
@@ -29,13 +30,14 @@ import {
     renderDemuxInput,
 } from '@media-router/plugin-subtitle-core';
 import { buildPipeline, deinterlaceMethodForArch, DEMUX_NAME } from './transcoderPipeline.js';
-import { qvbrFallbackWarning, renditionSummary, throughputSection } from './transcoderStatus.js';
+import { rcFallbackWarning, renditionSummary, throughputSection } from './transcoderStatus.js';
 import { BURNIN_ALIGNER } from './transcoderSubtitles.js';
 import {
     buildDynamicPorts,
     outputPortId,
     readRenditions,
     renditionLabel,
+    renditionQuality,
     type DynamicPort,
     type ImplChoice,
     type Rendition,
@@ -139,16 +141,18 @@ export class TranscoderModule extends GstPluginBase {
         return TranscoderModule.probed.availability;
     }
 
-    /** Exposed for tests — replaces the availability (and VA QVBR support,
-     *  default none), keeping the probed scalers. */
+    /** Exposed for tests — replaces the availability (and VA QVBR / ICQ
+     *  support, default none), keeping the probed scalers. */
     static setAvailableImpls(
         availability: Record<CodecId, ImplId[]>,
         vaQvbr: Partial<VaQvbrAvailability> = {},
+        vaIcq: Partial<VaIcqAvailability> = {},
     ): void {
         TranscoderModule.probed = ProbedEncoders.forTest(
             availability,
             TranscoderModule.probed.hwScalers,
             vaQvbr,
+            vaIcq,
         );
     }
 
@@ -158,6 +162,7 @@ export class TranscoderModule extends GstPluginBase {
             TranscoderModule.probed.availability,
             hwScalers,
             TranscoderModule.probed.vaQvbr,
+            TranscoderModule.probed.vaIcq,
         );
     }
 
@@ -206,7 +211,7 @@ export class TranscoderModule extends GstPluginBase {
         const globalRateControl = RATE_CONTROLS.includes(config.rateControl as RateControl)
             ? (config.rateControl as RateControl)
             : 'cbr';
-        const globalQuality = readQvbrQuality(config.quality) ?? QVBR_QUALITY_DEFAULT;
+        const globalQuality = readQualitySetting(config.quality) ?? QUALITY_AUTO;
         const globalSpeedPreset = SPEED_PRESETS.includes(config.speedPreset as SpeedPreset)
             ? (config.speedPreset as SpeedPreset)
             : 'ultrafast';
@@ -226,6 +231,7 @@ export class TranscoderModule extends GstPluginBase {
         // IDRs deliverable over a ~2x-headroom RIST path).
         const rawCpb = Number(config.cpbSeconds);
         const globalCpbSeconds = Number.isFinite(rawCpb) ? Math.min(2, Math.max(0.1, rawCpb)) : 1;
+        const framerate = (config.framerate as number) ?? 50;
 
         // Resolve each rendition's effective encoder settings (override ??
         // global) and its concrete impl. The impl is resolved PER rendition
@@ -253,8 +259,10 @@ export class TranscoderModule extends GstPluginBase {
                 h264Profile: r.h264Profile ?? globalH264Profile,
                 sceneCut: r.sceneCut ?? globalSceneCut,
                 cpbSeconds: r.cpbSeconds ?? globalCpbSeconds,
-                quality: r.quality ?? globalQuality,
+                quality: renditionQuality(r, globalQuality, codec, framerate),
                 vaQvbr: TranscoderModule.probed.vaQvbr[codec],
+                vaIcq: TranscoderModule.probed.vaIcq[codec],
+                tuning: r.tuning ?? {},
             };
             const portId = outputPortId(i);
             const ep = router.assignBusChannel(instanceId, portId);
@@ -265,7 +273,6 @@ export class TranscoderModule extends GstPluginBase {
             outputs.push({ portId, port: ep.port, rendition: r, encode });
         }
 
-        const framerate = (config.framerate as number) ?? 50;
         const gopFrames = (config.gopFrames as number) ?? 50;
         const bufferMs = (config.bufferMs as number) ?? 200;
         const decodeThreads = config.cpuDecodeThreading === 'single' ? 'single' : 'multi';
@@ -308,7 +315,7 @@ export class TranscoderModule extends GstPluginBase {
             framerate: `${framerate} fps`,
             renditions: renditionSummary(outputs),
         });
-        this.rcWarning = qvbrFallbackWarning(outputs);
+        this.rcWarning = rcFallbackWarning(outputs);
         this.setHealth('ok'); // shows rcWarning instead while one stands
 
         // Decode threading is set INLINE in the pipeline (explicit
@@ -323,7 +330,7 @@ export class TranscoderModule extends GstPluginBase {
         };
     }
 
-    /** A QVBR rendition running capped VBR (see `qvbrFallbackWarning`): it
+    /** A quality rendition running a fallback (see `rcFallbackWarning`): it
      *  stands over every return to ok, PLAYING included, until a rebuild. */
     private rcWarning: string | null = null;
 

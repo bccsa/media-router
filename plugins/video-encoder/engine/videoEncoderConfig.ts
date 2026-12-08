@@ -1,7 +1,6 @@
 import {
     H264_PROFILES,
     SPEED_PRESETS,
-    RATE_CONTROLS,
     QVBR_QUALITY_DEFAULT,
     parseResolution,
     readClampedNumber,
@@ -18,6 +17,10 @@ import {
 export function pickEnum<T extends string>(value: unknown, allowed: readonly T[], fallback: T): T {
     return allowed.includes(value as T) ? (value as T) : fallback;
 }
+
+/** This module's rate controls: the engine's, less uncapped CQ (a live link
+ *  encoder needs a cap; the manifest doesn't offer it either). */
+export const LINK_RATE_CONTROLS: readonly RateControl[] = ['cbr', 'vbr', 'qvbr'];
 
 /** The encoder knobs, validated and defaulted in one place. */
 export interface EncoderKnobs {
@@ -51,7 +54,7 @@ export function readEncoderKnobs(config: Record<string, unknown>): EncoderKnobs 
         framerate: (config.framerate as number) ?? 30,
         bitrateKbps: (config.bitrate as number) ?? 4000,
         kif: (config.keyframeInterval as number) ?? 60,
-        rateControl: pickEnum<RateControl>(config.rateControl, RATE_CONTROLS, 'cbr'),
+        rateControl: pickEnum<RateControl>(config.rateControl, LINK_RATE_CONTROLS, 'cbr'),
         speedPreset: pickEnum<SpeedPreset>(config.speedPreset, SPEED_PRESETS, 'superfast'),
         h264Profile: pickEnum<H264Profile>(config.h264Profile, H264_PROFILES, 'auto'),
         sceneCut: typeof config.sceneCut === 'number' ? config.sceneCut : 40,

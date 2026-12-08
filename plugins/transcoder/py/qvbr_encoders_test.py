@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""The QVBR encoder strings on real GStreamer.
+"""The QVBR and VBR-tuned encoder strings on real GStreamer.
 
 Each string in `plugins/transcoder/tests/qvbr-encoders.json` (written by
 `engine/qvbrPlan.test.ts`; `vitest -u` rewrites it) whose element is installed
 encodes 30 small frames, then every `key=value` the builder put on the encoder
 must read back from the element. Out of range, GStreamer only logs CRITICAL
 and keeps the default; VA-API rewrites a cpb-size under max/2 to 2 s of max,
-and a rate-control its driver lacks fails the parse. Elements not installed
-are skipped (a Pi has no VA-API, a gateway no x265enc).
+and a rate-control its driver lacks fails the parse. VA-API also lowers
+`ref-frames` to the driver's limit (Intel i915: H.264 3 without B-frames / 4
+with, H.265 2 / 3), so a lower VA count passes with a note. Elements not
+installed are skipped (a Pi has no VA-API, a gateway no x265enc).
 
 Run: python3 qvbr_encoders_test.py   (from plugins/transcoder/py)
 """
@@ -49,7 +51,9 @@ Gst.init([])
 
 
 def readback(value):
-    """A property value as gst-launch spells it: enum nick, flags nicks, else str."""
+    """A property value as gst-launch spells it: enum nick, flags nicks, bool, else str."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
     if hasattr(value, "value_nick"):
         return value.value_nick
     if hasattr(value, "value_nicks"):
@@ -87,6 +91,9 @@ def run(case, fragment):
         if key == "name":
             continue
         got = readback(enc.get_property(key))
+        if factory.startswith("va") and key == "ref-frames" and got != want and 1 <= int(got) < int(want):
+            print(f"NOTE {case}: ref-frames={want} capped to {got} by the driver")
+            continue
         check(f"{case}: {key}={want} took", got == want, f"reads {got}")
     pipe.set_state(Gst.State.NULL)
 

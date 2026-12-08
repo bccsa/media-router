@@ -146,4 +146,51 @@ describe('applyEncoderAvailabilityToManifest', () => {
         // only the encoderImpl clause of a compound rule changes
         expect(props.quality['x-showWhen']).toBe('rateControl=qvbr&encoderImpl=software,va');
     });
+
+    it('leaves x-requires alone (only new UIs read it, and they resolve auto through x-autoBy)', () => {
+        const rule = 'encoderImpl=va,software,auto&codec=h264,h265';
+        const manifest = { configSchema: { properties: { trellis: { 'x-requires': rule } } } };
+        applyEncoderAvailabilityToManifest(manifest, { h264: ['v4l2'], h265: [], av1: [] });
+        expect((manifest.configSchema.properties.trellis as any)['x-requires']).toBe(rule);
+    });
+
+    it('writes x-autoBy and x-enumBy on the global and rendition encoderImpl', () => {
+        const manifest = {
+            configSchema: {
+                properties: {
+                    encoderImpl: { enum: ['auto', 'va', 'software'] },
+                    renditions: {
+                        type: 'array',
+                        items: {
+                            properties: { encoderImpl: { enum: ['auto', 'va', 'software'] } },
+                        },
+                    },
+                },
+            },
+        };
+        // Intel box with x264 but no x265: auto = software on H.264, va on H.265; no AV1 encoder.
+        applyEncoderAvailabilityToManifest(manifest, {
+            h264: ['va', 'software'],
+            h265: ['va'],
+            av1: [],
+        });
+        const autoBy = { field: 'codec', map: { h264: 'software', h265: 'va' } };
+        const props = manifest.configSchema.properties as any;
+        const enumBy = {
+            field: 'codec',
+            map: { h264: ['auto', 'va', 'software'], h265: ['auto', 'va'], av1: ['auto'] },
+        };
+        for (const impl of [props.encoderImpl, props.renditions.items.properties.encoderImpl]) {
+            expect(impl['x-autoBy']).toEqual(autoBy);
+            expect(impl['x-enumBy']).toEqual(enumBy);
+        }
+    });
+
+    it('writes no x-autoBy where there is no encoderImpl', () => {
+        const manifest = {
+            configSchema: { properties: { renditions: { items: { properties: {} } } } },
+        };
+        applyEncoderAvailabilityToManifest(manifest, { h264: ['software'], h265: [], av1: [] });
+        expect(manifest.configSchema.properties.renditions.items.properties).toEqual({});
+    });
 });
