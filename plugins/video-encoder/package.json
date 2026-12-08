@@ -130,7 +130,8 @@
                     "x-step": 1,
                     "title": "QVBR Quality",
                     "description": "QVBR quality, lower = better (a hint on VA-API); the bitrate stays the ceiling, easy content uses less.",
-                    "x-showWhen": "rateControl=qvbr&encoderImpl=software,va,auto"
+                    "x-showWhen": "rateControl=qvbr",
+                    "x-requires": "encoderImpl=software,va,auto"
                 },
                 "speedPreset": {
                     "type": "string",

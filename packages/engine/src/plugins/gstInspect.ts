@@ -127,13 +127,16 @@ export function gstElementSupportsCaps(element: string, capsMediaType: string): 
 }
 
 const enumCache = new Map<string, Promise<boolean>>();
+/** One `gst-inspect-1.0 <element>` per element for all its enum probes. */
+const elementInfoCache = new Map<string, Promise<string | null>>();
 
 /**
  * Does an installed element's enum property offer a value (by nick)? For enums
  * gst builds per host — VA-API's `rate-control` lists only the modes the
  * driver reports, so `qvbr` exists on one box and not on another. Scans the
  * property's block in `gst-inspect-1.0 <element>` for `(N): <nick> `. Cached
- * per (element, property, value) for the process lifetime, like the others.
+ * per (element, property, value) for the process lifetime, like the others;
+ * all values of one element share a single gst-inspect run.
  */
 export function gstElementEnumHasValue(
     element: string,
@@ -142,7 +145,7 @@ export function gstElementEnumHasValue(
 ): Promise<boolean> {
     const key = `${element}\u0000${property}\u0000${value}`;
     return memo(enumCache, key, async () => {
-        const stdout = await gstInspect([element]);
+        const stdout = await memo(elementInfoCache, element, () => gstInspect([element]));
         if (stdout === null) return false;
         // The block runs from `  <property> :` to the next blank line.
         const start = stdout.search(new RegExp(`^[ \\t]+${property}[ \\t]+:`, 'm'));

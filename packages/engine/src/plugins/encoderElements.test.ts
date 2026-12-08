@@ -288,8 +288,81 @@ describe('readQvbrQuality', () => {
     });
 });
 
+describe('buildEncoderBranch CQ (quality, no cap)', () => {
+    const base = {
+        bitrateKbps: 4841,
+        kif: 50,
+        name: 'venc_0',
+        rateControl: 'cq',
+        quality: 26,
+    } as const;
+
+    it('VA-API runs ICQ: qpi alone, no bitrate and no CPB', () => {
+        expect(buildEncoderBranch({ ...base, codec: 'h264', impl: 'va' })).toBe(
+            'vah264enc name=venc_0 rate-control=icq qpi=26 target-usage=7 key-int-max=50 b-frames=0 ! h264parse config-interval=1',
+        );
+        expect(
+            buildEncoderBranch({ ...base, codec: 'h264', impl: 'va', h264Profile: 'main' }),
+        ).toContain('b-frames=0 ! video/x-h264,profile=main ! h264parse');
+        expect(buildEncoderBranch({ ...base, codec: 'h265', impl: 'va', cpbSeconds: 0.4 })).toBe(
+            'vah265enc name=venc_0 rate-control=icq qpi=26 target-usage=7 key-int-max=50 b-frames=0 ! h265parse config-interval=1',
+        );
+    });
+
+    it('VA-API without ICQ falls back to QVBR at the bitrate (and capped VBR without that)', () => {
+        const va = { ...base, codec: 'h264', impl: 'va', vaIcq: false } as const;
+        expect(buildEncoderBranch(va)).toContain(
+            'bitrate=4841 rate-control=qvbr target-percentage=100 qpi=26',
+        );
+        expect(buildEncoderBranch({ ...va, vaQvbr: false })).toContain(
+            'bitrate=4841 rate-control=vbr target-percentage=100',
+        );
+        expect(buildEncoderBranch({ ...base, codec: 'av1', impl: 'va' })).toContain(
+            'rate-control=vbr target-percentage=100',
+        );
+    });
+
+    it('x264/x265 run CRF with no working cap; AV1 keeps the cap', () => {
+        // x264enc's pass=qual always sets a VBV cap: 50 Mbps keeps the level sane.
+        expect(buildEncoderBranch({ ...base, codec: 'h264', impl: 'software' })).toBe(
+            'x264enc name=venc_0 tune=zerolatency bitrate=50000 pass=qual quantizer=26 speed-preset=ultrafast key-int-max=50 bframes=0 option-string="scenecut=40" ! h264parse config-interval=1',
+        );
+        expect(buildEncoderBranch({ ...base, codec: 'h265', impl: 'software' })).toBe(
+            'x265enc name=venc_0 bitrate=4841 tune=zerolatency speed-preset=ultrafast key-int-max=50 option-string="crf=26:scenecut=40" ! h265parse config-interval=1',
+        );
+        // Auto has no AV1 model: CQ there runs as capped quality.
+        expect(buildEncoderBranch({ ...base, codec: 'av1', impl: 'software' })).toBe(
+            'svtav1enc name=venc_0 crf=26 preset=10 parameters-string="mbr=4841:mbr-overshoot-pct=0" ! av1parse',
+        );
+    });
+
+    it('takes the VBR tuning like the capped mode', () => {
+        const tuning = { bFrames: 2, refFrames: 3, trellis: 'on' } as const;
+        expect(buildEncoderBranch({ ...base, codec: 'h264', impl: 'va', tuning })).toContain(
+            'rate-control=icq qpi=26 target-usage=7 key-int-max=50 b-frames=2 ref-frames=3 trellis=true !',
+        );
+        expect(buildEncoderBranch({ ...base, codec: 'h265', impl: 'software', tuning })).toContain(
+            'option-string="crf=26:scenecut=40:bframes=2:open-gop=0:rc-lookahead=3:cutree=1:ref=3:rdoq-level=2"',
+        );
+    });
+});
+
 describe('effectiveRateControl', () => {
     const qvbr = { rateControl: 'qvbr' } as const;
+    it('names what each impl runs for CQ', () => {
+        const cq = { rateControl: 'cq' } as const;
+        expect(effectiveRateControl({ ...cq, codec: 'h264', impl: 'va' })).toBe('cq');
+        expect(effectiveRateControl({ ...cq, codec: 'h265', impl: 'va', vaIcq: false })).toBe(
+            'qvbr',
+        );
+        expect(
+            effectiveRateControl({ ...cq, codec: 'h265', impl: 'va', vaIcq: false, vaQvbr: false }),
+        ).toBe('capped-vbr');
+        expect(effectiveRateControl({ ...cq, codec: 'av1', impl: 'va' })).toBe('capped-vbr');
+        expect(effectiveRateControl({ ...cq, codec: 'h264', impl: 'software' })).toBe('cq');
+        expect(effectiveRateControl({ ...cq, codec: 'av1', impl: 'software' })).toBe('qvbr');
+        expect(effectiveRateControl({ ...cq, codec: 'h264', impl: 'v4l2' })).toBe('vbr');
+    });
     it('names what each impl runs for QVBR', () => {
         expect(effectiveRateControl({ ...qvbr, codec: 'h264', impl: 'va' })).toBe('qvbr');
         expect(effectiveRateControl({ ...qvbr, codec: 'h265', impl: 'va', vaQvbr: false })).toBe(

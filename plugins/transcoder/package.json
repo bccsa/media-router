@@ -57,24 +57,26 @@
                             },
                             "rateControl": {
                                 "type": "string",
-                                "enum": ["cbr", "vbr", "qvbr"],
+                                "enum": ["cbr", "vbr", "qvbr", "cq"],
                                 "x-advanced": true,
                                 "x-enumLabels": {
-                                    "cbr": "CBR (constant)",
-                                    "vbr": "VBR (variable)",
-                                    "qvbr": "QVBR (quality, bitrate = ceiling)"
+                                    "cbr": "CBR",
+                                    "vbr": "VBR (average)",
+                                    "qvbr": "VBR (capped quality)",
+                                    "cq": "VBR (quality, no cap)"
                                 },
                                 "title": "Rate Control",
                                 "description": "Override for this rendition. Blank = inherit."
                             },
                             "quality": {
                                 "type": "number",
-                                "minimum": 1,
+                                "minimum": 0,
                                 "maximum": 51,
                                 "x-advanced": true,
-                                "x-showWhen": "rateControl=qvbr",
-                                "title": "QVBR Quality",
-                                "description": "Override (lower = better). Blank = inherit."
+                                "x-showWhen": "rateControl=qvbr,cq",
+                                "x-requires": "encoderImpl=va,software,auto",
+                                "title": "Quality",
+                                "description": "0 = Auto (from this rendition's bits per pixel), 1–51: lower = better. Blank = inherit."
                             },
                             "speedPreset": {
                                 "type": "string",
@@ -114,7 +116,7 @@
                                 "x-advanced": true,
                                 "x-showWhen": "encoderImpl=software,auto",
                                 "title": "Scene Cut",
-                                "description": "Override (software only; 0 = off). Blank = inherit."
+                                "description": "Override (software only; 0 = off, for constant GOPs in HLS/VOD). Blank = inherit."
                             },
                             "cpbSeconds": {
                                 "type": "number",
@@ -123,6 +125,89 @@
                                 "x-advanced": true,
                                 "title": "CPB Depth",
                                 "description": "Override for this rendition. Blank = inherit."
+                            },
+                            "bFrames": {
+                                "type": "number",
+                                "enum": [0, 1, 2, 3],
+                                "default": 2,
+                                "x-enumLabels": { "0": "None" },
+                                "x-advanced": true,
+                                "x-showWhen": "rateControl=vbr,qvbr,cq",
+                                "x-requires": "encoderImpl=va,software,auto&codec=h264,h265",
+                                "title": "B-frames",
+                                "description": "Better quality per bit; adds delay (a frame each) and GPU/CPU. Check Pi players first; off on H.264 baseline."
+                            },
+                            "refFrames": {
+                                "type": "number",
+                                "enum": [0, 1, 2, 3, 4, 5],
+                                "default": 3,
+                                "x-enumLabels": { "0": "Encoder default" },
+                                "x-advanced": true,
+                                "x-showWhen": "rateControl=vbr,qvbr,cq",
+                                "x-requires": "encoderImpl=va,software,auto&codec=h264,h265",
+                                "title": "Reference frames",
+                                "description": "Frames each frame may predict from; more GPU/CPU. GPUs cap it (Intel: 2-4). 1 turns B-frames off on VA."
+                            },
+                            "trellis": {
+                                "type": "string",
+                                "enum": ["default", "off", "on"],
+                                "default": "on",
+                                "x-enumLabels": { "default": "Encoder default", "off": "Off", "on": "On" },
+                                "x-advanced": true,
+                                "x-showWhen": "rateControl=vbr,qvbr,cq",
+                                "x-requires": "encoderImpl=software,auto&codec=h264,h265|encoderImpl=va&codec=h264",
+                                "title": "Trellis",
+                                "description": "Trellis quantisation: keeps more detail per bit, more GPU/CPU. Not on GPU (VA) H.265."
+                            },
+                            "minQp": {
+                                "type": "number",
+                                "minimum": 0,
+                                "maximum": 51,
+                                "default": 0,
+                                "x-advanced": true,
+                                "x-showWhen": "rateControl=vbr,qvbr,cq",
+                                "x-requires": "encoderImpl=va,software,auto&codec=h264,h265",
+                                "title": "Min QP",
+                                "description": "Best quality (lowest QP) allowed; 0 = no limit. Raising it saves bits on easy scenes but caps their quality."
+                            },
+                            "maxQp": {
+                                "type": "number",
+                                "minimum": 1,
+                                "maximum": 51,
+                                "default": 51,
+                                "x-advanced": true,
+                                "x-showWhen": "rateControl=vbr,qvbr,cq",
+                                "x-requires": "encoderImpl=va,software,auto&codec=h264,h265",
+                                "title": "Max QP",
+                                "description": "Worst quality (highest QP) allowed; 51 = no limit. Lowering it guards hard scenes, can push past the cap."
+                            },
+                            "lookahead": {
+                                "type": "number",
+                                "enum": [0, 10, 20, 40, 60],
+                                "default": 0,
+                                "x-enumLabels": {
+                                    "0": "Off",
+                                    "10": "10 frames",
+                                    "20": "20 frames",
+                                    "40": "40 frames",
+                                    "60": "60 frames"
+                                },
+                                "x-advanced": true,
+                                "x-showWhen": "rateControl=vbr,qvbr,cq",
+                                "x-requires": "encoderImpl=software,auto&codec=h264,h265",
+                                "title": "Lookahead",
+                                "description": "Frames x264/x265 read ahead to place bits where they count: adds delay (that many frames), more CPU and RAM."
+                            },
+                            "psyTune": {
+                                "type": "string",
+                                "enum": ["none", "film", "animation", "grain"],
+                                "default": "none",
+                                "x-enumLabels": { "none": "None", "film": "Film", "animation": "Animation", "grain": "Grain" },
+                                "x-advanced": true,
+                                "x-showWhen": "rateControl=vbr,qvbr,cq",
+                                "x-requires": "encoderImpl=software,auto&codec=h264",
+                                "title": "Psy tuning",
+                                "description": "x264 visual tuning for the content: film, animation or grain (keeps noise, needs more bits)."
                             }
                         }
                     },
@@ -140,26 +225,27 @@
                 },
                 "rateControl": {
                     "type": "string",
-                    "enum": ["cbr", "vbr", "qvbr"],
+                    "enum": ["cbr", "vbr", "qvbr", "cq"],
                     "default": "cbr",
                     "x-enumLabels": {
-                        "cbr": "CBR (constant — safest for UDP/SRT)",
-                        "vbr": "VBR (variable — better quality on motion)",
-                        "qvbr": "QVBR (quality-targeted, bitrate = ceiling)"
+                        "cbr": "CBR",
+                        "vbr": "VBR (average)",
+                        "qvbr": "VBR (capped quality)",
+                        "cq": "VBR (quality, no cap)"
                     },
                     "title": "Rate Control",
-                    "description": "CBR: fixed rate. VBR: bitrate = average (1.5x peaks on VA). QVBR: bitrate = ceiling, less on easy content; V4L2: VBR."
+                    "description": "CBR: fixed. VBR: average. Capped quality: bitrate = ceiling. No cap: bitrate sets Auto only (not AV1). V4L2: VBR."
                 },
                 "quality": {
                     "type": "number",
-                    "minimum": 1,
+                    "minimum": 0,
                     "maximum": 51,
-                    "default": 25,
+                    "default": 0,
                     "x-widget": "slider",
                     "x-step": 1,
-                    "title": "QVBR Quality",
+                    "title": "Quality",
                     "x-advanced": true,
-                    "description": "QVBR quality, lower = better (a hint on VA-API); the bitrate stays the ceiling, easy content uses less."
+                    "description": "Quality target, capped or not. 0 = Auto, per rendition from its bits per pixel; 1–51: lower = better."
                 },
                 "encoderImpl": {
                     "type": "string",
@@ -231,7 +317,7 @@
                     "x-widget": "slider",
                     "x-step": 5,
                     "title": "Scene Cut",
-                    "description": "Adaptive keyframe on hard cuts (software encoders only). 40 = x264 default, 0 = off.",
+                    "description": "Adaptive keyframe on hard cuts (software encoders only). 40 = x264 default, 0 = off: constant GOPs for HLS/VOD.",
                     "x-showWhen": "encoderImpl=software,auto"
                 },
                 "cpbSeconds": {

@@ -1,4 +1,10 @@
-import { effectiveRateControl, type ThroughputSample } from '@media-router/engine';
+import {
+    effectiveRateControl,
+    encoderAsRun,
+    isQualityMode,
+    tuningTags,
+    type ThroughputSample,
+} from '@media-router/engine';
 import { renditionLabel, type Rendition, type TranscoderOutput } from './transcoderPorts.js';
 
 /**
@@ -7,9 +13,10 @@ import { renditionLabel, type Rendition, type TranscoderOutput } from './transco
  * of lifecycle.
  */
 
-/** e.g. `1920x1080@5000k [v4l2, cbr], 854x480@1200k` — flags only the knobs a
- *  rendition actually overrides, using the resolved value so 'auto'/inherited
- *  entries don't show noise. */
+/** e.g. `1920x1080@4841k [va, qvbr, q26, b2, ref4, trellis], 854x480@1200k` —
+ *  flags only the knobs a rendition actually overrides, using the resolved value
+ *  so 'auto'/inherited entries don't show noise. The quality (Auto resolved) shows
+ *  on every rendition that runs QVBR or CQ, and the VBR tuning as the encoder applies it. */
 export function renditionSummary(outputs: TranscoderOutput[]): string {
     return outputs
         .map((o) => {
@@ -19,12 +26,13 @@ export function renditionSummary(outputs: TranscoderOutput[]): string {
             if (r.encoderImpl) tags.push(o.encode.impl);
             // What the encoder runs, not what was asked: QVBR on V4L2 is VBR,
             // on VA without it capped VBR (no quality tag then).
-            const rc = effectiveRateControl(o.encode);
+            const { rc, tuning, quality } = encoderAsRun(o.encode);
             if (r.rateControl) tags.push(rc);
+            if (isQualityMode(rc)) tags.push(`q${quality}`);
             if (r.speedPreset) tags.push(o.encode.speedPreset);
             if (r.h264Profile && r.h264Profile !== 'auto') tags.push(o.encode.h264Profile);
             if (r.sceneCut !== undefined) tags.push(`sc${o.encode.sceneCut}`);
-            if (r.quality !== undefined && rc === 'qvbr') tags.push(`q${o.encode.quality}`);
+            tags.push(...tuningTags(tuning));
             const suffix = tags.length ? ` [${tags.join(', ')}]` : '';
             return `${r.width}x${r.height}@${r.bitrate}k${suffix}`;
         })
@@ -32,19 +40,31 @@ export function renditionSummary(outputs: TranscoderOutput[]): string {
 }
 
 /**
- * The standing warning when a QVBR rendition on VA-API runs capped VBR instead
- * (the driver lacks QVBR, or it is vaav1enc): null when none does.
+ * The standing warning when a quality rendition runs a fallback: on VA-API,
+ * QVBR as capped VBR (the driver lacks QVBR, or it is vaav1enc); and any CQ
+ * rendition held to the bitrate after all (a VA driver without ICQ, AV1, or
+ * V4L2's VBR). Null when none does.
  */
-export function qvbrFallbackWarning(outputs: TranscoderOutput[]): string | null {
-    const fallen = outputs.filter(
+export function rcFallbackWarning(outputs: TranscoderOutput[]): string | null {
+    const label = (list: TranscoderOutput[]) =>
+        list.map((o) => renditionLabel(o.rendition)).join(', ');
+    const asRun = (o: TranscoderOutput) => effectiveRateControl(o.encode);
+    const noQvbr = outputs.filter(
         (o) =>
-            o.encode.rateControl === 'qvbr' &&
             o.encode.impl === 'va' &&
-            effectiveRateControl(o.encode) === 'capped-vbr',
+            isQualityMode(o.encode.rateControl) &&
+            asRun(o) === 'capped-vbr',
     );
-    if (fallen.length === 0) return null;
-    const names = fallen.map((o) => renditionLabel(o.rendition)).join(', ');
-    return `No VA-API QVBR for ${names}: VBR capped at the bitrate, quality ignored`;
+    const capped = outputs.filter(
+        (o) => o.encode.rateControl === 'cq' && asRun(o) !== 'cq' && !noQvbr.includes(o),
+    );
+    const parts: string[] = [];
+    if (noQvbr.length)
+        parts.push(
+            `No VA-API QVBR for ${label(noQvbr)}: VBR capped at the bitrate, quality ignored`,
+        );
+    if (capped.length) parts.push(`No uncapped quality for ${label(capped)}: held to the bitrate`);
+    return parts.length ? parts.join('; ') : null;
 }
 
 /**

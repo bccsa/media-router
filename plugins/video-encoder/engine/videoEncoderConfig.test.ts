@@ -2,7 +2,7 @@ import { readFileSync } from 'fs';
 import { join } from 'path';
 import { QVBR_QUALITY_DEFAULT, RATE_CONTROLS } from '@media-router/engine';
 import { describe, expect, it } from 'vitest';
-import { pickEnum, readEncoderKnobs } from './videoEncoderConfig.js';
+import { LINK_RATE_CONTROLS, pickEnum, readEncoderKnobs } from './videoEncoderConfig.js';
 
 describe('pickEnum', () => {
     it('returns the value when it is in the allowed set', () => {
@@ -91,14 +91,19 @@ describe('video-encoder manifest rate control', () => {
     const props = JSON.parse(
         readFileSync(join(process.cwd(), 'plugins', 'video-encoder', 'package.json'), 'utf8'),
     ).mediaRouter.configSchema.properties;
-    it('rateControl enum is RATE_CONTROLS; quality 1–51, engine default, hidden on V4L2', () => {
-        expect(props.rateControl.enum).toEqual(RATE_CONTROLS);
-        expect(Object.keys(props.rateControl['x-enumLabels'])).toEqual(RATE_CONTROLS);
+    it('rateControl enum is the engine set less uncapped CQ; quality 1–51, engine default, hidden on V4L2', () => {
+        expect(LINK_RATE_CONTROLS).toEqual(RATE_CONTROLS.filter((rc) => rc !== 'cq'));
+        expect(props.rateControl.enum).toEqual(LINK_RATE_CONTROLS);
+        expect(Object.keys(props.rateControl['x-enumLabels'])).toEqual(LINK_RATE_CONTROLS);
+        // A link encoder needs a cap: a hand-edited CQ falls back to CBR.
+        expect(readEncoderKnobs({ rateControl: 'cq' }).rateControl).toBe('cbr');
         expect(props.quality).toMatchObject({
             minimum: 1,
             maximum: 51,
             default: QVBR_QUALITY_DEFAULT,
-            'x-showWhen': 'rateControl=qvbr&encoderImpl=software,va,auto',
+            // Old UIs parse one clause only: the encoder condition lives in x-requires.
+            'x-showWhen': 'rateControl=qvbr',
+            'x-requires': 'encoderImpl=software,va,auto',
         });
     });
 });

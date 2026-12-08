@@ -257,3 +257,52 @@ describe('useModuleSettingsForm — disabled with a reason (WI-P5-12)', () => {
         expect(matchDisabledWhen({ disabledWhen: 'missing=x' }, resolve)).toBe(false);
     });
 });
+
+describe('useModuleSettingsForm — x-requires and x-autoBy', () => {
+    const encoderModule = (settings: Record<string, unknown>) =>
+        ref({
+            configSchema: {
+                properties: {
+                    codec: { type: 'string', enum: ['h264', 'h265'], default: 'h264' },
+                    encoderImpl: {
+                        type: 'string',
+                        enum: ['auto', 'v4l2', 'va', 'software'],
+                        default: 'auto',
+                        'x-autoBy': { field: 'codec', map: { h264: 'software', h265: 'va' } },
+                    },
+                    rateControl: { type: 'string', enum: ['cbr', 'qvbr'], default: 'cbr' },
+                    quality: {
+                        type: 'number',
+                        'x-showWhen': 'rateControl=qvbr',
+                        'x-requires': 'encoderImpl=software,va',
+                    },
+                    lookahead: {
+                        type: 'number',
+                        'x-requires': 'encoderImpl=software&codec=h264,h265',
+                    },
+                },
+            },
+            settings,
+        });
+    const visible = (form: Api, key: string) =>
+        form.isFieldVisible(form.formFields.value.find((f) => f.key === key)!);
+
+    it('shows a field only while both x-showWhen and x-requires match', () => {
+        const form = mountForm(encoderModule({ rateControl: 'qvbr', encoderImpl: 'va' }));
+        expect(visible(form, 'quality')).toBe(true);
+        form.updateSetting('encoderImpl', 'v4l2');
+        expect(visible(form, 'quality')).toBe(false);
+        form.updateSetting('encoderImpl', 'software');
+        form.updateSetting('rateControl', 'cbr');
+        expect(visible(form, 'quality')).toBe(false);
+    });
+
+    it("reads auto as what x-autoBy resolves it to for the module's codec", () => {
+        const form = mountForm(encoderModule({ codec: 'h264' }));
+        expect(visible(form, 'lookahead')).toBe(true); // auto = software on H.264
+        form.updateSetting('codec', 'h265');
+        expect(visible(form, 'lookahead')).toBe(false); // auto = va on H.265
+        form.updateSetting('encoderImpl', 'software');
+        expect(visible(form, 'lookahead')).toBe(true);
+    });
+});

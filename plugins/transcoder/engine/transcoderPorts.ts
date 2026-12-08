@@ -4,8 +4,8 @@
  * Pure and dependency-free (plain inputs → plain outputs) so they unit-test on
  * their own and stay decoupled from the GStreamer pipeline assembly in
  * `transcoderPipeline.ts`. The only engine imports are the encoder enum
- * type/const definitions used to validate per-rendition override values —
- * constants, no runtime dependency on the pipeline.
+ * type/const definitions and the pure config readers used to validate
+ * per-rendition override values — no runtime dependency on the pipeline.
  */
 
 import { SUBTITLE_INPUT_PORT } from '@media-router/plugin-subtitle-core';
@@ -15,12 +15,17 @@ import {
     H264_PROFILES,
     RATE_CONTROLS,
     readClampedNumber,
-    readQvbrQuality,
+    readEnum,
+    readQualitySetting,
+    readVbrTuning,
+    VBR_TUNING_DEFAULTS,
+    resolveQuality,
     type CodecId,
     type H264Profile,
     type ImplId,
     type RateControl,
     type SpeedPreset,
+    type VbrTuning,
 } from '@media-router/engine';
 
 /** Encoder-impl selector as it appears in config — a concrete impl or 'auto'. */
@@ -46,7 +51,7 @@ export interface RenditionOverrides {
     h264Profile?: H264Profile;
     sceneCut?: number;
     cpbSeconds?: number;
-    /** QVBR quality target, 1–51 (lower = better). */
+    /** QVBR quality setting: 0 = Auto, else 1–51 (lower = better). */
     quality?: number;
 }
 
@@ -56,6 +61,8 @@ export interface Rendition extends RenditionOverrides {
     width: number;
     height: number;
     bitrate: number;
+    /** VBR tuning (rendition-only, no module twin), validated; absent = defaults. */
+    tuning?: Partial<VbrTuning>;
 }
 
 /**
@@ -73,12 +80,17 @@ export interface ResolvedEncode {
     /** HRD/CPB depth in seconds of the rate cap — bounds scene-cut IDR bursts
      *  (see buildEncoderBranch.cpbSeconds). */
     cpbSeconds: number;
-    /** QVBR quality target (1–51, lower = better); only read when
-     *  `rateControl` is 'qvbr'. */
+    /** Quality target (1–51, lower = better), Auto already resolved; only
+     *  read when `rateControl` is 'qvbr' or 'cq'. */
     quality: number;
     /** The VA driver offers QVBR for this codec (probed); false = QVBR on VA
      *  runs capped VBR. Ignored by the other impls. */
     vaQvbr: boolean;
+    /** The VA driver offers ICQ for this codec (probed); false = CQ on VA runs
+     *  QVBR (or capped VBR) at the bitrate. Ignored by the other impls. */
+    vaIcq: boolean;
+    /** VBR tuning as configured; the encoder runs `appliedTuning` of it. */
+    tuning: Partial<VbrTuning>;
 }
 
 /** A rendition with its allocated bus channel + resolved encoder settings. */
@@ -103,7 +115,13 @@ const MAX_RENDITIONS = 8;
  * `?? 1` stream-count default keeps its ports visible pre-start. Kept in sync
  * with the first entry of the manifest's `renditions` default.
  */
-const DEFAULT_RENDITION: Rendition = { name: '720p', width: 1280, height: 720, bitrate: 2500 };
+const DEFAULT_RENDITION: Rendition = {
+    name: '720p',
+    width: 1280,
+    height: 720,
+    bitrate: 2500,
+    tuning: VBR_TUNING_DEFAULTS,
+};
 
 export function outputPortId(index: number): string {
     return `${OUTPUT_PORT_PREFIX}${index}`;
@@ -139,7 +157,9 @@ export function readRenditions(config: Record<string, unknown>): Rendition[] {
             // Scene cut: x264's 0–100; CPB depth: a sane 0.1–2 s.
             sceneCut: readClampedNumber(e.sceneCut, 0, 100, true),
             cpbSeconds: readClampedNumber(e.cpbSeconds, 0.1, 2),
-            quality: readQvbrQuality(e.quality),
+            quality: readQualitySetting(e.quality),
+            // A blank takes the VBR default (the VOD recipe); CBR ignores it.
+            tuning: { ...VBR_TUNING_DEFAULTS, ...readVbrTuning(e) },
         };
     });
 }
@@ -149,11 +169,18 @@ function toPositiveInt(value: unknown, fallback: number): number {
     return Number.isFinite(n) && n > 0 ? n : fallback;
 }
 
-/** Keep a string override only if it's in the allowed set; else inherit (undefined). */
-function readEnum<T extends string>(value: unknown, allowed: readonly T[]): T | undefined {
-    return typeof value === 'string' && (allowed as readonly string[]).includes(value)
-        ? (value as T)
-        : undefined;
+/**
+ * The QVBR quality a rendition runs at: its own setting, else the module's;
+ * Auto (0) worked out from THIS rendition's bits per pixel, so each rung of
+ * the ladder gets its own target. `fps` is the module framerate (a ceiling).
+ */
+export function renditionQuality(
+    r: Rendition,
+    moduleSetting: number,
+    codec: CodecId,
+    fps: number,
+): number {
+    return resolveQuality(r.quality ?? moduleSetting, codec, r.bitrate, r.width, r.height, fps);
 }
 
 /** Display label for a rendition's port: operator name, else `WxH`. */

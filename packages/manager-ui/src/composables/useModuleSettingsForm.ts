@@ -3,7 +3,7 @@ import * as shared from '@media-router/shared-types';
 import * as wire from '@media-router/shared-types/browser';
 import type { ModuleState } from '@/stores/engines';
 import { patch } from '@/composables/usePatch';
-import { matchShowWhen } from '@/utils/showWhen';
+import { matchShowWhen, withAutoBy } from '@/utils/showWhen';
 import { stripDisplayFields, type GraphSource } from '@/utils/displayWidgets';
 import { fieldLabel } from '@/utils/fieldLabel';
 import type { EntryRule } from '@/utils/entryRules';
@@ -55,6 +55,7 @@ interface SchemaProperty {
     'x-maxBy'?: { field: string; map: Record<string, number> };
     'x-readOnly'?: boolean;
     'x-showWhen'?: string;
+    'x-requires'?: string;
     'x-disabledWhen'?: string;
     'x-disabledReason'?: string;
     'x-unit'?: string;
@@ -92,6 +93,8 @@ export interface FormField {
     readOnly?: boolean;
     items?: { type?: string; properties?: Record<string, unknown> };
     showWhen?: string;
+    /** `x-requires`, in `x-showWhen`'s form: must match too (new UIs only; older ones ignore it). */
+    requires?: string;
     /** `x-disabledWhen`, in `x-showWhen`'s form: the control is greyed, its stored value kept. */
     disabledWhen?: string;
     /** `x-disabledReason`: plain text shown while disabled (ADR-0022, at most 120 characters). */
@@ -171,6 +174,7 @@ export function useModuleSettingsForm(opts: ModuleSettingsFormOptions) {
             maxBy: prop['x-maxBy'],
             readOnly: !!prop['x-readOnly'],
             showWhen: prop['x-showWhen'],
+            requires: prop['x-requires'],
             disabledWhen: prop['x-disabledWhen'],
             disabledReason: prop['x-disabledReason'],
             unit: prop['x-unit'],
@@ -226,9 +230,10 @@ export function useModuleSettingsForm(opts: ModuleSettingsFormOptions) {
         return clampDependents(next, changed);
     }
 
-    /** Visibility rule for `x-showWhen`, resolved against the live settings. */
+    /** `x-showWhen` and `x-requires` on the live settings, an `auto` read through `x-autoBy`. */
     function isFieldVisible(field: FormField): boolean {
-        return matchShowWhen(field.showWhen, (key) => localSettings.value[key]);
+        const resolve = withAutoBy((key) => localSettings.value[key], schemaProps.value);
+        return matchShowWhen(field.showWhen, resolve) && matchShowWhen(field.requires, resolve);
     }
 
     /** Disabled rule for `x-disabledWhen`, resolved against the live settings. */

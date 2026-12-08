@@ -85,6 +85,7 @@ export {
     QVBR_QUALITY_DEFAULT,
     readQvbrQuality,
     effectiveRateControl,
+    isQualityMode,
     resolveImpl,
     buildEncoderBranch,
     buildV4l2ExtraControls,
@@ -107,8 +108,28 @@ export type {
     HwScalerAvailability,
     ProbeEncodersOptions,
     VaQvbrAvailability,
+    VaIcqAvailability,
 } from './plugins/probedEncoders.js';
-export { readClampedNumber } from './plugins/configNumber.js';
+export { readClampedNumber, readEnum } from './plugins/configNumber.js';
+export {
+    QUALITY_AUTO,
+    readQualitySetting,
+    autoQuality,
+    resolveQuality,
+} from './plugins/encoderQuality.js';
+export {
+    TRELLIS_CHOICES,
+    PSY_TUNES,
+    LOOKAHEADS,
+    UNTUNED,
+    VBR_TUNING_DEFAULTS,
+    readVbrTuning,
+    appliedTuning,
+    appliedQuality,
+    encoderAsRun,
+    tuningTags,
+} from './plugins/encoderTuning.js';
+export type { VbrTuning, TrellisChoice, PsyTune, EncoderAsRun } from './plugins/encoderTuning.js';
 export { buildEncodeLeaf, buildScaleStage } from './plugins/encoderLeaf.js';
 export { parseResolution } from './plugins/videoGeometry.js';
 export { ensureWaylandEnv } from './system/waylandEnv.js';
@@ -315,6 +336,8 @@ export {
 export { PaCommandQueue } from './audio/PaCommandQueue.js';
 export { ModuleManager } from './modules/ModuleManager.js';
 export { ModuleInstance } from './modules/ModuleInstance.js';
+/** What a module start does to its config (ajv defaults + bounds): plugin tests replay it. */
+export { checkStartSettings } from './modules/startSettings.js';
 export { MediaRouter } from './routing/MediaRouter.js';
 export { ManagerConnection } from './comms/ManagerConnection.js';
 export { LOCAL_PORT, LocalServer } from './comms/LocalServer.js';

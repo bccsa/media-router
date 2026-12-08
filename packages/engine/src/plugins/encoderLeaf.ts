@@ -32,6 +32,14 @@ import type { HwScalerAvailability } from './probedEncoders.js';
  * time-bound queue here (300 ms ≈ 15 frames × N leaves) exhausted avdec's
  * buffer pool and froze the whole transcode chain. 4 × 3 leaves = 12 refs is
  * well inside the pool.
+ *
+ * A software encoder holds its input frames too: x264 keeps max(lookahead,
+ * B-frames) + 1 mapped (61 at a tuned VBR rendition's lookahead 60), and at
+ * source size the scale stage is passthrough, so those are decoder frames.
+ * Measured 2026-12-07 (GStreamer 1.28, 1080p50, a CBR sibling on the same tee,
+ * 120 s): no stall — avdec_h264 sizes its fallback pool from the summed
+ * allocation proposals with no maximum (min 63 at lookahead 60). The cost is
+ * memory, ~3.1 MB per held 1080p frame (730 MB vs 154 MB untuned), and delay.
  */
 const DECODER_POOL_QUEUE = 'queue leaky=0 max-size-buffers=4 max-size-time=0 max-size-bytes=0';
 

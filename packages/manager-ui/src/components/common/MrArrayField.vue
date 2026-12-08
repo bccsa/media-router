@@ -4,7 +4,7 @@ import * as wire from '@media-router/shared-types/browser';
 import MrButton from './MrButton.vue';
 import MrArrayItemField, { type ItemField } from './MrArrayItemField.vue';
 import MrHelpTip from './MrHelpTip.vue';
-import { matchShowWhen } from '@/utils/showWhen';
+import { matchShowWhen, withAutoBy } from '@/utils/showWhen';
 import { fieldLabel } from '@/utils/fieldLabel';
 import { fillAutoAssigned, nextFreeValue, type AutoAssign } from '@/utils/uniqueItemValues';
 import { useUniqueItemDrafts } from '@/composables/useUniqueItemDrafts';
@@ -64,6 +64,8 @@ const items = computed<Record<string, unknown>[]>(() => {
 interface Field extends ItemField {
     default: unknown;
     showWhen?: string;
+    /** `x-requires`, in `x-showWhen`'s form: must match too (new UIs only). */
+    requires?: string;
     maxFrom?: string;
     maxBy?: { field: string; map: Record<string, number> };
     /** `x-unique`: no two items may hold the same value. */
@@ -98,6 +100,7 @@ const fields = computed<Field[]>(() => {
             advanced: !!prop['x-advanced'],
             inheritable: isInheritable(key, !!prop['x-advanced']),
             showWhen: prop['x-showWhen'] as string | undefined,
+            requires: prop['x-requires'] as string | undefined,
             unique: !!prop['x-unique'],
             reserved: prop['x-reserved'] as number[] | undefined,
             autoAssign: prop['x-autoAssign'] as AutoAssign | undefined,
@@ -116,13 +119,15 @@ function toggleAdvanced(idx: number) {
 }
 
 /**
- * `x-showWhen` evaluated against the ITEM's own value, falling back to the
- * module-global config when the controlling field is inherited on this item
- * (e.g. show `h264Profile` only when this rendition's codec — its own override
- * or the inherited global — is h264).
+ * `x-showWhen` and `x-requires` evaluated against the ITEM's own value, falling
+ * back to the module-global config when the controlling field is inherited on
+ * this item (e.g. show `h264Profile` only when this rendition's codec — its own
+ * override or the inherited global — is h264). An `auto` value reads as what
+ * `x-autoBy` resolves it to for the item's effective controlling value.
  */
 function isVisible(field: Field, item: Record<string, unknown>): boolean {
-    return matchShowWhen(field.showWhen, (key) => itemValue(item, key));
+    const resolve = withAutoBy((key) => itemValue(item, key), props.schema.properties);
+    return matchShowWhen(field.showWhen, resolve) && matchShowWhen(field.requires, resolve);
 }
 
 /** An item's value for `key`, falling back to the module-global when inherited. */

@@ -38,28 +38,31 @@ function emptyAvailability(): Record<CodecId, ImplId[]> {
     return { h264: [], h265: [], av1: [] };
 }
 
-/** Per codec: does its VA element's `rate-control` list `qvbr` here? */
+/** Per codec: does its VA element's `rate-control` list a mode (`qvbr`,
+ *  `icq`) here? */
 export type VaQvbrAvailability = Record<CodecId, boolean>;
+export type VaIcqAvailability = Record<CodecId, boolean>;
 
-function noVaQvbr(): VaQvbrAvailability {
+function noVaMode(): Record<CodecId, boolean> {
     return { h264: false, h265: false, av1: false };
 }
 
-/** Probe `qvbr` in each installed VA element's per-driver rate-control enum. */
-async function probeVaQvbr(
+/** Probe one mode in each installed VA element's per-driver rate-control enum. */
+async function probeVaMode(
     elements: Record<CodecId, Partial<Record<ImplId, string>>>,
     availability: Record<CodecId, ImplId[]>,
-): Promise<VaQvbrAvailability> {
+    mode: 'qvbr' | 'icq',
+): Promise<Record<CodecId, boolean>> {
     const codecs = Object.keys(availability) as CodecId[];
     const found = await Promise.all(
         codecs.map((c) => {
             const el = elements[c]?.va;
             return el && availability[c].includes('va')
-                ? gstElementEnumHasValue(el, 'rate-control', 'qvbr')
+                ? gstElementEnumHasValue(el, 'rate-control', mode)
                 : Promise.resolve(false);
         }),
     );
-    const out = noVaQvbr();
+    const out = noVaMode();
     codecs.forEach((c, i) => (out[c] = found[i]));
     return out;
 }
@@ -71,15 +74,19 @@ export class ProbedEncoders {
     readonly hwScalers: HwScalerAvailability;
     /** VA elements whose driver offers QVBR (`buildEncoderBranch`'s `vaQvbr`). */
     readonly vaQvbr: VaQvbrAvailability;
+    /** VA elements whose driver offers ICQ (`buildEncoderBranch`'s `vaIcq`). */
+    readonly vaIcq: VaIcqAvailability;
 
     private constructor(
         availability: Record<CodecId, ImplId[]>,
         hwScalers: HwScalerAvailability,
         vaQvbr: VaQvbrAvailability,
+        vaIcq: VaIcqAvailability,
     ) {
         this.availability = availability;
         this.hwScalers = hwScalers;
         this.vaQvbr = vaQvbr;
+        this.vaIcq = vaIcq;
     }
 
     /**
@@ -96,8 +103,11 @@ export class ProbedEncoders {
             opts.probeHwScalers ? probeGstElement('vapostproc') : Promise.resolve(false),
             opts.probeHwScalers ? probeGstElement('v4l2convert') : Promise.resolve(false),
         ]);
-        const vaQvbr = await probeVaQvbr(elements, availability);
-        return new ProbedEncoders(availability, { va, v4l2 }, vaQvbr);
+        const [vaQvbr, vaIcq] = await Promise.all([
+            probeVaMode(elements, availability, 'qvbr'),
+            probeVaMode(elements, availability, 'icq'),
+        ]);
+        return new ProbedEncoders(availability, { va, v4l2 }, vaQvbr, vaIcq);
     }
 
     /**
@@ -112,18 +122,25 @@ export class ProbedEncoders {
      * available") rather than naming an element that isn't installed.
      */
     static unprobed(): ProbedEncoders {
-        return new ProbedEncoders(emptyAvailability(), { va: false, v4l2: false }, noVaQvbr());
+        return new ProbedEncoders(
+            emptyAvailability(),
+            { va: false, v4l2: false },
+            noVaMode(),
+            noVaMode(),
+        );
     }
 
     static forTest(
         availability: Partial<Record<CodecId, ImplId[]>>,
         hwScalers: Partial<HwScalerAvailability> = {},
         vaQvbr: Partial<VaQvbrAvailability> = {},
+        vaIcq: Partial<VaIcqAvailability> = {},
     ): ProbedEncoders {
         return new ProbedEncoders(
             { ...emptyAvailability(), ...availability },
             { va: false, v4l2: false, ...hwScalers },
-            { ...noVaQvbr(), ...vaQvbr },
+            { ...noVaMode(), ...vaQvbr },
+            { ...noVaMode(), ...vaIcq },
         );
     }
 

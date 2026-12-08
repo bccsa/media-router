@@ -3,6 +3,64 @@
 Operator-facing notes per release, newest first. What changed on the box,
 what to expect, what to do. Engineering detail is in `docs/adr/`.
 
+## Unreleased — capped-quality VBR and VBR tuning (Video Transcoder, Video Encoder)
+
+- **New Rate Control choice: capped-quality VBR (QVBR).** The bitrate you set
+  becomes the most the encoder may use; easy content (static or slow
+  pictures) can come in under it, hard content uses it all. CBR and VBR are
+  unchanged. A **Quality** setting (lower = better) applies only in this mode
+  and in VBR (quality, no cap), below.
+  - Video Transcoder: Rate Control reads CBR, VBR (average), VBR (capped
+    quality) and VBR (quality, no cap). Quality is under Advanced and can be
+    set per rendition. It defaults to **0 = Auto**: each rendition gets a
+    target worked out from its own bits per pixel (1080p50 at 4.8 Mbps → 26
+    on H.264; H.265 is 3 lower). Set 1–51 to pin it. The status line shows
+    the quality each rendition runs at (`q26`).
+  - Video Encoder: the choice is QVBR, with QVBR Quality 1–51, default 25.
+- **Where it applies.** Intel VA-API H.264/H.265 and software x264/x265/AV1
+  run it as a quality target. On VA-API the quality is a hint to the driver:
+  the ceiling always holds, how much the quality setting changes the rate
+  depends on the picture, and the driver treats the bitrate as a target as
+  much as a ceiling. On a slow 1080p50 speaker shot, Auto ran at 97 % of a
+  4.8 Mbps cap, a little sharper than CBR at the same rate. To lift the
+  ceiling, use VBR (quality, no cap), not a higher bitrate: a higher bitrate
+  pulls the rate up with it. VA-API AV1, and a VA-API driver without QVBR, run
+  VBR capped at the bitrate and show a warning saying so. Pi hardware (V4L2)
+  stays VBR, as for CBR.
+- **Video Transcoder: VBR (quality, no cap).** The encoder spends what the
+  Quality setting needs, with no ceiling; the Bitrate then only sets Auto's
+  quality. For recording and VOD paths that can take any peak, not for a
+  fixed-rate link. What it costs depends on the picture: at a 1080p50 rung of
+  4.8 Mbps, Auto (26) took 6.4 Mbps on a slow speaker shot and 11.3 Mbps
+  (15 Mbps in its busiest second) on a dark, moving choir shot. Set Quality
+  yourself; 28 is a good start (4.2 and 8.8 Mbps there). On Intel VA-API,
+  Quality 23 to 26 encode the same in this mode: step to 27 or more to save
+  bits. Auto overspends the small rungs here (360p and below ran at about
+  1.8× their bitrate on the speaker shot), so keep 480p and below on capped
+  quality, or set them to 28–30. AV1 keeps the cap
+  (runs as capped quality), as do a VA-API driver without its uncapped mode
+  and Pi hardware; the status then warns. In software H.264 the smaller
+  rungs signal level 4.1 (as 1080p does), which any 1080p-capable player
+  decodes. The Video Encoder does not offer it.
+- **Video Transcoder: VBR tuning per rendition**, under the rendition's
+  Advanced settings, for any VBR rendition on Intel VA-API or
+  software H.264/H.265: B-frames, Reference frames, Trellis, Min QP, Max QP,
+  and in software also Lookahead and (x264) Psy tuning. Only the settings the
+  rendition's encoder supports are shown. A VBR or capped-quality rendition
+  now defaults to B-frames 2, Reference frames 3 and Trellis on: on an Intel
+  gateway they lifted the hardest frames most for no measurable GPU time and
+  about 4 ms of delay. **Existing VBR renditions pick these up on update**
+  (set B-frames to None to keep a rendition as it was); CBR renditions encode
+  exactly as before, and the other settings default to today's behaviour.
+  - B-frames and lookahead add delay (a frame each, the lookahead depth) and
+    cost GPU/CPU; a software lookahead also holds that many frames in memory
+    (about 3 MB each at 1080p). On a gateway already near its GPU limit, add
+    them one ladder at a time.
+  - Check Pi players before giving them B-frames, H.265 above all.
+  - For HLS/VOD segment alignment set Scene Cut to 0 (constant GOPs).
+  - Older manager versions show these fields on every VBR rendition whatever
+    its encoder; the engine ignores the ones that encoder can't take.
+
 ## Unreleased — house-clock timing, Phase 5 (v2.0.0.104)
 
 Draft: Phase 5 is being built. Lines are added as its parts land.
@@ -139,21 +197,6 @@ Draft: Phase 5 is being built. Lines are added as its parts land.
   warning "Egress delay unstable".
 - **A receiver that starts while a cue is up** shows the next cue, not the one
   already on screen. Update every box of a subtitle route together.
-
-## Unreleased — QVBR rate control for Video Transcoder and Video Encoder
-
-- **New Rate Control choice, QVBR (quality, bitrate = ceiling).** The bitrate
-  you set becomes the most the encoder may use; easy content (static or slow
-  pictures) comes in well under it, hard content uses it all. CBR and VBR are
-  unchanged. A new **QVBR Quality** setting (1–51, default 25, lower = better)
-  applies only in QVBR; on the Video Transcoder it is under Advanced and can be
-  overridden per rendition.
-- **Where it applies.** Intel VA-API H.264/H.265 and software x264/x265/AV1
-  run it as a quality target. On VA-API the quality is a hint to the driver:
-  the ceiling always holds, how much the quality setting changes the rate
-  depends on the picture. VA-API AV1, and a VA-API driver without QVBR, run
-  VBR capped at the bitrate and show a warning saying so. Pi hardware (V4L2)
-  stays VBR, as for CBR.
 
 ## v2.0.0.103 — house-clock timing, Phase 4
 

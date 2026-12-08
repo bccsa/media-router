@@ -166,6 +166,8 @@ export function buildPipeline(input: TranscoderPipelineInputs): TranscoderPipeli
                 cpbSeconds: e.cpbSeconds,
                 quality: e.quality,
                 vaQvbr: e.vaQvbr,
+                vaIcq: e.vaIcq,
+                tuning: e.tuning,
                 interlacedOutput: deinterlaceMode === 'off',
             },
             muxName: `mux_${i}`,
