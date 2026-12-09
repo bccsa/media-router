@@ -28,6 +28,10 @@ struct EgressConfig {
     int64_t floor_ns = 100 * EGRESS_MS;
     int64_t max_ns = 0;                       // 0: none (OQ-36, a hook)
     int64_t gap_lower_min_ns = 500 * EGRESS_MS;
+    // B-265, opt-in: once the peak lateness over this long needs a D_e at least recover_min lower,
+    // D_e falls to it in one step, content the receivers skip. 0: off, D_e lowered only at a gap.
+    int64_t recover_after_ns = 0;
+    int64_t recover_min_ns = 500 * EGRESS_MS;
 };
 
 // The clock read for a PCR written at packet `packet` of the buffer (the element ignores
@@ -39,14 +43,18 @@ class ClockReader {
 };
 
 // D_e of one program (part 4.4): started from its first timing PES, raised when the
-// lateness comes within the headroom, lowered only at a gap and by at most the gap time no
-// earlier gap covered, held at max_ns when set.
+// lateness comes within the headroom, lowered at a gap and by at most the gap time no
+// earlier gap covered, held at max_ns when set. With recover_after set (B-265), also lowered
+// in one step to what the window's peak lateness needs, a skip the receivers hear.
 class EgressDelay {
   public:
     static constexpr int64_t LATE_MAX_NS = 60000000000LL;   // S22: beyond, off house time
     static constexpr int64_t STEP_NS = 10 * EGRESS_MS;
     static constexpr int64_t EPS_CAP_NS = 50 * EGRESS_MS;
-    enum class Kind : uint8_t { start, raise, lower, max };
+    // The recover window: this many closed buckets of recover_after / 4 on `now`, the grid
+    // anchored at the window's restart, and the open one beside them.
+    static constexpr int RECOVER_BUCKETS = 4;
+    enum class Kind : uint8_t { start, raise, lower, max, recover };
     struct Change {
         Kind kind;
         int64_t from_ns, to_ns, lateness_ns, gap_ns;
@@ -56,8 +64,9 @@ class EgressDelay {
     static int64_t eps_ns(const std::optional<int64_t>& error_us);
     // A gap [end - g, end] in house ns.
     void on_gap(int64_t end_ns, int64_t g_ns);
-    // Up to two changes into `out`, their count; D_e changed when one has from != to.
-    int on_pes(int64_t lateness_ns, int64_t eps_ns, Change out[2]);
+    // Up to two changes into `out`, their count; D_e changed when one has from != to. `now_ns`:
+    // the clock reading the lateness was taken at (the recover window's time).
+    int on_pes(int64_t lateness_ns, int64_t eps_ns, int64_t now_ns, Change out[2]);
     int64_t d_e() const { return d_e_; }
     bool started() const { return started_; }
     uint64_t changes() const { return changes_; }
@@ -66,6 +75,8 @@ class EgressDelay {
   private:
     int64_t need(int64_t lam, int64_t eps) const;
     int count(Change* out, int n);
+    void restart(int64_t now_ns);
+    int recover(int64_t now_ns, int64_t lam, int64_t eps, Change out[2]);
 
     EgressConfig cfg_;
     int64_t d_e_;
@@ -75,12 +86,18 @@ class EgressDelay {
     int64_t gap_until_ = 0;                   // the end of the latest gap counted
     bool max_episode_ = false;
     uint64_t off_house_ = 0, changes_ = 0;
+    // The recover window (B-265): the peak lateness of the open bucket and of the last closed ones.
+    int64_t bucket_ns_;
+    int64_t next_rot_ = 0;                    // when the open bucket closes
+    int closed_ = 0;                          // buckets closed since the restart, up to 4
+    int64_t open_peak_ = 0;
+    std::array<int64_t, RECOVER_BUCKETS> peaks_{};   // oldest first
 };
 
 struct EgressEvent {
     enum class Kind : uint8_t {
-        d_e_start, d_e_raise, d_e_lower, d_e_max, re_epoch, pcr_pid_assigned, pmt_grew, cc_lost_in,
-        descriptor_dropped
+        d_e_start, d_e_raise, d_e_lower, d_e_max, d_e_recover, re_epoch, pcr_pid_assigned, pmt_grew,
+        cc_lost_in, descriptor_dropped
     };
     Kind kind;
     uint64_t packet = 0;                      // the input packet it came at, from the start
