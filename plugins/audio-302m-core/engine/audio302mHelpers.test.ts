@@ -384,7 +384,7 @@ describe('build302mMixBranch — the watchdog in front of the aggregator', () =>
         ).toMatch(/ hold-on-eos=true common-stall=false seed-lateness=12500000$/);
         // Through the live arm (the N:1 mixer's fan-in) and a live add's branch.
         const live = buildLiveMixInput({ sources: [SRC, SRC2], commonStall: false });
-        expect(live.inputs.map((b) => b.description.endsWith(' common-stall=false'))).toEqual([
+        expect(live.inputs.map((b) => b.description?.endsWith(' common-stall=false'))).toEqual([
             true,
             true,
         ]);
