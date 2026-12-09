@@ -14,7 +14,8 @@ replays a recording as egress_core.py's CLI does, and its output bytes and every
     false with an eNs set, buffers spanning about 400 ms (lateness on the latest reading), the
     audio and a private ES listed before the video under PCR_PID 0x1FFF, a clock error past the
     50 ms cap, one and three adaptation-only packets behind a split header, a new PMT of a
-    PCR-less programme, and a 4 ms gap.
+    PCR-less programme, a 4 ms gap, and a raise then quiet with the recover on (B-265), in
+    188-byte buffers too, and off.
 
 Then each of egress_ref_test.py's mutants replays the cases, and parity must tell it from
 mrts_cli. Fails without the built mrts_cli (make native): a gate must not pass on a skip (B-251).
@@ -185,6 +186,10 @@ def cases():
                     rt.spec()))
     out.append(Case("gen-no-pcr-new-pmt", _write("gnv.ts", _pmt_version_bump(rt.gen("--pcr-pid", "none",
                     "--duration", "5"))), rt.spec()))
+    rec = rt.spec(lateness=rt.RECOVER_LATENESS, config={"recoverAfterMs": 2000})
+    out.append(Case("gen-recover", g20, rec))
+    out.append(Case("gen-recover-c188", g20, rec, None, 188))
+    out.append(Case("gen-recover-off", g20, rt.spec(lateness=rt.RECOVER_LATENESS)))
     gm = rt.fixture("syn-gap-marker.ts")
     sd, sb = rt.small_gap(gm, ec.read_bus(os.path.join(FIX, "syn-gap-marker.bus.jsonl")))
     out.append(Case("gen-small-gap", _write("gsg.ts", sd),

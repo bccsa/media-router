@@ -35,7 +35,9 @@ bool timing_sid(uint8_t sid, int pid, int timing_pid) {
 
 // --- EgressDelay (part 4.4) -----------------------------------------------------------------
 
-EgressDelay::EgressDelay(const EgressConfig& cfg) : cfg_(cfg), d_e_(cfg.floor_ns + cfg.margin_ns) {}
+EgressDelay::EgressDelay(const EgressConfig& cfg)
+    : cfg_(cfg), d_e_(cfg.floor_ns + cfg.margin_ns),
+      bucket_ns_(std::max<int64_t>(cfg.recover_after_ns / RECOVER_BUCKETS, 1)) {}
 
 int64_t EgressDelay::eps_ns(const std::optional<int64_t>& error_us) {
     return error_us ? std::min(*error_us, EPS_CAP_NS / 1000) * 1000 : EPS_CAP_NS;
@@ -60,7 +62,45 @@ int EgressDelay::count(Change* out, int n) {
     return n;
 }
 
-int EgressDelay::on_pes(int64_t lateness_ns, int64_t eps, Change out[2]) {
+// B-265: the window starts anew, its first bucket open from `now`; the PES that restarts it (a
+// raise's, a lowering's) does not count in it.
+void EgressDelay::restart(int64_t now_ns) {
+    if (cfg_.recover_after_ns <= 0) return;
+    next_rot_ = now_ns + bucket_ns_;
+    closed_ = 0;
+    open_peak_ = 0;
+}
+
+// B-265: a timing PES that neither started, lowered nor raised D_e. Once four whole buckets have
+// closed since the restart, D_e falls in one step to what the peak lateness over them and the open
+// bucket needs, when that is at least recover_min down. A bucket with no timing PES restarts.
+int EgressDelay::recover(int64_t now_ns, int64_t lam, int64_t eps, Change out[2]) {
+    if (now_ns >= next_rot_ + bucket_ns_) {
+        restart(now_ns);
+        return 0;
+    }
+    if (now_ns >= next_rot_) {
+        for (int i = 0; i + 1 < RECOVER_BUCKETS; i++) peaks_[i] = peaks_[i + 1];
+        peaks_[RECOVER_BUCKETS - 1] = open_peak_;
+        next_rot_ += bucket_ns_;
+        closed_ = std::min(closed_ + 1, RECOVER_BUCKETS);
+        open_peak_ = lam;
+    } else {
+        open_peak_ = std::max(open_peak_, lam);   // in the open bucket, a reading behind it too
+    }
+    if (closed_ < RECOVER_BUCKETS) return 0;
+    int64_t peak = open_peak_;
+    for (int64_t v : peaks_) peak = std::max(peak, v);
+    const int64_t target = std::max(cfg_.floor_ns, need(peak, eps));
+    if (d_e_ - target < cfg_.recover_min_ns) return 0;
+    out[0] = {Kind::recover, d_e_, target, peak, 0};
+    d_e_ = target;
+    max_episode_ = false;
+    restart(now_ns);
+    return count(out, 1);
+}
+
+int EgressDelay::on_pes(int64_t lateness_ns, int64_t eps, int64_t now_ns, Change out[2]) {
     if (lateness_ns > LATE_MAX_NS) {
         off_house_++;
         return 0;
@@ -71,6 +111,7 @@ int EgressDelay::on_pes(int64_t lateness_ns, int64_t eps, Change out[2]) {
     if (!started_) {
         started_ = true;
         gap_ns_ = 0;
+        restart(now_ns);
         int64_t v = std::max(cfg_.floor_ns, nd);
         int n = 1;
         if (cfg_.max_ns > 0 && v > cfg_.max_ns) {
@@ -91,11 +132,13 @@ int EgressDelay::on_pes(int64_t lateness_ns, int64_t eps, Change out[2]) {
         if (low < d_e_) {  // a gap under one step moves nothing: no event
             d_e_ = low;
             max_episode_ = false;
+            restart(now_ns);
             out[0] = {Kind::lower, old, d_e_, lam, g};
             return count(out, 1);
         }
     }
     if (lam > d_e_ - cfg_.headroom_ns) {
+        restart(now_ns);
         int64_t v = nd;
         if (cfg_.max_ns > 0 && v > cfg_.max_ns) {
             v = cfg_.max_ns;
@@ -116,7 +159,7 @@ int EgressDelay::on_pes(int64_t lateness_ns, int64_t eps, Change out[2]) {
         out[0] = {Kind::raise, old, v, lam, 0};
         return count(out, 1);
     }
-    return 0;
+    return cfg_.recover_after_ns > 0 ? recover(now_ns, lam, eps, out) : 0;
 }
 
 const char* egress_event_name(EgressEvent::Kind k) {
@@ -125,6 +168,7 @@ const char* egress_event_name(EgressEvent::Kind k) {
         case EgressEvent::Kind::d_e_raise: return "d-e-raise";
         case EgressEvent::Kind::d_e_lower: return "d-e-lower";
         case EgressEvent::Kind::d_e_max: return "d-e-max";
+        case EgressEvent::Kind::d_e_recover: return "d-e-recover";
         case EgressEvent::Kind::re_epoch: return "re-epoch";
         case EgressEvent::Kind::pcr_pid_assigned: return "pcr-pid-assigned";
         case EgressEvent::Kind::pmt_grew: return "pmt-grew";
@@ -795,11 +839,12 @@ void EgressCore::lateness(size_t i, Prog& p, int64_t lam) {
         w.lateness_n++;
     }
     EgressDelay::Change ch[2];
-    const int n = p.delay.on_pes(lam, EgressDelay::eps_ns(clock_.error_us), ch);
+    const int n = p.delay.on_pes(lam, EgressDelay::eps_ns(clock_.error_us), t_, ch);
     bool moved = false;
     for (int k = 0; k < n; k++) {
         static const EgressEvent::Kind kinds[] = {EgressEvent::Kind::d_e_start, EgressEvent::Kind::d_e_raise,
-                                                  EgressEvent::Kind::d_e_lower, EgressEvent::Kind::d_e_max};
+                                                  EgressEvent::Kind::d_e_lower, EgressEvent::Kind::d_e_max,
+                                                  EgressEvent::Kind::d_e_recover};
         EgressEvent e{kinds[(int)ch[k].kind]};
         e.program = p.number;
         e.from_ns = ch[k].from_ns;

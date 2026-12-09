@@ -153,6 +153,10 @@ class EgressConfig:
     floor_ns: int = 100 * MS
     max_ns: int = 0                               # 0: none (OQ-36, a hook)
     gap_lower_min_ns: int = 500 * MS
+    # B-265, opt-in: once the peak lateness over this long needs a D_e at least recover_min lower,
+    # D_e falls to it in one step, content the receivers skip. 0: off, D_e lowered only at a gap.
+    recover_after_ns: int = 0
+    recover_min_ns: int = 500 * MS
 
 
 @dataclass(frozen=True)
@@ -205,10 +209,13 @@ class PcrScheduler:
 
 class EgressDelay:
     """D_e of one program: started from its first timing PES, raised when the lateness comes within
-    the headroom, lowered only at a gap and by at most the gap, held at max_ns when set."""
+    the headroom, lowered at a gap and by at most the gap, held at max_ns when set. With
+    recover_after set (B-265), also lowered in one step to what the window's peak lateness needs,
+    a skip the receivers hear."""
     LATE_MAX_NS = 60 * SEC                        # S22: beyond this a PES is off house time
     STEP_NS = 10 * MS
     EPS_CAP_NS = 50 * MS
+    RECOVER_BUCKETS = 4                           # closed ones of recover_after / 4, the open apart
 
     def __init__(self, cfg):
         self.cfg = cfg
@@ -219,6 +226,14 @@ class EgressDelay:
         self.max_episode = False
         self.off_house = 0
         self.changes = 0
+        # The recover window (B-265): when the open bucket closes on `now` (the grid anchored at
+        # the restart), how many have closed since the restart (up to 4), and the peak lateness of
+        # the open one and of the last closed ones, oldest first.
+        self.bucket_ns = max(cfg.recover_after_ns // self.RECOVER_BUCKETS, 1)
+        self.next_rot = 0
+        self.closed = 0
+        self.open_peak = 0
+        self.peaks = [0] * self.RECOVER_BUCKETS
 
     @classmethod
     def eps_ns(cls, error_us):
@@ -239,8 +254,44 @@ class EgressDelay:
         self.gap_ns += max(0, end_ns - start)
         self.gap_until = end_ns if self.gap_until is None else max(self.gap_until, end_ns)
 
-    def on_pes(self, lateness_ns, eps_ns):
-        """[(kind, from, to, lateness, gap)]; D_e changed when any has from != to."""
+    def _restart(self, now_ns):
+        """B-265: the window starts anew, its first bucket open from `now`; the PES that restarts it
+        (a raise's, a lowering's) does not count in it."""
+        if self.cfg.recover_after_ns <= 0:
+            return
+        self.next_rot = now_ns + self.bucket_ns
+        self.closed = 0
+        self.open_peak = 0
+
+    def _recover(self, now_ns, lam, eps_ns):
+        """B-265: a timing PES that neither started, lowered nor raised D_e. Once four whole buckets
+        have closed since the restart, D_e falls in one step to what the peak lateness over them and
+        the open bucket needs, when that is at least recover_min down. A bucket with no timing PES
+        restarts."""
+        if now_ns >= self.next_rot + self.bucket_ns:
+            self._restart(now_ns)
+            return []
+        if now_ns >= self.next_rot:
+            self.peaks = self.peaks[1:] + [self.open_peak]
+            self.next_rot += self.bucket_ns
+            self.closed = min(self.closed + 1, self.RECOVER_BUCKETS)
+            self.open_peak = lam
+        else:                                     # in the open bucket, a reading behind it too
+            self.open_peak = max(self.open_peak, lam)
+        if self.closed < self.RECOVER_BUCKETS:
+            return []
+        peak = max([self.open_peak] + self.peaks)
+        target = max(self.cfg.floor_ns, self._need(peak, eps_ns))
+        if self.d_e - target < self.cfg.recover_min_ns:
+            return []
+        old, self.d_e = self.d_e, target
+        self.max_episode = False
+        self._restart(now_ns)
+        return self._count([("d-e-recover", old, target, peak, 0)])
+
+    def on_pes(self, lateness_ns, eps_ns, now_ns):
+        """[(kind, from, to, lateness, gap)]; D_e changed when any has from != to. `now_ns`: the
+        clock reading the lateness was taken at (the recover window's time)."""
         if lateness_ns > self.LATE_MAX_NS:
             self.off_house += 1
             return []
@@ -251,6 +302,7 @@ class EgressDelay:
         if not self.started:
             self.started = True
             self.gap_ns = 0
+            self._restart(now_ns)
             new = max(cfg.floor_ns, need)
             evs = []
             if cfg.max_ns > 0 and new > cfg.max_ns:
@@ -267,8 +319,10 @@ class EgressDelay:
             if low < self.d_e:                    # a gap under one step moves nothing: no event
                 self.d_e = low
                 self.max_episode = False
+                self._restart(now_ns)
                 return self._count([("d-e-lower", old, low, lam, g)])
         if lam > self.d_e - cfg.headroom_ns:
+            self._restart(now_ns)
             new = need
             if cfg.max_ns > 0 and new > cfg.max_ns:
                 new = cfg.max_ns
@@ -281,7 +335,7 @@ class EgressDelay:
                                    + ([("d-e-max", new, new, lam, 0)] if first else []))
             self.d_e = new
             return self._count([("d-e-raise", old, new, lam, 0)])
-        return []
+        return self._recover(now_ns, lam, eps_ns) if cfg.recover_after_ns > 0 else []
 
     def _count(self, evs):
         self.changes += sum(1 for e in evs if e[1] != e[2])
@@ -836,7 +890,7 @@ class EgressCore:
         if lam <= EgressDelay.LATE_MAX_NS:
             prog.st["latenessNs"] = lam
             prog.st["latenessMaxNs"] = max(prog.st["latenessMaxNs"], lam)
-        evs = prog.delay.on_pes(lam, EgressDelay.eps_ns(self._clock.error_us))
+        evs = prog.delay.on_pes(lam, EgressDelay.eps_ns(self._clock.error_us), self._t)
         for kind, a, b, la, g in evs:
             kw = {"program": prog.number, "fromNs": a, "toNs": b, "latenessNs": la}
             if kind == "d-e-lower":
@@ -979,7 +1033,8 @@ def config_from_json(j):
     c = EgressConfig()
     for k, a in (("pcrIntervalMs", "pcr_interval_ns"), ("marginMs", "margin_ns"),
                  ("headroomMs", "headroom_ns"), ("floorMs", "floor_ns"), ("maxMs", "max_ns"),
-                 ("gapLowerMinMs", "gap_lower_min_ns")):
+                 ("gapLowerMinMs", "gap_lower_min_ns"), ("recoverAfterMs", "recover_after_ns"),
+                 ("recoverMinMs", "recover_min_ns")):
         if k in j:
             setattr(c, a, int(j[k]) * MS)
     return c

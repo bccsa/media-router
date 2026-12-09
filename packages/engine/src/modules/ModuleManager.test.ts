@@ -11,7 +11,7 @@ import {
     ModuleWriteCheck,
     parseManifestTiming,
     setLogTap,
-    withIngestTimingSettings,
+    withTimingSettings,
     type ModuleRuntimeState,
     type PluginManifest,
 } from '@media-router/shared-types';
@@ -133,8 +133,7 @@ function manifestOf(pluginId: string): PluginManifest {
     const pkg = JSON.parse(readFileSync(join(pluginsDir, pluginId, 'package.json'), 'utf8'));
     const manifest = pkg.mediaRouter as PluginManifest;
     const timing = parseManifestTiming(pkg.mediaRouter.timing);
-    if (timing?.role !== 'ingest') return manifest;
-    return { ...manifest, configSchema: withIngestTimingSettings(manifest.configSchema, timing) };
+    return { ...manifest, configSchema: withTimingSettings(manifest.configSchema, timing) };
 }
 
 /** A plugin that records the settings it starts with and its live updates. */

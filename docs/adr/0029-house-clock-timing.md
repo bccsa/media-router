@@ -11,7 +11,8 @@ implementation plan's open-question register), one section per phase, and
 it marks what each phase supersedes in the older ADRs. Phase 0, the shared
 TS module (S0), Phase 1, Phase 2, Phase 3 and Phase 4 are below; Phase 5
 appends to this file when it lands
-(`docs/house-clock-timing-implementation-plan.md`).
+(`docs/house-clock-timing-implementation-plan.md`). An amendment at the end
+(2026-12-09, B-265) already changes Phase 5's egress delay D_e.
 
 Every phase is a cut-over (§13.1): the mechanism a phase replaces is deleted
 in the same release, with no engine flag, no legacy arm and no in-app
@@ -4451,3 +4452,61 @@ ignored (OQ-29, OQ-33), held absent by `removedTimingSettings.test.ts`.
   straight into a mixer never finishing `bus_input_remove` (B-170, rigs only:
   the modules' branches end in `mralignwatch`); MR-041 on modules other than
   outputs.
+
+## Amendment (2026-12-09, B-265): a network egress may recover its D_e, opt-in per egress
+
+Issue #894. Phase 5's section is not written yet; this amends the egress
+writer's D_e controller as the plan's chapter 9 part 4.4 gives it, and the
+design's §7 rule "D_e comes back down only at a gap", which the design
+amends the same day (§13.1, last row).
+
+**What was wrong.** A raise is taken whenever the lateness nears D_e, and a
+lowering only at a gap, by at most the gap. A continuous feed never gaps, so
+one transient stall left D_e raised for good. In the field a language
+master's talkback outputs held D_e at 3.0–4.0 s with their lateness at −70
+to −200 ms, and translation stations held talkback about 3.7 s.
+
+**The choice.** A recover, off by default; "no catch-up, lossless only"
+stays the default. It is the design's §15 Skip, started by the operator's
+setting, made per egress. No lossless form exists: the backlog is real.
+
+- **Element** (`mrtsegress`, `EgressConfig`): `d-e-recover-after-ms` R
+  (0–600,000, default 0 = off, today's output byte for byte) and
+  `d-e-recover-min-ms` (100–60,000, default 500), both applied at start.
+  Fixture and CLI keys `recoverAfterMs`, `recoverMinMs`.
+- **Window:** the peak lateness, clamped at 0, in four buckets of R/4
+  anchored at the window's restart, plus the open bucket, a fixed array as
+  `PaceGroup` keeps (`on_pes` gains `now_ns`). A high reading therefore
+  holds the step off for R to 1.25 R.
+  It resets at start, at any D_e change, at a PES that takes the raise or
+  max branch, and at a bucket with no timing PES.
+- **Step:** at a timing PES, once four whole buckets have closed,
+  `target = max(floor, need(peak, ε))`; if D_e − target ≥ the minimum,
+  D_e = target in one step, the max episode cleared, the window reset. One
+  step, not a slope: the receivers' loss is the step either way, and N
+  steps would make N cuts and N alarms.
+- **Order in `on_pes`:** start, gap lower, raise, recover. A gap still
+  lowers first, losslessly.
+- **Event:** a new kind `d-e-recover` (from, to, lateness = the window's
+  peak, gap 0), never a `d-e-lower` with gap 0, which would hide that it
+  costs receivers content. The reporter counts it as a D_e change toward
+  "Egress delay unstable" (> 3 in 10 min) and clears held at max.
+- **Module setting:** `egressDelayRecoverS` on srt-output, rist-output and
+  mpegts-ip-output, injected by the engine: 0 = off (the default),
+  otherwise 10–600 s. `buildEgressWriter` adds the property only above 0,
+  so the pipeline string is unchanged at 0.
+
+**Wire and receivers.** Nothing new is sent: the PMT carries the new `d_e`
+one version on, then a flagged PCR-only packet, a forward PCR jump of the
+step X; PTS do not move. A restamp ingest opens a new epoch, maps the PES X
+earlier and drops them as overlap until they pass its last stamp: X of
+content as one jump cut, one `overlap` event, no silence, no gap marker, no
+re-anchor, and the aligner's hold shrinks by X. A trust ingest loses nothing
+and counts one re-lock (the PMT precedes the PCR, so the transit check
+reads the new D_e). An STC-slaved third-party decoder may drop up to X.
+Each step counts toward the receiver's re-lock alarm (> 3).
+
+**The 4 s lead bound.** A restamp ingest degrades with "lead out of range"
+when a PID's lead against arrival stays above `lead_max_ns` (4 s) for 5 s,
+and that lead is about the sender's D_e. A D_e of 3–4 s straddles the
+bound, which is why some stations accepted the held lead and one degraded.

@@ -3433,7 +3433,7 @@ eos, out = _burnin([(0, 100, 100), (105, 250, 100)], 10000, hold=True,
                    props={"silence-floor": 230 * MS})
 late = _pes_late(r, 1, 2000, 9000)
 delay = ec.EgressDelay(ec.EgressConfig())
-raises = [e for _c, lam in late for e in delay.on_pes(lam, ec.EgressDelay.eps_ns(1200))
+raises = [e for c, lam in late for e in delay.on_pes(lam, ec.EgressDelay.eps_ns(1200), int(c * MS))
           if e[0] == "d-e-raise"]
 # The chain is 640 ms deep: the video's hole at 4.0 s meets the 302M input's content near 3.3 s.
 before = max((lam for c, lam in late if c < 3000), default=None)

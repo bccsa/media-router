@@ -564,30 +564,176 @@ void test_d_e() {
 void test_delay_unit() {
     EgressDelay d;
     EgressDelay::Change ch[2];
-    d.on_pes(0, 0, ch);
+    d.on_pes(0, 0, 0, ch);
     CHECK("delay: floor + margin before, max(floor, need) at the first PES", d.started() && d.d_e() == 150 * MS);
-    d.on_pes(2900 * MS, 0, ch);
+    d.on_pes(2900 * MS, 0, 0, ch);
     const int64_t big = d.d_e();
     d.on_gap(10 * SEC, 2 * SEC);
     d.on_gap(10 * SEC, 1900 * MS);               // the same hole on another PID: no more
-    const int n = d.on_pes(0, 0, ch);
+    const int n = d.on_pes(0, 0, 0, ch);
     CHECK("delay: a 2 s gap lowers by at most 2 s, its twin on another PID counted once",
           big == 3050 * MS && n == 1 && ch[0].kind == EgressDelay::Kind::lower && d.d_e() == big - 2 * SEC &&
               ch[0].gap_ns == 2 * SEC);
     EgressDelay s;
-    s.on_pes(1000 * MS, 0, ch);
+    s.on_pes(1000 * MS, 0, 0, ch);
     s.on_gap(20 * SEC, 4 * MS);                  // under one 10 ms step
     CHECK("delay: a gap under one step moves nothing and reports no d-e-lower",
-          s.d_e() == 1150 * MS && s.on_pes(0, 0, ch) == 0 && s.d_e() == 1150 * MS);
+          s.d_e() == 1150 * MS && s.on_pes(0, 0, 0, ch) == 0 && s.d_e() == 1150 * MS);
     EgressDelay e;
-    e.on_pes(-500 * MS, 0, ch);
+    e.on_pes(-500 * MS, 0, 0, ch);
     CHECK("S22: a lateness below 0 counts as 0", e.d_e() == 150 * MS && ch[0].lateness_ns == 0);
     CHECK("S22: past 60 s: counted off house, ignored",
-          e.on_pes(61 * SEC, 0, ch) == 0 && e.off_house() == 1 && e.d_e() == 150 * MS);
-    CHECK("S22: exactly 60 s still drives D_e", e.on_pes(60 * SEC, 0, ch) == 1 && e.d_e() == ceil10(60 * SEC + 150 * MS));
+          e.on_pes(61 * SEC, 0, 0, ch) == 0 && e.off_house() == 1 && e.d_e() == 150 * MS);
+    CHECK("S22: exactly 60 s still drives D_e",
+          e.on_pes(60 * SEC, 0, 0, ch) == 1 && e.d_e() == ceil10(60 * SEC + 150 * MS));
     CHECK("delay: |eps| = error capped at 50 ms, unknown 50 ms",
           EgressDelay::eps_ns(1200) == 1200000 && EgressDelay::eps_ns(90000) == 50 * MS &&
               EgressDelay::eps_ns(std::nullopt) == 50 * MS);
+}
+
+// --- B-265: the opt-in recover (py/egress_ref_test.py case_recover's twin) ------------------------
+
+struct Fed {
+    int64_t t_ms;
+    EgressDelay::Change c;
+};
+
+// (t ms, lateness ms) points through on_pes at now = t, eps 0.
+std::vector<Fed> feed(EgressDelay& d, const std::vector<std::pair<int64_t, int64_t>>& pts) {
+    std::vector<Fed> out;
+    EgressDelay::Change ch[2];
+    for (const auto& [t, lam] : pts) {
+        const int n = d.on_pes(lam * MS, 0, t * MS, ch);
+        for (int k = 0; k < n; k++) out.push_back({t, ch[k]});
+    }
+    return out;
+}
+
+// A start at 0, a raise to need(3.5 s) at 1000 ms, then lam(t) every 20 ms to until_ms.
+std::vector<std::pair<int64_t, int64_t>> after_raise(std::function<int64_t(int64_t)> lam, int64_t until_ms) {
+    std::vector<std::pair<int64_t, int64_t>> p = {{0, 0}, {1000, 3500}};
+    for (int64_t t = 1020; t < until_ms; t += 20) p.emplace_back(t, lam(t));
+    return p;
+}
+
+std::function<int64_t(int64_t)> flat(int64_t ms) {
+    return [ms](int64_t) { return ms; };
+}
+
+std::vector<Fed> recovers(const std::vector<Fed>& f) {
+    std::vector<Fed> r;
+    for (const Fed& x : f)
+        if (x.c.kind == EgressDelay::Kind::recover) r.push_back(x);
+    return r;
+}
+
+bool one_recover(const std::vector<Fed>& f, int64_t t_ms, int64_t from_ms, int64_t to_ms, int64_t peak_ms) {
+    const auto r = recovers(f);
+    return r.size() == 1 && r[0].t_ms == t_ms && r[0].c.from_ns == from_ms * MS && r[0].c.to_ns == to_ms * MS &&
+           r[0].c.lateness_ns == peak_ms * MS && r[0].c.gap_ns == 0;
+}
+
+EgressConfig recover_cfg(int64_t after_ms) {
+    EgressConfig c;
+    c.recover_after_ns = after_ms * MS;
+    return c;
+}
+
+void test_recover() {
+    const EgressConfig dflt;
+    EgressDelay off;
+    const auto f0 = feed(off, after_raise(flat(100), 200000));
+    CHECK("recover: off by default (recover_after 0, recover_min 500 ms): a raised D_e with low lateness never moves",
+          dflt.recover_after_ns == 0 && dflt.recover_min_ns == 500 * MS && f0.size() == 2 &&
+              f0[1].c.kind == EgressDelay::Kind::raise && off.d_e() == 3650 * MS);
+    EgressDelay on(recover_cfg(2000));
+    const auto f1 = feed(on, after_raise(flat(100), 10000));
+    CHECK("recover: on (2 s), one recover 3650 -> need(100) = 250 ms after four whole 500 ms buckets (t 3000), "
+          "not before",
+          one_recover(f1, 3000, 3650, 250, 100) && f1.size() == 3 && on.d_e() == 250 * MS && on.changes() == 3);
+    EgressDelay st(recover_cfg(60000));
+    const auto stair = [](int64_t t) { return std::max<int64_t>(0, 3500 - 500 * ((t - 1000) / 1250)); };
+    const auto f2 = feed(st, after_raise(stair, 300000));
+    CHECK("recover: a lateness staircase 3.5 -> 0 s within 10 s still gives one step, to need(0) (t 76 s)",
+          one_recover(f2, 76000, 3650, 150, 0) && f2.size() == 3);
+    EgressDelay sm(recover_cfg(2000)), ed(recover_cfg(2000));
+    const auto f3 = feed(sm, after_raise(flat(3050), 20000));
+    const auto f4 = feed(ed, after_raise(flat(3000), 20000));
+    CHECK("recover: an excess under recover_min (450 ms) moves nothing; one of 500 ms steps",
+          recovers(f3).empty() && recovers(f4).size() == 1 && recovers(f4)[0].c.to_ns == 3150 * MS);
+    EgressDelay sp(recover_cfg(2000));
+    const auto f5 = feed(sp, after_raise([](int64_t t) -> int64_t { return t == 2600 ? 3300 : t == 4200 ? 800 : 100; },
+                                         10000));
+    const auto r5 = recovers(f5);
+    CHECK("recover: a spike in the window defers the step until it ages out (t 5000); the target is the peak (800 -> "
+          "950); the rest a whole window later (t 7000)",
+          r5.size() == 2 && one_recover({r5[0]}, 5000, 3650, 950, 800) && one_recover({r5[1]}, 7000, 950, 250, 100));
+    EgressDelay rr(recover_cfg(2000)), gl(recover_cfg(2000));
+    const auto f6 = feed(rr, after_raise([](int64_t t) -> int64_t { return t == 2700 ? 3700 : 100; }, 10000));
+    auto pts = after_raise(flat(100), 10000);
+    const auto cut = std::find(pts.begin(), pts.end(), std::pair<int64_t, int64_t>(2020, 100));
+    auto f7 = feed(gl, {pts.begin(), cut});
+    gl.on_gap(2000 * MS, 600 * MS);
+    const auto f7b = feed(gl, {cut, pts.end()});
+    f7.insert(f7.end(), f7b.begin(), f7b.end());
+    bool lower = false;
+    for (const Fed& x : f7)
+        lower = lower || (x.c.kind == EgressDelay::Kind::lower && x.t_ms == 2020 && x.c.from_ns == 3650 * MS &&
+                          x.c.to_ns == 3050 * MS && x.c.gap_ns == 600 * MS);
+    CHECK("recover: a raise restarts the window (step at 4700); so does a gap's lowering (4020), whose d-e-lower keeps "
+          "its gap",
+          recovers(f6).size() == 1 && recovers(f6)[0].t_ms == 4700 && lower && one_recover(f7, 4020, 3050, 250, 100));
+    EgressConfig cf = recover_cfg(2000), cx = recover_cfg(2000);
+    cf.floor_ns = 400 * MS;
+    cx.max_ns = 2000 * MS;
+    EgressDelay fl(cf), mx(cx);
+    const auto f8 = feed(fl, after_raise(flat(0), 10000));
+    const auto f9 = feed(mx, after_raise([](int64_t t) -> int64_t { return t == 4000 ? 3500 : 100; }, 5000));
+    using K = EgressDelay::Kind;
+    const std::vector<std::pair<int64_t, K>> want = {{0, K::start},   {1000, K::raise}, {1000, K::max},
+                                                     {3000, K::recover}, {4000, K::raise}, {4000, K::max}};
+    std::vector<std::pair<int64_t, K>> got;
+    for (const Fed& x : f9) got.emplace_back(x.t_ms, x.c.kind);
+    CHECK("recover: never below the floor (to 400 ms, need 150); from held at max, the next raise past max reports "
+          "d-e-max again",
+          one_recover(f8, 3000, 3650, 400, 0) && got == want && mx.d_e() == 2000 * MS);
+    EgressDelay ho(recover_cfg(2000));
+    auto hole = after_raise(flat(100), 10000);
+    const auto in_hole = [](const auto& p) { return p.first >= 2000 && p.first < 2600; };
+    hole.erase(std::remove_if(hole.begin(), hole.end(), in_hole), hole.end());
+    const auto f10 = feed(ho, hole);
+    CHECK("recover: a bucket with no timing PES restarts the window (step at 4600)",
+          recovers(f10).size() == 1 && recovers(f10)[0].t_ms == 4600);
+
+    // The core: a raise, then quiet; each recover a PMT one version on, then a flagged PCR.
+    const Bytes in = ts_gen::egress(20 * SEC, false, false);
+    const auto lat = ramp({{0, 100}, {3000, 100}, {3020, 1500}, {3040, 100}});
+    const Run r = replay(in, lat, 1316, clock_e(), recover_cfg(2000));
+    std::vector<EgressEvent> rec;
+    int moved = 0;
+    for (const EgressEvent& e : r.ev) {
+        if (e.kind == EgressEvent::Kind::d_e_recover) rec.push_back(e);
+        moved += (e.kind == EgressEvent::Kind::d_e_start || e.kind == EgressEvent::Kind::d_e_raise ||
+                  e.kind == EgressEvent::Kind::d_e_lower || e.kind == EgressEvent::Kind::d_e_recover) &&
+                 e.from_ns != e.to_ns;
+    }
+    CHECK("recover: in the core, one d-e-recover after the raise, to ceil10(its peak + margin + |eps|), under 400 ms",
+          rec.size() == 1 && rec[0].to_ns == ceil10(rec[0].lateness_ns + 150 * MS + 1200 * 1000) &&
+              rec[0].to_ns < 400 * MS && rec[0].from_ns > 400 * MS && rec[0].gap_ns == 0 &&
+              r.st[0].d_e_ns == rec[0].to_ns && r.st[0].d_e_changes == (uint64_t)moved);
+    const Walk w(r.out);
+    int flagged = 0;
+    bool order = true;
+    for (size_t k = 0; k < w.recs.size(); k++) {
+        if (w.recs[k].kind != Rec::pcr || !w.recs[k].disc) continue;
+        flagged++;
+        order = order && k >= 1 && w.recs[k - 1].kind == Rec::pmt && w.recs[k - 1].idx + 1 == w.recs[k].idx;
+    }
+    CHECK("recover: each D_e move (the recover's too) a PMT, then a flagged PCR; DTS - PCR >= headroom",
+          order && flagged == moved && dts_pcr_min(r.out, 0x100) >= 20 * MS);
+    const Run r0 = replay(in, lat), r1 = replay(in, lat, 1316, clock_e(), recover_cfg(0));
+    CHECK("recover: recover_after 0 is byte for byte the default, with no d-e-recover",
+          r0.out == r1.out && count(r0.ev, EgressEvent::Kind::d_e_recover) == 0 && r0.out != r.out);
 }
 
 void test_gap_marker() {
@@ -938,6 +1084,7 @@ int main() {
     test_no_pcr_pid_new_pmt();
     test_d_e();
     test_delay_unit();
+    test_recover();
     test_gap_marker();
     test_descriptor_relay();
     test_reepoch();

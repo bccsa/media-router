@@ -1,0 +1,10 @@
+{"event":"d-e-start","fromNs":250000000,"latenessNs":0,"packet":2,"program":1,"toNs":200000000}
+{"event":"d-e-raise","fromNs":200000000,"latenessNs":187407405,"packet":1166,"program":1,"toNs":390000000}
+{"event":"d-e-raise","fromNs":390000000,"latenessNs":374733796,"packet":1450,"program":1,"toNs":580000000}
+{"event":"d-e-raise","fromNs":580000000,"latenessNs":561377313,"packet":1748,"program":1,"toNs":770000000}
+{"event":"d-e-raise","fromNs":770000000,"latenessNs":757337962,"packet":2046,"program":1,"toNs":960000000}
+{"event":"d-e-raise","fromNs":960000000,"latenessNs":944285712,"packet":2344,"program":1,"toNs":1150000000}
+{"event":"d-e-recover","fromNs":1150000000,"latenessNs":0,"packet":7342,"program":1,"toNs":200000000}
+{"stats":{"dEChanges":7,"dENs":200000000,"latenessMaxNs":1033668980,"latenessNs":-67142858,"latenessOffHouse":0,"pcrInserted":153,"pcrIntervalMaxNs":43923610,"pcrPid":65,"pcrWritten":150,"pesRewritten":750,"pmtSent":82,"pmtVersion":7,"program":1}}
+{"counters":{"ccLostIn":0,"droppedBeforePmt":0,"gapMarkers":0,"gaps":0,"held":0,"reEpochs":0}}
+{"output":{"bytes":2030024,"crc32":"443d1561","sha256":"5a9720e90956bbea2515236b2437d1346db5c84d68d9765c13a74204562818e9"}}

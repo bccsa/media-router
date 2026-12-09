@@ -2,12 +2,13 @@
 """egress_core.py, the egress writer's Python reference (plan ch. 9 WI-P5-2, Phase 5 plan p5-2a,
 register B-221): WI-P5-2's acceptance on the recordings of the Phase 5 plan's part 2.7 and on
 generated audio-only and PCR-less programmes (fixture_gen --ts egress), S22's lateness cases,
-the descriptor mirror against p5-1's vectors, every tests/fixtures/egress/*.clock.json against its
-.expect.jsonl, and a mutant set, each caught.
+B-265's opt-in D_e recover, the descriptor mirror against p5-1's vectors, every
+tests/fixtures/egress/*.clock.json against its .expect.jsonl, and a mutant set, each caught.
 
 Run:  python3 egress_ref_test.py [case ...]
 """
 import atexit
+import dataclasses
 import json
 import os
 import shutil
@@ -486,17 +487,17 @@ def case_gap():
     out, lines, core = run(data, spec(lateness=((0, 1100), (2900, 1100), (2950, 200))), bus)
     low = ev(lines, "d-e-lower")
     d = ec.EgressDelay(ec.EgressConfig())
-    d.on_pes(0, 0)
-    d.on_pes(2900 * MS, 0)
+    d.on_pes(0, 0, 0)
+    d.on_pes(2900 * MS, 0, 0)
     big = d.d_e
     d.on_gap(10 * SEC, 2 * SEC)
     d.on_gap(10 * SEC, 1900 * MS)               # the same hole on another PID: no more
-    lo = d.on_pes(0, 0)
+    lo = d.on_pes(0, 0, 0)
     markers = sum(1 for i in range(0, len(out), PKT) if ec.dc.read_gap_length(out[i:i + PKT]) >= 0)
     s = ec.EgressDelay(ec.EgressConfig())
-    s.on_pes(1000 * MS, 0)
+    s.on_pes(1000 * MS, 0, 0)
     s.on_gap(20 * SEC, 4 * MS)                  # under one 10 ms step
-    small = s.on_pes(0, 0)
+    small = s.on_pes(0, 0, 0)
     sd, sb = small_gap(data, bus)
     _o, sl, _c = run(sd, spec(lateness=((0, 1100), (2900, 1100), (2950, 200))), sb)
     slow = ev(sl, "d-e-lower")
@@ -737,9 +738,9 @@ def case_lateness_cut():
     _o, l1, _c = run(data, spec(lateness=((0, 70000),)))
     st1 = stats(l1, 1)
     d = ec.EgressDelay(ec.EgressConfig())
-    edge = d.on_pes(60 * SEC, 0)
+    edge = d.on_pes(60 * SEC, 0, 0)
     d2 = ec.EgressDelay(ec.EgressConfig())
-    past = d2.on_pes(60 * SEC + 1, 0)
+    past = d2.on_pes(60 * SEC + 1, 0, 0)
     return [
         ("S22: negative lateness counts as 0", len(s0) == 1 and s0[0]["latenessNs"] == 0
          and s0[0]["toNs"] == 160 * MS),
@@ -1228,6 +1229,114 @@ def case_descriptor_dropped():
          not ev(lines2, "descriptor-dropped") and all(d is not None for _pi, d in ok) and ok),
     ]
 
+# --- B-265: the opt-in recover --------------------------------------------------------------------
+
+def _feed(d, pts):
+    """(t ms, lateness ms) points through d.on_pes at now = t, eps 0: [(t, event)]."""
+    return [(t, e) for t, lam in pts for e in d.on_pes(lam * MS, 0, t * MS)]
+
+
+def _after_raise(lam_ms, until_ms, raise_ms=1000, top_ms=3500, every_ms=20):
+    """A start at 0, a raise to need(top) at raise_ms, then lam_ms every every_ms to until_ms."""
+    return [(0, 0), (raise_ms, top_ms)] + [(t, lam_ms(t) if callable(lam_ms) else lam_ms)
+                                            for t in range(raise_ms + every_ms, until_ms, every_ms)]
+
+
+def _recovers(evs):
+    return [(t, e) for t, e in evs if e[0] == "d-e-recover"]
+
+
+def _cfg(after_ms, **kw):
+    return ec.EgressConfig(recover_after_ns=after_ms * MS, **kw)
+
+
+RECOVER_LATENESS = ((0, 100), (3000, 100), (3020, 1500), (3040, 100))
+
+
+def case_recover():
+    """B-265: D_e falls in one step once the lateness has stayed well under it for recover_after
+    (four buckets of a quarter, the grid anchored at the window's restart); off by default."""
+    res = []
+    d = ec.EgressDelay(ec.EgressConfig())
+    off = _feed(d, _after_raise(100, 200000))
+    res.append(("recover: off by default (recover_after 0, recover_min 500 ms): a raised D_e with "
+                "low lateness never moves", ec.EgressConfig().recover_after_ns == 0
+                and ec.EgressConfig().recover_min_ns == 500 * MS
+                and [e[0] for _t, e in off] == ["d-e-start", "d-e-raise"] and d.d_e == 3650 * MS))
+    d = ec.EgressDelay(_cfg(2000))
+    on = _feed(d, _after_raise(100, 10000))
+    rec = _recovers(on)
+    res.append(("recover: on (2 s), one d-e-recover 3650 -> need(100) = 250 ms, its lateness the "
+                "peak, gap 0, after four whole 500 ms buckets (t 3000) and not before",
+                rec == [(3000, ("d-e-recover", 3650 * MS, 250 * MS, 100 * MS, 0))]
+                and len(on) == 3 and d.d_e == 250 * MS and d.changes == 3))
+    d = ec.EgressDelay(_cfg(60000))
+    stair = _feed(d, _after_raise(lambda t: max(0, 3500 - 500 * ((t - 1000) // 1250)), 300000))
+    rec = _recovers(stair)
+    res.append(("recover: a lateness staircase 3.5 -> 0 s within 10 s still gives one step, to "
+                "need(0), once the staircase's bucket has left the 60 s window (t 76 s)",
+                rec == [(76000, ("d-e-recover", 3650 * MS, 150 * MS, 0, 0))] and len(stair) == 3))
+    small = _feed(ec.EgressDelay(_cfg(2000)), _after_raise(3050, 20000))
+    edge = _feed(ec.EgressDelay(_cfg(2000)), _after_raise(3000, 20000))
+    res.append(("recover: an excess under recover_min (450 ms) moves nothing; one of 500 ms steps",
+                not _recovers(small) and [e[2] for _t, e in _recovers(edge)] == [3150 * MS]))
+    spike = {2600: 3300, 4200: 800}
+    d = ec.EgressDelay(_cfg(2000))
+    sp = _feed(d, _after_raise(lambda t: spike.get(t, 100), 10000))
+    res.append(("recover: a spike in the window defers the step until it ages out (t 5000, not "
+                "3000); the target is the window's peak (800 ms -> 950), not the last lateness; the "
+                "rest a whole window later (t 7000)",
+                _recovers(sp) == [(5000, ("d-e-recover", 3650 * MS, 950 * MS, 800 * MS, 0)),
+                                  (7000, ("d-e-recover", 950 * MS, 250 * MS, 100 * MS, 0))]))
+    d = ec.EgressDelay(_cfg(2000))
+    rr = _feed(d, _after_raise(lambda t: 3700 if t == 2700 else 100, 10000))
+    d = ec.EgressDelay(_cfg(2000))
+    pts = _after_raise(100, 10000)
+    k = pts.index((2020, 100))
+    gl = _feed(d, pts[:k])
+    d.on_gap(2000 * MS, 600 * MS)
+    gl += _feed(d, pts[k:])
+    low = [e for _t, e in gl if e[0] == "d-e-lower"]
+    res.append(("recover: a raise restarts the window (step at 4700, not 3000); so does a gap's "
+                "lowering (4020), whose d-e-lower keeps its gap",
+                [t for t, _e in _recovers(rr)] == [4700]
+                and low == [("d-e-lower", 3650 * MS, 3050 * MS, 100 * MS, 600 * MS)]
+                and _recovers(gl) == [(4020, ("d-e-recover", 3050 * MS, 250 * MS, 100 * MS, 0))]))
+    d = ec.EgressDelay(_cfg(2000, floor_ns=400 * MS))
+    fl = _feed(d, _after_raise(0, 10000))
+    d = ec.EgressDelay(_cfg(2000, max_ns=2000 * MS))
+    mx = _feed(d, _after_raise(lambda t: 3500 if t == 4000 else 100, 5000))
+    res.append(("recover: never below the floor (to 400 ms, need 150); from held at max a recover "
+                "clears the episode, and the next raise past max reports d-e-max again",
+                [e[2] for _t, e in _recovers(fl)] == [400 * MS] and d.d_e == 2000 * MS
+                and [(t, e[0]) for t, e in mx] == [(0, "d-e-start"), (1000, "d-e-raise"),
+                                                   (1000, "d-e-max"), (3000, "d-e-recover"),
+                                                   (4000, "d-e-raise"), (4000, "d-e-max")]))
+    d = ec.EgressDelay(_cfg(2000))
+    hole = [(t, lam) for t, lam in _after_raise(100, 10000) if not 2000 <= t < 2600]
+    res.append(("recover: a bucket with no timing PES restarts the window (step at 4600, not 3000)",
+                [t for t, _e in _recovers(_feed(d, hole))] == [4600]))
+    data = gen("--duration", "20")
+    out, lines, _c = run(data, spec(lateness=RECOVER_LATENESS, config={"recoverAfterMs": 2000}))
+    rl = ev(lines, "d-e-recover")
+    moves = [e for e in lines if e.get("event", "").startswith("d-e-") and e["fromNs"] != e["toNs"]]
+    res.append(("recover: in the core, one d-e-recover (program, from, to, lateness; no gapNs) "
+                "after the raise, to ceil10(its peak + margin + |eps|), under 400 ms",
+                len(rl) == 1 and set(rl[0]) == {"event", "packet", "program", "fromNs", "toNs",
+                                                "latenessNs"}
+                and rl[0]["toNs"] == _ceil10(rl[0]["latenessNs"] + 150 * MS + 1200 * 1000)
+                and rl[0]["toNs"] < 400 * MS < rl[0]["fromNs"]
+                and stats(lines, 1)["dEChanges"] == len(moves)
+                and stats(lines, 1)["dENs"] == rl[0]["toNs"]))
+    res.append(("recover: each recover a PMT one version on, then a flagged PCR; a strict CC walk; "
+                "DTS - PCR >= headroom after it", _de_order_ok(out, lines, 0x100) and cc_strict(out)
+                and (_dts_pcr_min(out, 0x100) or 0) >= 20 * MS))
+    o0, l0, _c = run(data, spec(lateness=RECOVER_LATENESS))
+    o1, l1, _c = run(data, spec(lateness=RECOVER_LATENESS, config={"recoverAfterMs": 0}))
+    res.append(("recover: recoverAfterMs 0 is byte for byte no key at all, with no d-e-recover",
+                o0 == o1 and l0 == l1 and not ev(l0, "d-e-recover") and o0 != out))
+    return res
+
 
 CASES = {
     "hcdesc": case_hcdesc, "wrap": case_wrap, "header-split": case_header_split,
@@ -1240,7 +1349,7 @@ CASES = {
     "private-pes": case_private_pes, "before-pmt": case_before_pmt,
     "shared-pmt-pid": case_shared_pmt_pid, "pcr-pid-order": case_pcr_pid_order,
     "eps-cap": case_eps_cap, "split-af": case_split_af, "tick": case_tick,
-    "descriptor-dropped": case_descriptor_dropped,
+    "descriptor-dropped": case_descriptor_dropped, "recover": case_recover,
     "expectations": case_expectations,
 }
 
@@ -1256,11 +1365,11 @@ def _patch(obj, name, value):
 def _mut_headroom():
     orig = ec.EgressDelay.on_pes
 
-    def on_pes(self, lam, eps):
+    def on_pes(self, lam, eps, now):
         h = self.cfg.headroom_ns
         self.cfg.headroom_ns = 0
         try:
-            return orig(self, lam, eps)
+            return orig(self, lam, eps, now)
         finally:
             self.cfg.headroom_ns = h
     return _patch(ec.EgressDelay, "on_pes", on_pes)
@@ -1269,11 +1378,12 @@ def _mut_headroom():
 def _mut_gap_bound():
     orig = ec.EgressDelay.on_pes
 
-    def on_pes(self, lam, eps):
+    def on_pes(self, lam, eps, now):
         g = self.gap_ns
         if g > 0:
             self.gap_ns = 1 << 62                 # lowered straight to the target
-        return [(k, a, b, la, g if k == "d-e-lower" else x) for k, a, b, la, x in orig(self, lam, eps)]
+        return [(k, a, b, la, g if k == "d-e-lower" else x)
+                for k, a, b, la, x in orig(self, lam, eps, now)]
     return _patch(ec.EgressDelay, "on_pes", on_pes)
 
 
@@ -1423,7 +1533,7 @@ def _mut_af_never_held():
 
 
 def _mut_lower_noop_event():
-    def on_pes(self, lateness_ns, eps_ns):
+    def on_pes(self, lateness_ns, eps_ns, now_ns):
         if self.started and self.gap_ns > 0 and lateness_ns <= self.LATE_MAX_NS:
             lam = max(0, lateness_ns)
             g, self.gap_ns = self.gap_ns, 0
@@ -1431,9 +1541,36 @@ def _mut_lower_noop_event():
             if target < self.d_e:
                 old, self.d_e = self.d_e, max(target, self._ceil(self.d_e - g))
                 return self._count([("d-e-lower", old, self.d_e, lam, g)])
-        return orig(self, lateness_ns, eps_ns)
+        return orig(self, lateness_ns, eps_ns, now_ns)
     orig = ec.EgressDelay.on_pes
     return _patch(ec.EgressDelay, "on_pes", on_pes)
+
+
+def _mut_recover_early():
+    orig = ec.EgressDelay._restart
+
+    def restart(self, now_ns):
+        orig(self, now_ns)
+        self.closed = 1                           # one bucket short of four whole ones
+    return _patch(ec.EgressDelay, "_restart", restart)
+
+
+def _mut_recover_peak_ignored():
+    orig = ec.EgressDelay._recover
+
+    def recover(self, now_ns, lam, eps_ns):
+        self.open_peak, self.peaks = 0, [0] * self.RECOVER_BUCKETS   # this PES's lateness alone
+        return orig(self, now_ns, lam, eps_ns)
+    return _patch(ec.EgressDelay, "_recover", recover)
+
+
+def _mut_recover_on_by_default():
+    orig = ec.EgressDelay.__init__
+
+    def init(self, cfg):
+        on = dataclasses.replace(cfg, recover_after_ns=2 * SEC)
+        orig(self, cfg if cfg.recover_after_ns else on)
+    return _patch(ec.EgressDelay, "__init__", init)
 
 
 MUTANTS = [
@@ -1463,6 +1600,10 @@ MUTANTS = [
     ("no 50 ms cap on the clock error", _mut_eps_uncapped, "eps-cap"),
     ("adaptation-only packets never held behind a split header", _mut_af_never_held, "split-af"),
     ("a d-e-lower reported when D_e did not move", _mut_lower_noop_event, "gap"),
+    ("a recover one bucket early", _mut_recover_early, "recover"),
+    ("a recover to the last lateness, the window's peak ignored", _mut_recover_peak_ignored,
+     "recover"),
+    ("the recover on by default", _mut_recover_on_by_default, "recover"),
 ]
 
 

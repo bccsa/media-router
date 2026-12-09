@@ -1,7 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
-import { parseManifestTiming, withIngestTimingSettings } from '@media-router/shared-types';
+import { parseManifestTiming, withTimingSettings } from '@media-router/shared-types';
 import { checkStartSettings } from '../modules/startSettings.js';
 import { GstChildProcess } from '../child-process/GstChildProcess.js';
 import * as engine from '../index.js';
@@ -39,7 +39,7 @@ function removedFor(pluginId: string): Record<string, unknown> {
     return { ...REMOVED['*'], ...(REMOVED[pluginId] ?? {}) };
 }
 
-/** Every plugin's schema as the loader builds it (ingest timing settings added). */
+/** Every plugin's schema as the loader builds it (timing settings added). */
 function schemas(): Array<{ id: string; schema: Record<string, unknown> }> {
     const out: Array<{ id: string; schema: Record<string, unknown> }> = [];
     for (const id of fs.readdirSync(PLUGINS_DIR).sort()) {
@@ -47,11 +47,10 @@ function schemas(): Array<{ id: string; schema: Record<string, unknown> }> {
         if (!fs.existsSync(file)) continue;
         const manifest = JSON.parse(fs.readFileSync(file, 'utf8')).mediaRouter;
         if (!manifest?.configSchema) continue;
-        const timing = parseManifestTiming(manifest.timing);
-        const schema =
-            timing?.role === 'ingest'
-                ? withIngestTimingSettings(manifest.configSchema, timing)
-                : manifest.configSchema;
+        const schema = withTimingSettings(
+            manifest.configSchema,
+            parseManifestTiming(manifest.timing),
+        );
         out.push({ id, schema });
     }
     return out;

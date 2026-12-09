@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """mrtsegress (plan ch. 9 WI-P5-3, B-250) over its own pads on a fixed clock against
 py/egress_core.py (the C++ core's byte-exact twin): bytes, events, memories, lists, GAP buffers,
-stats, the PCR timer, gst-inspect, both runners and the stand-in. Skips without the plugin."""
+stats, the PCR timer, the opt-in D_e recover (B-265), gst-inspect, both runners and the stand-in.
+Skips without the plugin."""
 import atexit
 import os
 import re
@@ -507,6 +508,33 @@ def case_unknown_clock():
     h.close()
 
 
+def case_recover():
+    print("\n--- d-e-recover-after-ms (B-265): opt-in, the core's one step, d-e-ns follows it ---")
+    data = rt.gen("--duration", "10")
+    # A 1.4 s stall at 2 s: the clock jumps, then stands until the backlog has drained.
+    nows = content_nows(data, lambda c: 1500 * MS if 2 * SEC <= c < 2020 * MS else 100 * MS)
+    steps = [("clock", hc(), decl())] + steps_from(data, nows)
+    h0, _r0, per0, ev0, tail0 = run_both(steps)
+    ok0, _g = stream_bytes_equal(per0, tail0)
+    check("recover: off by default, the same stall raises D_e and nothing lowers it",
+          ok0 and same_events(h0.events(), ev0) and "d-e-raise" in {e["kind"] for e in h0.events()}
+          and not [e for e in h0.events() if e["kind"] in ("d-e-recover", "d-e-lower")])
+    h0.close()
+    h, ref, per, ref_events, tail = run_both(steps, {"d_e_recover_after_ms": 2000},
+                                             ec.EgressConfig(recover_after_ns=2 * SEC))
+    ok, got = stream_bytes_equal(per, tail)
+    rec = [e for e in h.events() if e["kind"] == "d-e-recover"]
+    moves = [(e["from-ns"] // MS, e["to-ns"] // MS) for e in rec]
+    check(f"recover: on (2000 ms), one d-e-recover as the core's ({moves} ms), the whole output "
+          "equals EgressCore's",
+          ok and same_events(h.events(), ref_events) and len(rec) == 1
+          and rec[0]["to-ns"] < rec[0]["from-ns"] and rec[0]["gap-ns"] == 0)
+    check("recover: d-e-ns follows the recover (the last D_e move)",
+          bool(rec) and h.el.get_property("d-e-ns") == rec[0]["to-ns"] == ref.stats(1)["dENs"]
+          and h.el.get_property("d-e-recover-after-ms") == 2000)
+    h.close()
+
+
 def case_timer():
     print("\n--- the PCR timer through a silence (PLAYING, system clock) ---")
     data = rt.gen("--audio-only", "--duration", "3")
@@ -537,7 +565,8 @@ def case_timer():
 
 
 PROPS = ["house-clock", "timeline-id", "pcr-interval-ms", "d-e-margin-ms", "d-e-headroom-ms",
-         "d-e-floor-ms", "d-e-max-ms", "gap-lower-min-ms", "stats-interval-ms", "stats", "d-e-ns",
+         "d-e-floor-ms", "d-e-max-ms", "gap-lower-min-ms", "d-e-recover-after-ms",
+         "d-e-recover-min-ms", "stats-interval-ms", "stats", "d-e-ns",
          "epoch-seq", "abi", "desync-bytes", "cc-lost", "pes-oversize", "pes-dropped-cc",
          "header-spans", "psi-unsupported-sections", "pes-no-pts", "dts-discarded"]
 
@@ -552,12 +581,16 @@ def case_inspect():
     el = Gst.ElementFactory.make("mrtsegress", None)
     d = {p: el.find_property(p).default_value for p in
          ("pcr-interval-ms", "d-e-margin-ms", "d-e-headroom-ms", "d-e-floor-ms", "d-e-max-ms",
-          "gap-lower-min-ms", "stats-interval-ms")}
+          "gap-lower-min-ms", "d-e-recover-after-ms", "d-e-recover-min-ms", "stats-interval-ms")}
     pi = el.find_property("pcr-interval-ms")
-    check(f"defaults are chapter 9's ({d}), pcr-interval-ms 10-40",
+    ra, rm = el.find_property("d-e-recover-after-ms"), el.find_property("d-e-recover-min-ms")
+    check(f"defaults are chapter 9's ({d}), pcr-interval-ms 10-40; the recover off (B-265), "
+          "d-e-recover-after-ms 0-600000, d-e-recover-min-ms 100-60000",
           d == {"pcr-interval-ms": 35, "d-e-margin-ms": 150, "d-e-headroom-ms": 20,
                 "d-e-floor-ms": 100, "d-e-max-ms": 0, "gap-lower-min-ms": 500,
-                "stats-interval-ms": 2000} and pi.minimum == 10 and pi.maximum == 40)
+                "d-e-recover-after-ms": 0, "d-e-recover-min-ms": 500,
+                "stats-interval-ms": 2000} and pi.minimum == 10 and pi.maximum == 40
+          and (ra.minimum, ra.maximum, rm.minimum, rm.maximum) == (0, 600000, 100, 60000))
     live = Gst.PARAM_MUTABLE_PLAYING
     check("house-clock, timeline-id and stats-interval-ms are live",
           all(el.find_property(p).flags & live for p in ("house-clock", "timeline-id",
@@ -604,7 +637,8 @@ if __name__ == "__main__":
     only = set(sys.argv[1:])
     for name, fn in (("bytes", case_bytes), ("gap", case_gap), ("gap-clock", case_gap_clock),
                      ("list", case_list),
-                     ("merged", case_merged), ("unknown", case_unknown_clock), ("timer", case_timer),
+                     ("merged", case_merged), ("unknown", case_unknown_clock),
+                     ("recover", case_recover), ("timer", case_timer),
                      ("inspect", case_inspect), ("runners", case_runners)):
         if not only or name in only:
             fn()
