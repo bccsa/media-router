@@ -591,7 +591,9 @@ lands `λ_monitor + reaction` after the content it answers.
   2026-12-09, §13.1; B-265). A continuous feed, such as a talkback output,
   may never gap, so one stall leaves its D_e raised for good. An operator can
   set a recover time R on a network egress (`egressDelayRecoverS`, 10–600 s).
-  - The egress keeps the peak lateness of the last R. When the D_e that peak
+  - The egress keeps the peak lateness of the last R to 1.25 R (four
+    quarters of R from the window's restart, plus the one under way). When
+    the D_e that peak
     needs is at least 500 ms below D_e, D_e steps down to it once. Any D_e
     change, a lateness that calls for a raise, or a quarter of R with no
     content starts the R again.

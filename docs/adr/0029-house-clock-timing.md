@@ -4474,8 +4474,10 @@ setting, made per egress. No lossless form exists: the backlog is real.
   (0–600,000, default 0 = off, today's output byte for byte) and
   `d-e-recover-min-ms` (100–60,000, default 500), both applied at start.
   Fixture and CLI keys `recoverAfterMs`, `recoverMinMs`.
-- **Window:** the peak lateness, clamped at 0, in four buckets of R/4 on the
-  `now` grid, a fixed array as `PaceGroup` keeps (`on_pes` gains `now_ns`).
+- **Window:** the peak lateness, clamped at 0, in four buckets of R/4
+  anchored at the window's restart, plus the open bucket, a fixed array as
+  `PaceGroup` keeps (`on_pes` gains `now_ns`). A high reading therefore
+  holds the step off for R to 1.25 R.
   It resets at start, at any D_e change, at a PES that takes the raise or
   max branch, and at a bucket with no timing PES.
 - **Step:** at a timing PES, once four whole buckets have closed,

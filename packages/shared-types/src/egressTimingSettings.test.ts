@@ -32,7 +32,7 @@ describe('withEgressTimingSettings (B-265)', () => {
         const help = p.description as string;
         expect(help).toContain('in one step');
         expect(help).toContain('10–600 s; 60 suggested');
-        expect(help).toContain('Receivers skip that much content once');
+        expect(help).toContain('Receivers skip the amount it drops by, once');
         expect(help).toContain('talkback and return feeds');
         expect(help).toContain('0 = off');
     });

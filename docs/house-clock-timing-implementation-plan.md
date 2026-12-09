@@ -8513,7 +8513,8 @@ engineer's choice, recorded in ADR-0029 (the timing ADR created in S0/P1,
   `d-e-recover-after-ms` = R > 0 (both recover properties applied at
   start; `on_pes` gains `now_ns`):
   - A window keeps the peak lateness, clamped at 0, in four buckets of R/4
-    on the `now` grid (a fixed array, as `PaceGroup`).
+    anchored at the window's restart, plus the open bucket (a fixed array,
+    as `PaceGroup`), so a high reading holds the step off for R to 1.25 R.
   - It resets at start, at any D_e change, at a PES that takes the raise or
     max branch, and when a bucket passes with no timing PES.
   - At a timing PES, once four whole buckets have closed since the reset:

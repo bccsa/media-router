@@ -29,7 +29,7 @@ export function withEgressTimingSettings(schema: Record<string, unknown>): Recor
         // Runs past the popover's 120 characters (manifestHelpText.test.ts's rule), as Smoothing
         // Cooldown does: it must say plainly that receivers lose content and when to use it.
         description:
-            "Lowers this output's egress delay in one step once its lateness has stayed well below it this long (10–600 s; 60 suggested). Receivers skip that much content once. Meant for talkback and return feeds; 0 = off (the delay comes down only at a gap).",
+            "Lowers this output's egress delay in one step once its lateness has stayed well below it this long (10–600 s; 60 suggested). Receivers skip the amount it drops by, once. Meant for talkback and return feeds; 0 = off (the delay comes down only at a gap).",
     };
     return { ...schema, properties };
 }

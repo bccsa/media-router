@@ -2543,6 +2543,18 @@ pad's program time). Rules:
 - **One resample per audio path**: `mrasrc` replaces `audioresample`, it
   never sits beside one.
 
+**Network egress (B-265).** srt-output, rist-output and mpegts-ip-output
+declare `"timing": { "role": "egress" }`. The engine's `PluginLoader` and the
+manager's `PluginRegistry` inject `egressDelayRecoverS` (Egress Delay
+Recovery, 0–600 s, default 0 = off, not live) through `withTimingSettings`
+(shared-types), the same path as the ingest settings. `buildEgressWriter`
+adds `d-e-recover-after-ms` to `mrtsegress` only when it is above 0 (1–9 s
+read as 10 s), so the pipeline is unchanged when it is off. When it is on,
+the writer lowers D_e in one step after the lateness has stayed well below
+it for that long, and posts `d-e-recover`. Receivers that follow the PCR
+skip that much content once. It is meant for talkback and return feeds:
+by default D_e comes down only at a gap (house-clock design §7).
+
 ### The restamp and ASRC elements (`libgstmrtshouse.so`)
 
 Both live in mpegts-core's one house-clock plugin, which both runners load
