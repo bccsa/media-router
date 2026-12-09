@@ -583,9 +583,26 @@ lands `λ_monitor + reaction` after the content it answers.
   - The PCR's frequency is exactly the house clock's.
 - **Nothing is dropped for lateness (P11).** The egress sends everything as it
   arrives. When the lateness at the egress grows past D_e, D_e is raised. Each
-  raise is a flagged PCR discontinuity, so D_e starts with a margin. D_e
-  comes back down only at a gap: receivers follow our PCR, which MPEG limits to
-  ±30 ppm off nominal, so slewing away 1 s would take about 9 hours.
+  raise is a flagged PCR discontinuity, so D_e starts with a margin. By
+  default D_e comes back down only at a gap: receivers follow our PCR, which
+  MPEG limits to ±30 ppm off nominal, so slewing away 1 s would take about 9
+  hours.
+- **Recover: an operator's skip, per egress, off by default** (decided
+  2026-12-09, §13.1; B-265). A continuous feed, such as a talkback output,
+  may never gap, so one stall leaves its D_e raised for good. An operator can
+  set a recover time R on a network egress (`egressDelayRecoverS`, 10–600 s).
+  - The egress keeps the peak lateness of the last R. When the D_e that peak
+    needs is at least 500 ms below D_e, D_e steps down to it once. Any D_e
+    change, a lateness that calls for a raise, or a quarter of R with no
+    content starts the R again.
+  - Nothing new goes on the wire: as for a raise, the PMT carries the new
+    D_e, then a flagged PCR. The step is a forward PCR jump; PTS do not move.
+  - The step costs receivers content. A restamp receiver drops that much as
+    one jump cut, with no silence; a trust receiver loses nothing and
+    re-locks once; a third-party decoder may drop up to that much.
+  - It is §15's operator-started Skip, made per egress, so it does not fit
+    P11. Each step counts toward the egress's "Egress delay unstable" alarm
+    and the receiver's re-lock alarm.
 - **Why the mux PCR is not kept.** It is house-locked, but it rides on the mux's
   output timing:
   - a third-party decoder would slave to our lateness jitter and get only 125 ms
@@ -1103,7 +1120,7 @@ stable between versions, so a later addition can sit out of sequence.
 | S4 | M | **Latency follows the slowest aligned input.** | Source-natural landing adds the source's PTS−PCR lead. Aligning with a remote stream adds its transit. Content cannot be aligned without waiting for it. |
 | S5 | M | **Bad source clocks still need estimation.** | A broken PCR, no PCR, or bursty delivery (vMix CBR, some software encoders, HLS) cannot be locked. The degraded fallback is a smaller arrival-based estimator, confined to ingest. |
 | S6 | M | **Trust is a per-link operator decision.** | Trust where it isn't needed adds the link's transit to every local route that aligns with it. Restamp where origin alignment is needed loses that alignment. The module should show the link's measured transit and whether the stream qualifies, so the choice is informed. |
-| S10 | M | **Latency comes down only at gaps.** | Because nothing is discarded for being late, content delayed by a stall or a pace step is still played: an output keeps the backlog in its buffers, and an egress keeps D_e raised, until a gap in the content or a restart of the output. The output stays that much later meanwhile, and its lateness display shows it. A catch-up is a follow-up (§15). |
+| S10 | M | **Latency comes down only at gaps.** | Because nothing is discarded for being late, content delayed by a stall or a pace step is still played: an output keeps the backlog in its buffers, and an egress keeps D_e raised, until a gap in the content or a restart of the output. The output stays that much later meanwhile, and its lateness display shows it. A catch-up is a follow-up (§15). Since 2026-12-09 an operator can set a network egress to recover: after a quiet recover time D_e steps down once, and its receivers skip that much (§7, B-265). |
 | S7 | L | **Talent feedback loops tie an ingest offset to an output's lateness.** | An interpreter microphone's O must follow its monitor's lateness, by hand (§5.5). A rise in that lateness without a matching O shifts the interpretation. |
 | S8 | L | **Changing content time at ingest is lossy.** | A live offset edit, a re-lock or a trust-mode switch produces a gap, or drops the overlap. Content cannot move without a discontinuity. |
 | S9 | L | **The absolute PTS wraps at the same instant fleet-wide.** | It happens every 26.5 h. Any consumer with a wrap bug fails everywhere at once, not at random per device as today. |
@@ -1168,13 +1185,14 @@ one is decided (§13.1).
 | 2026-10-12 | **Paced egress is deferred** (was Q16). TS egress stays unpaced in this version. Paced egress is added per egress when a hardware IRD or a strict TR 101 290 probe is a real receiver (§7, §15). |
 | 2026-10-12 | **Talent loops are operator-set** (was Q11). The microphone ingest's O is set by hand from the monitor output's displayed lateness (§5.5, §9.5); there is no automatic tie of an ingest offset to an output. A change is applied at a pause in the talent's speech. |
 | 2026-10-12 | **No output-side A/V trim.** The decode and render difference between a video player and an audio output fed by one muxer is tens of milliseconds, not noticeable by eye, and is accepted. There is no per-leg or per-output trim, and outputs show lateness, not an A/V offset (§8, §9.5). |
-| 2026-10-12 | **No catch-up (was Q17).** An output's backlog and D_e come down only at a gap in the content, where nothing is lost. A catch-up is a follow-up (§15). |
+| 2026-10-12 | **No catch-up (was Q17).** An output's backlog and D_e come down only at a gap in the content, where nothing is lost. A catch-up is a follow-up (§15). Amended for D_e on 2026-12-09: an operator may set a network egress to recover (last row). |
 | 2026-10-12 | **Silent inputs, the aligner's pace, and D_e (was Q8).** An aligner does not wait for an input that has gone silent: after a short silence limit W (a few hundred ms, not 5 s), it continues with its other inputs. When the input returns, its frames for time already emitted are discarded, and it rejoins at the current position. A late input that is still delivering is still waited for (P11). The aligner's pace goes up when a slower input joins (one brief gap, no restart), holds while an input is absent, comes down only when an operator removes the slow input, and starts at what its configured inputs will need. §6 sets out how. D_e follows the lateness at the egress from a starting margin; each raise is a flagged PCR discontinuity, with an alarm above a threshold. |
 | 2026-10-12 | **Physical outputs play as soon as they can (was Q10).** Audio and video outputs decode and play content on arrival, with no presentation delay and no presentation groups. Streams that must be seen and heard together are aligned upstream, by passing them through a muxer. The remaining A/V offset, between a video player and an audio output, is the difference in decode and render time, accepted as not noticeable, with no trim (§8). |
 | 2026-10-12 | **Phases 1–4 ship as one release** (revises Q1; the implementation plan's OQ-13). Phase 0 ships alone first; Phases 1, 2, 3 and 4 are developed in that order and ship together, each still deleting what it replaces inside that release; Phase 5 ships after. There is therefore no interim release in which outputs present at `stamp + D` on source-natural stamps (§14). |
 | 2026-10-12 | **Lateness alarms are deferred.** Every module shows its lateness and added latency with a label; alarms at operator-set thresholds, the per-module lateness alarm and the output capacity alarm among them, come in a later release once the numbers are known (§9.5, §8). |
 | 2026-10-12 | **Trust switches: a fallback at once, a return or an operator's change at a gap.** A fallback to Restamp is taken as soon as the transit check fails, the switch being itself the gap; a return to Trust and an operator's mode change wait up to 30 s for a natural gap and are then taken at once; every switch raises an event (§10.4). |
 | 2026-10-12 | **The implementation plan's remaining questions were delegated to the orchestrator.** The owner answered the plan's OQ-1 to OQ-10 and OQ-13 and overruled its C-1; the rest (OQ-11, OQ-12, OQ-14 to OQ-40 and the demux stand-in gap) were decided by the orchestrator under that delegation and are recorded in the plan's register (`docs/house-clock-timing-implementation-plan.md`, chapter 15). Two of them corrected this document's text: the arrival definition (§5.1) and the straddle tie-break (§5.2). |
+| 2026-12-09 | **A network egress may recover D_e, by an operator's choice per egress** (amends Q17 and S10 for D_e; B-265, issue #894). Off by default: D_e still comes down only at a gap, where nothing is lost. With a recover time set (`egressDelayRecoverS`, 10–600 s), once the peak lateness over that time needs a D_e at least 500 ms lower, D_e steps down to it once. Nothing new goes on the wire. A restamp receiver skips the step as one jump cut; a trust receiver loses nothing; a third-party decoder may drop up to the step. This is §15's operator-started Skip, made per egress. Why: after one transient stall a continuous feed, such as a language master's talkback outputs, never gaps, so its D_e stayed at 3–4 s for good and translation stations held talkback about 3.7 s (§7). |
 
 ### 13.2 Questions put to the design owner
 
@@ -1195,7 +1213,7 @@ and §13.1 carries the decisions themselves.
 | Q9 | What becomes of today's timing settings | **Decided on 2026-10-12:** all of today's timing settings fall away with their mechanisms: `playoutOffsetMs`, `lipSyncMs`, `syncOffsetMs`, `mixLatencyMs`, `subtitleDelayMs`. Nothing is migrated; the new settings start at their defaults (§13.1). | — |
 | Q10 | How physical outputs time their playout | **Decided on 2026-10-12**: they play as soon as they can, with no presentation delay or groups; streams that must be aligned pass through a muxer first (§13.1). | — |
 | Q11 | Talent loops (§5.5) | **Decided on 2026-10-12:** operator-set only. The operator reads the monitor output's lateness from the display and sets O on the microphone ingest by hand; there is no automatic tie to an output (§13.1). | — |
-| Q17 | Bringing latency back down after a stall (S10) | **Decided on 2026-10-12**: no catch-up; an output's backlog comes down only at gaps. A catch-up is a follow-up (§15). | — |
+| Q17 | Bringing latency back down after a stall (S10) | **Decided on 2026-10-12**: no catch-up; an output's backlog comes down only at gaps. A catch-up is a follow-up (§15). **Amended on 2026-12-09** for D_e: a network egress may recover, by an operator's choice per egress and off by default (§7, §13.1). | — |
 | Q18 | Should a player that renders both audio and video of one program align them itself? | **Decided on 2026-10-12:** no. The video player renders video only and drops any audio PID, so it plays as fast as it can. A program that must stay in lipsync passes through a muxer first (§13.1). | — |
 | Q12 | The minimum time discipline for Trust | **Decided on 2026-10-12:** SNTP, chrony or PTP. The transit check of §10.4, with a per-input tolerance of 0.2 s above the transport latency by default, is the gate (§13.1). | — |
 | Q13 | An ingest offset on a trusted stream | **Decided on 2026-10-12:** not allowed; trust means untouched. The controls stay visible but disabled, and the reason is shown next to them so it reads as a rule, not a fault: switch the ingest to Restamp to set an offset (§13.1). | — |
@@ -1278,8 +1296,11 @@ the one case where the output's ASRC follows its buffer fill rather than only
 the clock ratio (§8).
 
 **Where it cannot work.**
-- **Network egress.** D_e comes down only at a gap (§7): receivers follow our
-  PCR, which MPEG limits to ±30 ppm off nominal.
+- **Network egress.** D_e cannot be slewed (§7): receivers follow our PCR,
+  which MPEG limits to ±30 ppm off nominal. By default it comes down only at
+  a gap. Since 2026-12-09 the Skip above exists here, per egress and off by
+  default: the recover (§7, B-265). D_e steps down once, and each restamp
+  receiver skips that much.
 - **Talent loops.** A monitor output whose lateness an operator used to set a
   microphone ingest's O (§5.5) is not slewed, because slewing would shift the
   interpretation against the programme.
