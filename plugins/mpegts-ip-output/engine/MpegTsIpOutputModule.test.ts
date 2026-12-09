@@ -229,6 +229,20 @@ describe('the sender timeline id on the writer (p5-20)', () => {
             'fedcba9876543210',
         );
     });
+
+    it('gives the writer d-e-recover-after-ms only when Egress Delay Recovery is on (B-265)', () => {
+        const { module } = makeModule();
+        const build = (s: number) => {
+            module.config = {
+                destinations: [{ host: '239.0.0.1', port: 5000 }],
+                egressDelayRecoverS: s,
+            };
+            return module.buildPipeline(module.config).pipeline as string;
+        };
+        expect(build(0)).toContain(' timeline-id=0000000000000000 ! ');
+        expect(build(0)).not.toContain('d-e-recover');
+        expect(build(60)).toContain(' timeline-id=0000000000000000 d-e-recover-after-ms=60000 ! ');
+    });
 });
 
 describe('MpegTsIpOutputModule on the egress writer (WI-P5-10)', () => {

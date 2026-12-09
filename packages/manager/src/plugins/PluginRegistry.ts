@@ -3,7 +3,7 @@ import * as path from 'path';
 import {
     overlayManifest,
     parseManifestTiming,
-    withIngestTimingSettings,
+    withTimingSettings,
     type ResizableBounds,
     type UploadsPolicy,
 } from '@media-router/shared-types';
@@ -177,7 +177,7 @@ export class PluginRegistry {
             try {
                 const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf-8'));
                 if (pkg.mediaRouter) {
-                    // The settings the engine's PluginLoader injects too (house-clock WI-P1-9).
+                    // The settings the engine's PluginLoader injects too (house-clock WI-P1-9, B-265).
                     const timing = parseManifestTiming(pkg.mediaRouter.timing);
                     const schema = pkg.mediaRouter.configSchema ?? {};
                     plugins.push({
@@ -188,10 +188,7 @@ export class PluginRegistry {
                         color: pkg.mediaRouter.color,
                         icon: pkg.mediaRouter.icon,
                         ports: pkg.mediaRouter.ports ?? [],
-                        configSchema:
-                            timing?.role === 'ingest'
-                                ? withIngestTimingSettings(schema, timing)
-                                : schema,
+                        configSchema: withTimingSettings(schema, timing),
                         statusSections: pkg.mediaRouter.statusSections,
                         faceWidgets: pkg.mediaRouter.faceWidgets,
                         interlock: pkg.mediaRouter.interlock === true,

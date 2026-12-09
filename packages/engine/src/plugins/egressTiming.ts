@@ -1,9 +1,16 @@
 // Network egress on the house-time writer (house-clock plan ch. 9 WI-P5-10): the `mrtsegress`
 // fragment and its bus reports, and EgressTimingReporter, which reads the writer's messages for
 // the timing section's rows, the `net-time` badge, part 10's warnings and its log lines.
-import type { EgressTimingSummary } from '@media-router/shared-types';
+import {
+    EGRESS_DELAY_RECOVER_KEY,
+    EGRESS_DELAY_RECOVER_MAX_S,
+    EGRESS_DELAY_RECOVER_MIN_S,
+    type EgressTimingSummary,
+} from '@media-router/shared-types';
 import type { HouseClockFields } from '../clock/houseClockProperty.js';
 import type { BusReport } from './PluginModule.js';
+
+export { EGRESS_DELAY_RECOVER_KEY };
 
 /** `name=` of every egress module's writer: the house-clock binding and the stats address it. */
 export const EGRESS_ELEMENT = 'egress';
@@ -19,18 +26,32 @@ export const EGRESS_UNSTABLE_TEXT = (n: number): string =>
 export const EGRESS_AT_MAX_TEXT = 'Egress delay held at max; receivers get late content';
 export const EGRESS_E_UNKNOWN_TEXT = 'Network time unknown: the egress carries no house time';
 
+/** Egress Delay Recovery as `d-e-recover-after-ms`: 0 (off) for anything but a number above 0,
+ *  else whole seconds within 10-600 s. Clamped here: the schema's floor is 0, which is off. */
+function recoverAfterMs(s: unknown): number {
+    if (typeof s !== 'number' || !Number.isFinite(s) || s <= 0) return 0;
+    const clamped = Math.min(EGRESS_DELAY_RECOVER_MAX_S, Math.max(EGRESS_DELAY_RECOVER_MIN_S, s));
+    return Math.round(clamped) * 1000;
+}
+
 /** `mrtsegress name=<name> house-clock="…" timeline-id=<16 hex>`; `houseClock` is
- *  GstPluginBase.houseClockProperty()'s, `timelineId` its egressTimelineId() (p5-20). */
+ *  GstPluginBase.houseClockProperty()'s, `timelineId` its egressTimelineId() (p5-20).
+ *  `recoverAfterS` is the module's `egressDelayRecoverS` (B-265): above 0 it adds
+ *  `d-e-recover-after-ms`; off, the string is what it always was. */
 export function buildEgressWriter({
     name = EGRESS_ELEMENT,
     houseClock,
     timelineId,
+    recoverAfterS,
 }: {
     name?: string;
     houseClock: string;
     timelineId: string;
+    recoverAfterS?: unknown;
 }): string {
-    return `mrtsegress name=${name} ${houseClock} timeline-id=${timelineId}`;
+    const recoverMs = recoverAfterMs(recoverAfterS);
+    const recover = recoverMs ? ` d-e-recover-after-ms=${recoverMs}` : '';
+    return `mrtsegress name=${name} ${houseClock} timeline-id=${timelineId}${recover}`;
 }
 
 /** The writer's two messages, as `mrtsegress-stats:<name>` and `mrtsegress-event:<name>`. */
@@ -100,7 +121,7 @@ const ms = (ns: number): number => Math.round(ns / NS_PER_MS);
 
 export class EgressTimingReporter {
     private readonly programs = new Map<number, Program>();
-    /** When each D_e raise or lower came, over the last 10 min. */
+    /** When each D_e raise, lower or recover came, over the last 10 min. */
     private changes: number[] = [];
     private readonly reEpochs = new Set<number>();
     private readonly told = new Set<string>();
@@ -265,16 +286,18 @@ export class EgressTimingReporter {
                     },
                 ];
             case 'd-e-lower':
+            case 'd-e-recover': {
                 this.changes.push(now);
                 p.dENs = num(e, 'to-ns');
                 p.atMax = false;
-                return [
-                    {
-                        level: 'info',
-                        obj,
-                        msg: `Egress D_e ${from} → ${to} ms (gap ${ms(num(e, 'gap-ns'))} ms)`,
-                    },
-                ];
+                // A recover (B-265) lowers without a gap, so receivers lose that much content once;
+                // its lateness is the window's peak.
+                const msg =
+                    kind === 'd-e-recover'
+                        ? `Egress D_e ${from} → ${to} ms (lateness ${lateness} ms): receivers skip about ${from - to} ms`
+                        : `Egress D_e ${from} → ${to} ms (gap ${ms(num(e, 'gap-ns'))} ms)`;
+                return [{ level: 'info', obj, msg }];
+            }
             case 'd-e-max':
                 p.atMax = true;
                 return [

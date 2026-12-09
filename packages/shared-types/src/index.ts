@@ -18,6 +18,7 @@ export type * from './timeSync.js';
 export { KERNEL_ESTERROR_UNSET_US, ptpErrorText } from './timeSync.js';
 export type * from './moduleTiming.js';
 export * from './ingestTimingSettings.js';
+export * from './egressTimingSettings.js';
 export * from './editorLayout.js';
 export * from './editorLayoutParse.js';
 export * from './editorTags.js';
@@ -755,7 +756,8 @@ export interface PluginManifest {
     /**
      * An ingest's timing (house-clock WI-P1-9): the engine's loader and the manager's registry
      * inject Ingest Offset, Per-PID Trim when `pidTrims` is set and Smoothing Cooldown when
-     * `pcrLock` is, into `configSchema`. An egress (`role: 'egress'`) gains none (WI-P5-10).
+     * `pcrLock` is, into `configSchema`. An egress (`role: 'egress'`) gains Egress Delay Recovery
+     * (B-265).
      */
     timing?: ManifestTiming | EgressManifestTiming;
 }

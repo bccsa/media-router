@@ -8,11 +8,7 @@
 import { describe, it, expect } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
-import {
-    isSecretKey,
-    parseManifestTiming,
-    withIngestTimingSettings,
-} from '@media-router/shared-types';
+import { isSecretKey, parseManifestTiming, withTimingSettings } from '@media-router/shared-types';
 
 const PLUGINS_DIR = path.resolve(__dirname, '../../../../plugins');
 const MAX_DESCRIPTION = 120;
@@ -26,7 +22,7 @@ interface Prop {
     items?: { properties?: Record<string, Prop> };
 }
 
-/** Each manifest's settings with the ingest timing ones injected, as the registry shows them. */
+/** Each manifest's settings with the timing ones injected, as the registry shows them. */
 function loadInjected(): Map<string, Record<string, Prop>> {
     const out = new Map<string, Record<string, Prop>>();
     for (const dir of fs.readdirSync(PLUGINS_DIR)) {
@@ -35,7 +31,7 @@ function loadInjected(): Map<string, Record<string, Prop>> {
         const mr = JSON.parse(fs.readFileSync(file, 'utf8')).mediaRouter;
         const timing = parseManifestTiming(mr?.timing);
         if (!timing || !mr?.configSchema) continue;
-        const schema = withIngestTimingSettings(mr.configSchema, timing);
+        const schema = withTimingSettings(mr.configSchema, timing);
         out.set(dir, schema.properties as Record<string, Prop>);
     }
     return out;
@@ -137,6 +133,24 @@ describe('plugin manifest help text', () => {
         expect(cooldown).toHaveLength(1);
         expect(cooldown[0]).toMatch(
             /^Smoothing Cooldown\|While restamping, adds latency only when this input's stream is bursty /,
+        );
+    });
+
+    it('gives Egress Delay Recovery, one wording, to the three network egresses and nothing else (B-265)', () => {
+        const injected = loadInjected();
+        const holders = [...injected]
+            .filter(([, props]) => props.egressDelayRecoverS)
+            .map(([dir]) => dir);
+        expect(holders.sort()).toEqual(['mpegts-ip-output', 'rist-output', 'srt-output']);
+        const texts = new Set(
+            holders.map((dir) => {
+                const p = injected.get(dir)!.egressDelayRecoverS;
+                return `${p.title}|${p.description}`;
+            }),
+        );
+        expect(texts.size).toBe(1);
+        expect([...texts][0]).toMatch(
+            /^Egress Delay Recovery\|Lowers this output's egress delay in one step /,
         );
     });
 });

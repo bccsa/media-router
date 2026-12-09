@@ -117,6 +117,21 @@ describe('buildEgressWriter and egressBusReports', () => {
             { element: 'w2', structure: 'mrtsegress-event' },
         ]);
     });
+
+    it('adds d-e-recover-after-ms only for an Egress Delay Recovery above 0, within 10-600 s (B-265)', () => {
+        const writer = (recoverAfterS: unknown) =>
+            buildEgressWriter({
+                houseClock: 'house-clock=""',
+                timelineId: '0000000000000000',
+                recoverAfterS,
+            });
+        const off = 'mrtsegress name=egress house-clock="" timeline-id=0000000000000000';
+        for (const v of [undefined, 0, -5, NaN, '60', null]) expect(writer(v)).toBe(off);
+        expect(writer(60)).toBe(`${off} d-e-recover-after-ms=60000`);
+        expect(writer(3)).toBe(`${off} d-e-recover-after-ms=10000`);
+        expect(writer(9000)).toBe(`${off} d-e-recover-after-ms=600000`);
+        expect(writer(59.6)).toBe(`${off} d-e-recover-after-ms=60000`);
+    });
 });
 
 describe('netTimeText', () => {
@@ -219,6 +234,35 @@ describe('EgressTimingReporter on a writer sequence (start, raise, lower, max)',
         r.onEvent(EVENT, event('d-e-lower', { from: 500, to: 300, gap: 600 }), 300);
         expect(r.warning(300, CHRONY)).toBeNull();
         expect(r.summary(300, CHRONY)?.reEpochs).toBe(1);
+    });
+
+    it('a recover (B-265) is a D_e change that clears held-at-max and says what receivers skip', () => {
+        const r = new EgressTimingReporter(2000);
+        r.onEvent(EVENT, event('d-e-start', { to: 300 }), 0);
+        r.onEvent(STATS, stats({ dE: 300, inserted: 0, packets: 10 }), 0);
+        r.onEvent(EVENT, event('d-e-raise', { from: 300, to: 4000, lateness: 3700 }), 100);
+        r.onEvent(EVENT, event('d-e-max', { from: 4000, to: 4000, lateness: 4100 }), 200);
+        expect(r.warning(200, CHRONY)).toBe(EGRESS_AT_MAX_TEXT);
+        const recover = r.onEvent(
+            EVENT,
+            event('d-e-recover', { from: 4000, to: 450, lateness: 180 }),
+            60_200,
+        )!;
+        expect(recover).toEqual([
+            {
+                level: 'info',
+                obj: { egressEvent: expect.objectContaining({ kind: 'd-e-recover', 'gap-ns': 0 }) },
+                msg: 'Egress D_e 4000 → 450 ms (lateness 180 ms): receivers skip about 3550 ms',
+            },
+        ]);
+        expect(r.warning(60_200, CHRONY)).toBeNull();
+        r.onEvent(STATS, stats({ dE: 450, inserted: 10, packets: 20 }), 60_200);
+        expect(r.summary(60_200, CHRONY)).toMatchObject({ delayMs: 450, delayChanges: 2 });
+        // Raise and recover pumping: past three changes in 10 min, the unstable warning.
+        r.onEvent(EVENT, event('d-e-raise', { from: 450, to: 2000, lateness: 1800 }), 120_000);
+        r.onEvent(EVENT, event('d-e-recover', { from: 2000, to: 450, lateness: 90 }), 180_000);
+        r.onEvent(STATS, stats({ dE: 450, inserted: 20, packets: 30 }), 180_000);
+        expect(r.warning(180_000, CHRONY)).toBe(EGRESS_UNSTABLE_TEXT(4));
     });
 
     it('E unknown: not traceable, the warning while the writer reports', () => {

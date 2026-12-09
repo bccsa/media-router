@@ -317,24 +317,36 @@ describe('PluginRegistry', () => {
                         smoothingCooldownMin: COOLDOWN,
                     },
                 },
-                out: { type: 'object', properties: { port: PORT } },
+                // An egress gains Egress Delay Recovery only (B-265; egressTimingSettings.test.ts).
+                out: {
+                    type: 'object',
+                    properties: {
+                        port: PORT,
+                        egressDelayRecoverS: expect.objectContaining({
+                            type: 'integer',
+                            default: 0,
+                        }),
+                    },
+                },
                 plain: { type: 'object', properties: { port: PORT } },
             });
         });
 
-        it('on the real manifests: the three network outputs declare egress and gain none (WI-P5-10)', () => {
+        it('on the real manifests: the three network outputs declare egress and gain Egress Delay Recovery only (WI-P5-10, B-265)', () => {
             const all = new PluginRegistry(path.resolve(__dirname, '../../../../plugins')).getAll();
             for (const id of ['srt-output', 'rist-output', 'mpegts-ip-output']) {
                 const props = (all.find((p) => p.pluginId === id)!.configSchema as any).properties;
                 expect(props).not.toHaveProperty('ingestOffsetMs');
                 expect(props).not.toHaveProperty('pidTrimsMs');
                 expect(props).not.toHaveProperty('smoothingCooldownMin');
+                expect(props).toHaveProperty('egressDelayRecoverS');
             }
             const srtIn = (all.find((p) => p.pluginId === 'srt-input')!.configSchema as any)
                 .properties;
             expect(srtIn).toHaveProperty('ingestOffsetMs');
             expect(srtIn).toHaveProperty('pidTrimsMs');
             expect(srtIn).toHaveProperty('smoothingCooldownMin');
+            expect(srtIn).not.toHaveProperty('egressDelayRecoverS');
         });
 
         it('on the real manifests: Smoothing Cooldown on the three network ingests, not the four captures', () => {

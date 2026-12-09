@@ -5,6 +5,7 @@ import {
     buildBusSrc,
     buildTsRechunk,
     buildEgressWriter,
+    EGRESS_DELAY_RECOVER_KEY,
     egressBusReports,
     EGRESS_ELEMENT,
     tsQueueByteCap,
@@ -144,6 +145,7 @@ export class SrtOutputModule extends GstPluginBase {
             buildEgressWriter({
                 houseClock: this.houseClockProperty(),
                 timelineId: this.egressTimelineId(),
+                recoverAfterS: config[EGRESS_DELAY_RECOVER_KEY],
             }),
             ...repack,
             withLatenessTap(

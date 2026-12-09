@@ -289,7 +289,17 @@ describe('PluginLoader', () => {
                         smoothingCooldownMin: COOLDOWN,
                     },
                 },
-                out: { type: 'object', properties: { port: PORT } },
+                // An egress gains Egress Delay Recovery only (B-265; egressTimingSettings.test.ts).
+                out: {
+                    type: 'object',
+                    properties: {
+                        port: PORT,
+                        egressDelayRecoverS: expect.objectContaining({
+                            type: 'integer',
+                            default: 0,
+                        }),
+                    },
+                },
                 plain: { type: 'object', properties: { port: PORT } },
             });
         });
@@ -316,7 +326,7 @@ describe('PluginLoader', () => {
             );
         });
 
-        it('the real egress manifests gain none, the real network ingest all three (WI-P5-10)', async () => {
+        it('the real egress manifests gain Egress Delay Recovery only, the real network ingest all three (WI-P5-10, B-265)', async () => {
             const repo = path.resolve(__dirname, '../../../../plugins');
             const real = (id: string) =>
                 JSON.parse(fs.readFileSync(path.join(repo, id, 'package.json'), 'utf8'))
@@ -333,10 +343,12 @@ describe('PluginLoader', () => {
                 expect(keys(id)).not.toContain('ingestOffsetMs');
                 expect(keys(id)).not.toContain('pidTrimsMs');
                 expect(keys(id)).not.toContain('smoothingCooldownMin');
+                expect(keys(id)).toContain('egressDelayRecoverS');
             }
             expect(keys('srt-input')).toEqual(
                 expect.arrayContaining(['ingestOffsetMs', 'pidTrimsMs', 'smoothingCooldownMin']),
             );
+            expect(keys('srt-input')).not.toContain('egressDelayRecoverS');
         });
     });
 

@@ -5,6 +5,7 @@ import {
     buildNetUdpSink,
     buildBackpressureQueue,
     buildEgressWriter,
+    EGRESS_DELAY_RECOVER_KEY,
     egressBusReports,
     EGRESS_ELEMENT,
     withLatenessTap,
@@ -110,6 +111,7 @@ export class MpegTsIpOutputModule extends GstPluginBase {
             buildEgressWriter({
                 houseClock: this.houseClockProperty(),
                 timelineId: this.egressTimelineId(),
+                recoverAfterS: config[EGRESS_DELAY_RECOVER_KEY],
             }),
         ];
         // ALWAYS re-chunk in raw mode (ADR-0011): bus buffers are one access

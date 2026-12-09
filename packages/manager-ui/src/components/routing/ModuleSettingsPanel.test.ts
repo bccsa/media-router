@@ -6,6 +6,7 @@ import { nextTick } from 'vue';
 import {
     ModuleWriteCheck,
     TRUST_DISABLES_OFFSET_REASON,
+    withEgressTimingSettings,
     withIngestTimingSettings,
 } from '@media-router/shared-types';
 
@@ -604,6 +605,19 @@ describe('ModuleSettingsPanel — srt-input ingest timing settings', () => {
         const delay = settingBlock(wrapper, 'Output Delay');
         expect(delay.find('[data-test="unit"]').exists()).toBe(false);
         expect(delay.text()).not.toContain('ms');
+    });
+
+    it('shows Egress Delay Recovery on a network egress with its unit beside, 0 by default (B-265)', () => {
+        seedSrtInput({
+            pluginId: 'srt-output',
+            configSchema: withEgressTimingSettings({ type: 'object', properties: {} }),
+            liveUpdatableParams: [],
+            settings: {},
+            fieldOptions: undefined,
+        });
+        const block = settingBlock(mountPanel('srt-input-1'), 'Egress Delay Recovery');
+        expect(block.get('[data-test="unit"]').text()).toBe('s');
+        expect((block.get('input').element as HTMLInputElement).value).toBe('0');
     });
 
     it('Save writes a changed trim map whole beside a changed offset, stale PIDs included', async () => {
