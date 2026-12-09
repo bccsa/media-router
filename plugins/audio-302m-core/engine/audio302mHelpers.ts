@@ -165,6 +165,9 @@ export interface MixInputBranchOpts {
     asrcName: string;
     /** The mix's layout is pinned (`AudioMixInputOpts.pinnedLayout`). */
     pinnedLayout?: boolean;
+    /** `false`: the branch's watchdog never holds a quiet input as a common stall (B-243); it is
+     *  absent at W and gapped (`common-stall=false`, B-268). Default: the element's own (held). */
+    commonStall?: boolean;
 }
 
 /** `name=` of a live-input branch's mrtsdemux — keyed by the connection like
@@ -275,10 +278,11 @@ function decode302m(
 
 /** The input's watchdog (house-clock WI-P2-6): paced with the mixer's other inputs;
  *  silence past W, and EOS (`hold-on-eos`), make it absent and gapped, never a stall. */
-function alignWatch(mixerName: string, source: AudioMixSource): string {
+function alignWatch(mixerName: string, source: AudioMixSource, commonStall?: boolean): string {
     return (
         `mralignwatch name=${mixerName}_aw_${shortHash(source.connectionId)}` +
         ` aligner=${mixerName} input=${quoteGstString(source.connectionId)} hold-on-eos=true` +
+        (commonStall === false ? ' common-stall=false' : '') +
         seedClause(source.seedLatenessMs)
     );
 }
@@ -291,7 +295,7 @@ export function build302mMixBranch(source: AudioMixSource, opts: MixInputBranchO
     return (
         `${decode302m(source, opts.demuxName, channels, opts.asrcName, opts.pinnedLayout)}` +
         ` ! ${mixCaps(channels, opts.pinnedLayout)}` +
-        ` ! ${alignWatch(opts.mixerName, source)}`
+        ` ! ${alignWatch(opts.mixerName, source, opts.commonStall)}`
     );
 }
 
@@ -424,12 +428,18 @@ export function buildLiveMixInput(opts: {
     mixerName?: string;
     /** As `AudioMixInputOpts.pinnedLayout`. */
     pinnedLayout?: boolean;
+    /** As `MixInputBranchOpts.commonStall` (B-268). */
+    commonStall?: boolean;
 }): { fragment: string; continuationName: string; inputs: LiveInputBranch[] } {
     const channels = opts.channels ?? 2;
     const mixerName = opts.mixerName ?? 'mixin';
     const outName = `${mixerName}_out`;
     const caps = mixCaps(channels, opts.pinnedLayout);
-    const branch = { channels, pinnedLayout: opts.pinnedLayout };
+    const branch = {
+        channels,
+        pinnedLayout: opts.pinnedLayout,
+        ...(opts.commonStall === undefined ? {} : { commonStall: opts.commonStall }),
+    };
     return {
         fragment: alignedMixer({ name: mixerName, caps, outName }),
         continuationName: outName,

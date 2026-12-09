@@ -32,6 +32,7 @@ enum {
     PROP_INPUT,
     PROP_SPARSE,
     PROP_HOLD_ON_EOS,
+    PROP_COMMON_STALL,
     PROP_SEED_LATENESS,
     PROP_SILENCE_FACTOR,
     PROP_SILENCE_FLOOR,
@@ -164,6 +165,7 @@ struct Run {
     PaceRegistry::Membership member;
     std::string aligner, input;     // the properties as this run started
     bool sparse = false, hold_on_eos = false;
+    bool common_stall = true;       // B-268: false, a quiet input is never held as a common stall
     AwState state = AwState::waiting;
     bool sink_eos = false;          // EOS taken in: data refused until FLUSH_STOP or STREAM_START
     bool eos_out = false;           // EOS forwarded
@@ -269,6 +271,7 @@ struct _GstMrAlignWatch {
     gchar* input;
     gboolean sparse;
     gboolean hold_on_eos;
+    gboolean common_stall;
     gint64 seed_lateness;
     guint64 fall_after;
     std::atomic<double> silence_factor;
@@ -1811,9 +1814,12 @@ static bool aw_watch(GstMrAlignWatch* self, gint64 now, guint* pending,
         const gint64 silent = now - r.quiet_from - aw_held(r, now);
         const gint64 w = silent >= aw_limit_floor(self) ? aw_limit(self) : G_MAXINT64;
         /* Every other input quiet with it: a common stall, held up to the ceiling (Q-A). */
-        const mrts::PaceGroup::Quiet q =
+        mrts::PaceGroup::Quiet q =
             silent >= w ? PaceRegistry::global().quiet(r.member, now - silent, w, now)
                         : mrts::PaceGroup::Quiet::no;
+        /* Without the common stall (B-268) no input is held: the group's other inputs being
+         * quiet too, or none (an N-1 mix of one input), its silence is its own absence. */
+        if (q == mrts::PaceGroup::Quiet::held && !r.common_stall) q = mrts::PaceGroup::Quiet::absent;
         if (q == mrts::PaceGroup::Quiet::held && !r.stall_hold) {
             r.stall_hold = true;
             GST_INFO_OBJECT(self, "input %s silent %" G_GINT64_FORMAT " ms with every input: held",
@@ -2119,7 +2125,7 @@ static void aw_start(GstMrAlignWatch* self) {
     GST_OBJECT_LOCK(self);
     const std::string aligner = self->aligner ? self->aligner : "";
     const std::string input = self->input ? self->input : "";
-    const bool sparse = self->sparse, hold = self->hold_on_eos;
+    const bool sparse = self->sparse, hold = self->hold_on_eos, common = self->common_stall;
     const gint64 seed = self->seed_lateness;
     const guint64 fall_after = self->fall_after;
     GST_OBJECT_UNLOCK(self);
@@ -2136,6 +2142,7 @@ static void aw_start(GstMrAlignWatch* self) {
     r->input = input;
     r->sparse = sparse;
     r->hold_on_eos = hold;
+    r->common_stall = common;
     gst_segment_init(&r->in_segment, GST_FORMAT_UNDEFINED);
     /* A seed into a running group slews from now; a late joiner catches up (B-80). */
     r->member = PaceRegistry::global().join(key, seed, (int64_t)fall_after, now);
@@ -2243,6 +2250,11 @@ static void aw_set_property(GObject* object, guint prop_id, const GValue* value,
             self->hold_on_eos = g_value_get_boolean(value);
             GST_OBJECT_UNLOCK(self);
             break;
+        case PROP_COMMON_STALL:
+            GST_OBJECT_LOCK(self);
+            self->common_stall = g_value_get_boolean(value);
+            GST_OBJECT_UNLOCK(self);
+            break;
         case PROP_SEED_LATENESS:
             GST_OBJECT_LOCK(self);
             self->seed_lateness = g_value_get_int64(value);
@@ -2337,6 +2349,11 @@ static void aw_get_property(GObject* object, guint prop_id, GValue* value, GPara
             g_value_set_boolean(value, self->hold_on_eos);
             GST_OBJECT_UNLOCK(self);
             break;
+        case PROP_COMMON_STALL:
+            GST_OBJECT_LOCK(self);
+            g_value_set_boolean(value, self->common_stall);
+            GST_OBJECT_UNLOCK(self);
+            break;
         case PROP_SEED_LATENESS:
             GST_OBJECT_LOCK(self);
             g_value_set_int64(value, self->seed_lateness);
@@ -2398,6 +2415,7 @@ static void gst_mralignwatch_init(GstMrAlignWatch* self) {
     self->input = NULL;
     self->sparse = FALSE;
     self->hold_on_eos = FALSE;
+    self->common_stall = TRUE;
     self->seed_lateness = -1;
     self->fall_after = DEFAULT_FALL_AFTER;
     g_mutex_init(&self->lock);
@@ -2461,6 +2479,14 @@ static void gst_mralignwatch_class_init(GstMrAlignWatchClass* klass) {
                              "Turn EOS into absence until a flush or NULL, so the aggregator "
                              "keeps running on gaps; else EOS is forwarded.",
                              FALSE, at_start));
+    g_object_class_install_property(
+        gobject_class, PROP_COMMON_STALL,
+        g_param_spec_boolean("common-stall", "Common stall",
+                             "An input silent past W while no other input of its pace group "
+                             "flows is held as a common stall, up to the 4 s ceiling (B-243); "
+                             "false: it is absent at W and gapped like one that stops alone "
+                             "(B-268: an N-1 mix whose only input stops).",
+                             TRUE, at_start));
     g_object_class_install_property(
         gobject_class, PROP_SEED_LATENESS,
         g_param_spec_int64("seed-lateness", "Seed lateness (ns)",

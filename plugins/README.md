@@ -2747,7 +2747,7 @@ one (house-clock design §6 item 4, ADR-0029 Phase 2). The engine's piece is
 put one in front of every pad of the aggregator, in place of the queue.
 
 ```
-<input> ! mralignwatch name=<agg>_aw_<x> aligner=<agg> input=<label> [hold-on-eos=true] [sparse=true] [seed-lateness=<ns>] ! <agg>.sink_<i>
+<input> ! mralignwatch name=<agg>_aw_<x> aligner=<agg> input=<label> [hold-on-eos=true] [common-stall=false] [sparse=true] [seed-lateness=<ns>] ! <agg>.sink_<i>
 audiomixer name=<agg> latency=0 start-time-selection=first ! …     (or audiointerleave; mpegtsmux latency=0)
 ```
 
@@ -2795,6 +2795,15 @@ blocks upstream when full and never drops. Rules:
   an aligned mixer's output stops while it waits for one of its own inputs or
   raises its pace, which is not silence. n1-mixer-302m's matrix links and
   audio-processing's channels fed by a mix use 500 ms.
+- **`common-stall=false`** where an input may be the only one of its pace
+  group that flows. By default (B-243) an input silent past W while no other
+  input of its group flows is a common stall: it is held, with no absence and
+  no gaps, up to 4 s, and when the hold ends the mix catches up in one burst
+  stamped from the start of the silence: a step of up to 4 s in the output's
+  lateness, which a network output downstream keeps as its delay. With `false` it is absent at W and gapped like an input that
+  stops alone, and its return is discarded as stale (B-268).
+  n1-mixer-302m sets it on every aligner (an N-1 output mix of two inputs has
+  one member); muxers and every other fan-in keep the default.
 - **`seed-lateness`** (ns): the source's `seedLatenessMs` from
   `getModuleBusSources`, the producer's output lateness while it runs, so the
   pace starts at what that input needs and a joiner later than the pace keeps
