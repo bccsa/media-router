@@ -215,6 +215,7 @@ export {
 } from './clock/houseClockProperty.js';
 // The network egress's house-time writer, its reports and rows (WI-P5-10).
 export {
+    EGRESS_DELAY_RAMP_KEY,
     EGRESS_DELAY_RECOVER_KEY,
     EGRESS_ELEMENT,
     EGRESS_EVENT,

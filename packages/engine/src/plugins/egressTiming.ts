@@ -2,6 +2,8 @@
 // fragment and its bus reports, and EgressTimingReporter, which reads the writer's messages for
 // the timing section's rows, the `net-time` badge, part 10's warnings and its log lines.
 import {
+    EGRESS_DELAY_RAMP_KEY,
+    EGRESS_DELAY_RAMP_PPM,
     EGRESS_DELAY_RECOVER_KEY,
     EGRESS_DELAY_RECOVER_MAX_S,
     EGRESS_DELAY_RECOVER_MIN_S,
@@ -10,7 +12,7 @@ import {
 import type { HouseClockFields } from '../clock/houseClockProperty.js';
 import type { BusReport } from './PluginModule.js';
 
-export { EGRESS_DELAY_RECOVER_KEY };
+export { EGRESS_DELAY_RAMP_KEY, EGRESS_DELAY_RECOVER_KEY };
 
 /** `name=` of every egress module's writer: the house-clock binding and the stats address it. */
 export const EGRESS_ELEMENT = 'egress';
@@ -37,21 +39,25 @@ function recoverAfterMs(s: unknown): number {
 /** `mrtsegress name=<name> house-clock="…" timeline-id=<16 hex>`; `houseClock` is
  *  GstPluginBase.houseClockProperty()'s, `timelineId` its egressTimelineId() (p5-20).
  *  `recoverAfterS` is the module's `egressDelayRecoverS` (B-265): above 0 it adds
- *  `d-e-recover-after-ms`; off, the string is what it always was. */
+ *  `d-e-recover-after-ms`. `rampDown` is its `egressDelayRampDown` (B-269): exactly true adds
+ *  `d-e-ramp-ppm`. Both off, the string is what it always was. */
 export function buildEgressWriter({
     name = EGRESS_ELEMENT,
     houseClock,
     timelineId,
     recoverAfterS,
+    rampDown,
 }: {
     name?: string;
     houseClock: string;
     timelineId: string;
     recoverAfterS?: unknown;
+    rampDown?: unknown;
 }): string {
     const recoverMs = recoverAfterMs(recoverAfterS);
     const recover = recoverMs ? ` d-e-recover-after-ms=${recoverMs}` : '';
-    return `mrtsegress name=${name} ${houseClock} timeline-id=${timelineId}${recover}`;
+    const ramp = rampDown === true ? ` d-e-ramp-ppm=${EGRESS_DELAY_RAMP_PPM}` : '';
+    return `mrtsegress name=${name} ${houseClock} timeline-id=${timelineId}${recover}${ramp}`;
 }
 
 /** The writer's two messages, as `mrtsegress-stats:<name>` and `mrtsegress-event:<name>`. */
@@ -297,6 +303,19 @@ export class EgressTimingReporter {
                         ? `Egress D_e ${from} → ${to} ms (lateness ${lateness} ms): receivers skip about ${from - to} ms`
                         : `Egress D_e ${from} → ${to} ms (gap ${ms(num(e, 'gap-ns'))} ms)`;
                 return [{ level: 'info', obj, msg }];
+            }
+            case 'd-e-ramp': {
+                // B-269: no step. D_e falls from here to its target at the ramp rate, the PCR that much
+                // fast; the stats carry it as it goes. Not a change toward "unstable".
+                p.atMax = false;
+                const mins = Math.max(1, Math.round((from - to) / (EGRESS_DELAY_RAMP_PPM * 0.06)));
+                return [
+                    {
+                        level: 'info',
+                        obj,
+                        msg: `Egress D_e ramping ${from} → ${to} ms (lateness ${lateness} ms), about ${mins} min; nothing skipped`,
+                    },
+                ];
             }
             case 'd-e-max':
                 p.atMax = true;

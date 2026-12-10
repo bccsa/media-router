@@ -243,6 +243,19 @@ describe('the sender timeline id on the writer (p5-20)', () => {
         expect(build(0)).not.toContain('d-e-recover');
         expect(build(60)).toContain(' timeline-id=0000000000000000 d-e-recover-after-ms=60000 ! ');
     });
+
+    it('gives the writer d-e-ramp-ppm only when Egress Delay Ramp-down is on (B-269)', () => {
+        const { module } = makeModule();
+        const build = (on: unknown) => {
+            module.config = {
+                destinations: [{ host: '239.0.0.1', port: 5000 }],
+                egressDelayRampDown: on,
+            };
+            return module.buildPipeline(module.config).pipeline as string;
+        };
+        expect(build(false)).not.toContain('d-e-ramp');
+        expect(build(true)).toContain(' timeline-id=0000000000000000 d-e-ramp-ppm=60 ! ');
+    });
 });
 
 describe('MpegTsIpOutputModule on the egress writer (WI-P5-10)', () => {

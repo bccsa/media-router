@@ -1,5 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import {
+    EGRESS_DELAY_RAMP_KEY,
+    EGRESS_DELAY_RAMP_PPM,
     EGRESS_DELAY_RECOVER_KEY,
     withEgressTimingSettings,
     withIngestTimingSettings,
@@ -17,7 +19,11 @@ const props = (schema: Record<string, unknown>) =>
 describe('withEgressTimingSettings (B-265)', () => {
     it('adds Egress Delay Recovery: whole seconds, 0 (off) by default, up to 600 s, applied at start', () => {
         const schema = withEgressTimingSettings(base());
-        expect(Object.keys(props(schema))).toEqual(['port', EGRESS_DELAY_RECOVER_KEY]);
+        expect(Object.keys(props(schema))).toEqual([
+            'port',
+            EGRESS_DELAY_RECOVER_KEY,
+            EGRESS_DELAY_RAMP_KEY,
+        ]);
         const p = props(schema)[EGRESS_DELAY_RECOVER_KEY];
         expect(p).toMatchObject({
             type: 'integer',
@@ -35,6 +41,24 @@ describe('withEgressTimingSettings (B-265)', () => {
         expect(help).toContain('Receivers skip the amount it drops by, once');
         expect(help).toContain('talkback and return feeds');
         expect(help).toContain('0 = off');
+    });
+
+    it('adds Egress Delay Ramp-down (B-269): a toggle, off by default, applied at start, at a fixed 60 ppm', () => {
+        const p = props(withEgressTimingSettings(base()))[EGRESS_DELAY_RAMP_KEY];
+        expect(EGRESS_DELAY_RAMP_KEY).toBe('egressDelayRampDown');
+        expect(p).toMatchObject({
+            type: 'boolean',
+            default: false,
+            title: 'Egress Delay Ramp-down',
+        });
+        expect(p['x-live']).toBeUndefined();
+        // Restamp receivers warn past 100 ppm and relock past about 150 ppm: the rate stays well under.
+        expect(EGRESS_DELAY_RAMP_PPM).toBe(60);
+        const help = p.description as string;
+        expect(help).toContain('for a minute');
+        expect(help).toContain('about 4 ms a minute');
+        expect(help).toContain('Nothing is skipped');
+        expect(help).toContain('Leave off for hardware decoders');
     });
 
     it('copies: the manifest schema is untouched, and the key is defined once', () => {

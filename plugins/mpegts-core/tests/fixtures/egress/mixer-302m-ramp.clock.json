@@ -1,0 +1,37 @@
+{
+ "clock": {
+  "disciplined": true,
+  "eNs": "1760283215123456789",
+  "errorUs": null,
+  "gm": "2C-CF-67-FF-FE-76-E6-69",
+  "known": true,
+  "ptpDomain": 0,
+  "seq": 3,
+  "source": 3,
+  "taiOffsetS": 37,
+  "traceable": true
+ },
+ "config": {
+  "rampAfterMs": 500,
+  "rampPpm": 100000
+ },
+ "input": "cap-mixer-302m-house.ts",
+ "lateness": [
+  [
+   0,
+   60
+  ],
+  [
+   500,
+   60
+  ],
+  [
+   1700,
+   1160
+  ],
+  [
+   2900,
+   60
+  ]
+ ]
+}

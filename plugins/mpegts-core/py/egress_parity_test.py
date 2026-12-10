@@ -190,10 +190,28 @@ def cases():
     out.append(Case("gen-recover", g20, rec))
     out.append(Case("gen-recover-c188", g20, rec, None, 188))
     out.append(Case("gen-recover-off", g20, rt.spec(lateness=rt.RECOVER_LATENESS)))
+    g25 = _gen("g25", "--duration", "25")
+    rmp = rt.spec(lateness=rt.RECOVER_LATENESS, config=rt.RAMP_CONFIG)
+    out.append(Case("gen-de-ramp", g25, rmp))
+    out.append(Case("gen-de-ramp-c188", g25, rmp, None, 188))
+    out.append(Case("gen-de-ramp-recover", g25, rt.spec(lateness=((0, 100), (3000, 100), (3020, 400),
+                                                                   (3040, 100)),
+                                                         config={**rt.RAMP_CONFIG, "recoverAfterMs": 2000})))
+    # The recover's window longer than the ramp's: the ramp starts, then the recover steps mid-ramp.
+    out.append(Case("gen-de-ramp-recover-mid", g25, rt.spec(lateness=rt.RECOVER_LATENESS,
+                                                             config={**rt.RAMP_CONFIG,
+                                                                     "recoverAfterMs": 4000})))
+    out.append(Case("gen-de-ramp-mpts", os.path.join(FIX, "syn-mpts-two-programs.ts"), rt.spec(
+        lateness=((0, 100), (1000, 100), (1020, 900), (1040, 100)),
+        config={"rampPpm": 100000, "rampAfterMs": 500})))
     gm = rt.fixture("syn-gap-marker.ts")
     sd, sb = rt.small_gap(gm, ec.read_bus(os.path.join(FIX, "syn-gap-marker.bus.jsonl")))
     out.append(Case("gen-small-gap", _write("gsg.ts", sd),
                     rt.spec(lateness=((0, 1100), (2900, 1100), (2950, 200))), sb))
+    # B-269: the same 4 ms marker at 1005 s lands mid-ramp, under one step: no lowering.
+    out.append(Case("gen-small-gap-ramp", _write("gsg.ts", sd),
+                    rt.spec(lateness=((0, 1100), (2900, 1100), (2950, 200)),
+                            config={"rampPpm": 100000, "rampAfterMs": 500}), sb))
     wrap = os.path.join(FIX, "syn-wrap-33bit.ts")
     with open(wrap, "rb") as f:
         wd = f.read()

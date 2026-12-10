@@ -2,6 +2,7 @@ import {
     GstPluginBase,
     buildBusSrc,
     buildEgressWriter,
+    EGRESS_DELAY_RAMP_KEY,
     EGRESS_DELAY_RECOVER_KEY,
     egressBusReports,
     EGRESS_ELEMENT,
@@ -112,6 +113,7 @@ export class RistOutputModule extends GstPluginBase {
                 houseClock: this.houseClockProperty(),
                 timelineId: this.egressTimelineId(),
                 recoverAfterS: this.config[EGRESS_DELAY_RECOVER_KEY],
+                rampDown: this.config[EGRESS_DELAY_RAMP_KEY],
             }),
             withLatenessTap('lat_egress', `mrristsink name=${RIST_SINK} ${props.join(' ')}`),
         ].join(' ! ');

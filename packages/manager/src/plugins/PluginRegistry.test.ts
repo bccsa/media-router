@@ -317,7 +317,8 @@ describe('PluginRegistry', () => {
                         smoothingCooldownMin: COOLDOWN,
                     },
                 },
-                // An egress gains Egress Delay Recovery only (B-265; egressTimingSettings.test.ts).
+                // An egress gains Egress Delay Recovery (B-265) and Ramp-down (B-269) only
+                // (egressTimingSettings.test.ts).
                 out: {
                     type: 'object',
                     properties: {
@@ -325,6 +326,10 @@ describe('PluginRegistry', () => {
                         egressDelayRecoverS: expect.objectContaining({
                             type: 'integer',
                             default: 0,
+                        }),
+                        egressDelayRampDown: expect.objectContaining({
+                            type: 'boolean',
+                            default: false,
                         }),
                     },
                 },
@@ -340,6 +345,7 @@ describe('PluginRegistry', () => {
                 expect(props).not.toHaveProperty('pidTrimsMs');
                 expect(props).not.toHaveProperty('smoothingCooldownMin');
                 expect(props).toHaveProperty('egressDelayRecoverS');
+                expect(props).toHaveProperty('egressDelayRampDown');
             }
             const srtIn = (all.find((p) => p.pluginId === 'srt-input')!.configSchema as any)
                 .properties;
@@ -347,6 +353,7 @@ describe('PluginRegistry', () => {
             expect(srtIn).toHaveProperty('pidTrimsMs');
             expect(srtIn).toHaveProperty('smoothingCooldownMin');
             expect(srtIn).not.toHaveProperty('egressDelayRecoverS');
+            expect(srtIn).not.toHaveProperty('egressDelayRampDown');
         });
 
         it('on the real manifests: Smoothing Cooldown on the three network ingests, not the four captures', () => {

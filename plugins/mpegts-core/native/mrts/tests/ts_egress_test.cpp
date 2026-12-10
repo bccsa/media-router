@@ -3,6 +3,7 @@
 // is egress_parity_test.py's.
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <functional>
@@ -736,6 +737,305 @@ void test_recover() {
           r0.out == r1.out && count(r0.ev, EgressEvent::Kind::d_e_recover) == 0 && r0.out != r.out);
 }
 
+// --- B-269: the opt-in ramp (py/egress_ref_test.py case_ramp's twin) ------------------------------
+
+EgressConfig ramp_cfg(int64_t ppm = 100000, int64_t after_ms = 2000) {
+    EgressConfig c;
+    c.ramp_ppm = ppm;                            // 100000: 0.1 ms a ms
+    c.ramp_after_ns = after_ms * MS;
+    return c;
+}
+
+std::vector<Fed> ramps(const std::vector<Fed>& f) {
+    std::vector<Fed> r;
+    for (const Fed& x : f)
+        if (x.c.kind == EgressDelay::Kind::ramp) r.push_back(x);
+    return r;
+}
+
+bool is(const Fed& f, int64_t t_ms, EgressDelay::Kind k, int64_t from_ms, int64_t to_ms, int64_t lam_ms) {
+    return f.t_ms == t_ms && f.c.kind == k && f.c.from_ns == from_ms * MS && f.c.to_ns == to_ms * MS &&
+           f.c.lateness_ns == lam_ms * MS;
+}
+
+// A raise at content 1 s, its ramp (0.1 ms a ms) from about 5 s, then content [7 s, 12 s) never
+// comes and the element's timer fills it (egress_ref_test.py's _ramp_silence).
+struct RampSilence {
+    Bytes out;
+    std::map<size_t, int64_t> tick_at;           // output packet index -> clock reading of its tick
+    std::map<int64_t, int64_t> st;               // clock reading -> d_e_ns after that tick
+};
+
+RampSilence ramp_silence() {
+    const Bytes in = ts_gen::egress(15 * SEC, false, false);
+    const Content c(in);
+    const int64_t c0 = c.at(0), lo = c0 + 7 * SEC, hi = c0 + 12 * SEC;
+    EgressCore core(ramp_cfg());
+    core.set_clock(clock_e());
+    RampSilence r;
+    int64_t last = 0;
+    bool held = false;
+    for (size_t off = 0; off < in.size(); off += 1316) {
+        const size_t n = std::min<size_t>(1316, in.size() - off);
+        const int64_t at = c.at((int64_t)off);
+        if (at >= lo && at < hi) {
+            held = true;
+            continue;
+        }
+        const int64_t now = at + (at >= c0 + SEC && at < c0 + SEC + 20 * MS ? 1500 * MS : 100 * MS);
+        for (int64_t due; held && (due = core.pcr_due_at()) < now;) {
+            const int64_t t = std::max(due, last);
+            const EgressResult& res = core.tick(t);
+            if (res.edits().empty()) break;
+            const size_t first = r.out.size() / PKT;
+            res.apply(r.out);
+            for (size_t k = first; k < r.out.size() / PKT; k++) r.tick_at[k] = t;
+            EgressStats es;
+            core.stats(1, &es);
+            r.st[t] = es.d_e_ns;
+            last = t;
+        }
+        held = false;
+        core.process(in.data() + off, n, now).apply(r.out);
+        core.take_events();
+        last = now;
+    }
+    return r;
+}
+
+void test_ramp() {
+    using K = EgressDelay::Kind;
+    const EgressConfig dflt;
+    EgressDelay off;
+    const auto f0 = feed(off, after_raise(flat(100), 200000));
+    CHECK("ramp: off by default (ramp_ppm 0, ramp_after 60 s): a raised D_e with low lateness never moves, the "
+          "descriptor declares D_e exactly",
+          dflt.ramp_ppm == 0 && dflt.ramp_after_ns == 60 * SEC && f0.size() == 2 && off.d_e() == 3650 * MS &&
+              !off.ramping() && off.published() == off.d_e());
+
+    EgressDelay d(ramp_cfg());
+    const auto f1 = feed(d, after_raise(flat(100), 3020));
+    CHECK("ramp: one ramp 3650 -> need(100) = 250 ms once four whole 500 ms buckets have closed after the raise "
+          "(t 3000), not counted",
+          ramps(f1).size() == 1 && is(ramps(f1)[0], 3000, K::ramp, 3650, 250, 100) && d.changes() == 2 &&
+              d.ramping());
+    CHECK("ramp: at(t) holds before the start, falls 0.1 ms a ms from 3650 at t 3000, stops at 250 from t 37000",
+          d.at(2000 * MS) == 3650 * MS && d.at(3000 * MS) == 3650 * MS && d.at(3001 * MS) == 3650 * MS - 100000 &&
+              d.at(13000 * MS) == 2650 * MS && d.at(36999 * MS) == 250 * MS + 100000 && d.at(37000 * MS) == 250 * MS &&
+              d.at(50000 * MS) == 250 * MS);
+    const auto f1b = feed(d, {{13010, 100}});
+    const int64_t pub = d.published();
+    std::vector<std::pair<int64_t, int64_t>> rest;
+    for (int64_t t = 13020; t < 40000; t += 20) rest.emplace_back(t, 100);
+    const auto f1c = feed(d, rest);
+    CHECK("ramp: mid-ramp the descriptor declares D_e floored to the step (2649 -> 2640 ms); the ramp reaches "
+          "250 ms and stops there with no event",
+          f1b.empty() && pub == 2640 * MS && f1c.empty() && d.d_e() == 250 * MS && !d.ramping() &&
+              d.published() == 250 * MS);
+
+    EgressDelay rr(ramp_cfg());
+    const auto f2 = feed(rr, after_raise([](int64_t t) { return t == 10000 ? int64_t(3000) : int64_t(100); }, 15000));
+    CHECK("ramp: a raise mid-ramp steps from where the ramp had got to (2950 -> 3150 at t 10000); the next ramp "
+          "starts a whole window later (t 12000)",
+          f2.size() == 5 && is(f2[2], 3000, K::ramp, 3650, 250, 100) && is(f2[3], 10000, K::raise, 2950, 3150, 3000) &&
+              is(f2[4], 12000, K::ramp, 3150, 250, 100) && rr.changes() == 3);
+
+    EgressDelay hi(ramp_cfg());
+    auto lam3 = [](int64_t t) { return t >= 20020 && t < 22000 ? int64_t(1850) : int64_t(100); };
+    const auto f3 = feed(hi, after_raise(lam3, 21000));
+    const int64_t held = hi.d_e();
+    std::vector<std::pair<int64_t, int64_t>> more;
+    for (int64_t t = 21000; t < 30000; t += 20) more.emplace_back(t, lam3(t));
+    const auto r3 = ramps(feed(hi, more));
+    CHECK("ramp: a target that rises past the D_e reached (need(1850) = 2000 > 1948 ms at t 20020) finishes on the "
+          "step below and holds at 1940 ms, no raise, no event; once 1850 leaves the window a ramp 1940 -> 250",
+          f3.size() == 3 && held == 1940 * MS && r3.size() == 1 && r3[0].c.from_ns == 1940 * MS &&
+              r3[0].c.to_ns == 250 * MS && r3[0].t_ms >= 24000 && r3[0].t_ms <= 24600);
+
+    EgressDelay gp(ramp_cfg());
+    auto pts = after_raise(flat(100), 10020);
+    pts.emplace_back(10010, 100);
+    feed(gp, pts);
+    gp.on_gap(10010 * MS, 12 * MS);
+    const auto f4 = feed(gp, {{10020, 100}});
+    const bool mid = gp.ramping();
+    gp.on_gap(12000 * MS, 600 * MS);
+    const auto f5 = feed(gp, {{12000, 100}});
+    CHECK("ramp: mid-ramp a gap lowers by whole steps only (12 ms at 2948 ms: no move, the ramp runs on); a 600 ms "
+          "gap lowers 2750 -> 2150 as a step and ends the ramp",
+          f4.empty() && mid && f5.size() == 1 && is(f5[0], 12000, K::lower, 2750, 2150, 100) &&
+              f5[0].c.gap_ns == 600 * MS && !gp.ramping());
+
+    EgressConfig rc = ramp_cfg();
+    rc.recover_after_ns = 2000 * MS;
+    EgressDelay rv(rc), sm(rc);
+    const auto f6 = feed(rv, after_raise(flat(100), 5000));
+    std::vector<std::pair<int64_t, int64_t>> small = {{0, 0}, {1000, 300}};
+    for (int64_t t = 1020; t < 5000; t += 20) small.emplace_back(t, 0);
+    const auto f7 = feed(sm, small);
+    CHECK("ramp: with recover set, an excess of 500 ms or more recovers (one step, no ramp); under it "
+          "(450 -> 150 ms) ramps",
+          f6.size() == 3 && f6[2].c.kind == K::recover && rv.d_e() == 250 * MS && f7.size() == 3 &&
+              is(f7[2], 3000, K::ramp, 450, 150, 0));
+
+    EgressConfig mc = ramp_cfg();
+    mc.max_ns = 2000 * MS;
+    EgressDelay mx(mc);
+    const auto f8 = feed(mx, after_raise([](int64_t t) { return t == 5000 ? int64_t(3500) : int64_t(100); }, 6000));
+    std::vector<std::pair<int64_t, K>> got;
+    for (const Fed& x : f8) got.emplace_back(x.t_ms, x.c.kind);
+    const std::vector<std::pair<int64_t, K>> want = {{0, K::start}, {1000, K::raise}, {1000, K::max},
+                                                     {3000, K::ramp}, {5000, K::raise}, {5000, K::max}};
+    CHECK("ramp: from held at max a ramp clears the episode; the next raise past max (from 1800 ms) reports "
+          "d-e-max again",
+          got == want && f8[4].c.from_ns == 1800 * MS);
+
+    EgressDelay ho(ramp_cfg());
+    auto hole = after_raise(flat(100), 40000);
+    hole.erase(std::remove_if(hole.begin(), hole.end(), [](const auto& p) { return p.first >= 5000 && p.first < 6200; }),
+               hole.end());
+    const auto f9 = feed(ho, hole);
+    CHECK("ramp: a bucket with no timing PES mid-ramp restarts the window but keeps the target: one ramp, to "
+          "250 ms by t 37000",
+          ramps(f9).size() == 1 && ho.d_e() == 250 * MS && !ho.ramping());
+
+    EgressDelay slow(ramp_cfg(1));
+    feed(slow, after_raise(flat(100), 3020));
+    CHECK("ramp: at(t) far past the end is the target (no overflow at 1 ppm)",
+          slow.ramping() && slow.at(INT64_MAX / 2) == 250 * MS && slow.at(3000 * MS + SEC) == 3650 * MS - 1000);
+
+    EgressConfig rvc = ramp_cfg();
+    rvc.recover_after_ns = 4000 * MS;
+    EgressDelay rm(rvc);
+    const auto f10 = feed(rm, after_raise(flat(100), 6000));
+    CHECK("ramp: a recover mid-ramp (recover 4 s, ramp 2 s) steps from where the ramp had got to (3450 -> 250 at "
+          "t 5000) and ends the ramp: D_e stays at 250",
+          f10.size() == 4 && is(f10[2], 3000, K::ramp, 3650, 250, 100) && is(f10[3], 5000, K::recover, 3450, 250, 100) &&
+              rm.d_e() == 250 * MS && !rm.ramping() && rm.at(6000 * MS) == 250 * MS);
+
+    EgressDelay lo(ramp_cfg());
+    const auto f11 = feed(lo, after_raise([](int64_t t) { return t < 3000 ? int64_t(600) : int64_t(100); }, 40000));
+    CHECK("ramp: a target that falls mid-ramp (need(600) = 750, then need(100) = 250 once 600 leaves the window at "
+          "t 5000) moves the ramp's end on the same line: one ramp, D_e ends at 250 ms",
+          f11.size() == 3 && is(f11[2], 3000, K::ramp, 3650, 750, 600) && lo.d_e() == 250 * MS && !lo.ramping());
+
+    EgressDelay ms(mc);
+    const auto f12 = feed(ms, after_raise([](int64_t t) { return t == 3020 ? int64_t(1990) : int64_t(100); }, 3100));
+    ms.on_gap(3110 * MS, 9 * MS);
+    const auto f12b = feed(ms, {{3120, 100}});
+    CHECK("ramp: a raise to max from just under it mid-ramp (1998 ms at t 3020) is held, not a flagged step of "
+          "2 ms: d-e-max alone, D_e stays at 1998 ms; held there, a 9 ms gap lowers nothing (not 1998 -> 1990)",
+          f12.size() == 5 && is(f12[3], 3000, K::ramp, 2000, 250, 100) && is(f12[4], 3020, K::max, 1998, 1998, 1990) &&
+              f12b.empty() && ms.changes() == 2 && ms.d_e() == 1998 * MS && !ms.ramping());
+
+    EgressConfig fc = ramp_cfg();
+    fc.floor_ns = 255 * MS;
+    EgressDelay fo(fc);
+    const auto f13 = feed(fo, after_raise([](int64_t t) { return t >= 36920 ? int64_t(200) : int64_t(100); }, 40000));
+    CHECK("ramp: with a floor off the step (255 ms), a target that rises past the D_e reached (258 ms at t 36920) "
+          "finishes at the floor, not on the step under it",
+          f13.size() == 3 && f13[2].c.kind == K::ramp && fo.d_e() == 255 * MS && !fo.ramping());
+
+    {
+        const RampSilence rs = ramp_silence();
+        const Walk sw(rs.out);
+        struct Row {
+            int64_t t, implied, decl;
+            bool disc;
+        };
+        std::vector<Row> rows;
+        int64_t decl = -1;
+        int tick_pmts = 0;
+        for (const Rec& x : sw.recs) {
+            const auto it = rs.tick_at.find(x.idx);
+            HouseTimeDecl dd;
+            if (x.kind == Rec::pmt) {
+                if (decl_of(x, &dd)) decl = pts90k_to_ns(dd.d_e_90k);
+                if (it != rs.tick_at.end()) tick_pmts++;
+            } else if (x.kind == Rec::pcr && it != rs.tick_at.end()) {
+                const int64_t t = it->second;
+                const int64_t d27 = ((ns_to_pcr27(t + E1) - x.pcr27) % PCR_MODULO + PCR_MODULO) % PCR_MODULO;
+                rows.push_back({t, d27 * 1000 / 27, decl, x.disc});
+            }
+        }
+        bool ok = rows.size() > 100;
+        for (const Row& w : rows) {
+            ok = ok && !w.disc && w.implied - w.decl >= -100 && w.implied - w.decl < 10 * MS + 100;
+            const auto s = rs.st.find(w.t);
+            ok = ok && s != rs.st.end() && std::llabs(s->second - w.implied) <= 100;
+        }
+        ok = ok && std::llabs((rows.front().implied - rows.back().implied) - (rows.back().t - rows.front().t) / 10) <= 200;
+        CHECK("ramp: through a 5 s silence the timer's PCRs follow the ramp's line (0.1 ms a ms), unflagged; the "
+              "descriptor follows them, a PMT per 10 ms (never above the PCR's D_e, never a step below); d_e_ns too",
+              ok && tick_pmts >= 45);
+    }
+
+    // The core: a raise, then quiet; the ramp's PMTs one version on each 10 ms, no flagged PCR.
+    const Bytes in = ts_gen::egress(25 * SEC, false, false);
+    const auto lat = ramp({{0, 100}, {3000, 100}, {3020, 1500}, {3040, 100}});
+    const Run r = replay(in, lat, 1316, clock_e(), ramp_cfg());
+    std::vector<EgressEvent> rl;
+    std::vector<int64_t> steps;
+    for (const EgressEvent& e : r.ev) {
+        if (e.kind == EgressEvent::Kind::d_e_ramp) rl.push_back(e);
+        if ((e.kind == EgressEvent::Kind::d_e_start || e.kind == EgressEvent::Kind::d_e_raise ||
+             e.kind == EgressEvent::Kind::d_e_lower || e.kind == EgressEvent::Kind::d_e_recover) &&
+            e.from_ns != e.to_ns)
+            steps.push_back(e.to_ns);
+    }
+    const int64_t end = r.st[0].d_e_ns;
+    bool targets = !rl.empty() && rl[0].from_ns == steps.back();
+    for (const EgressEvent& e : rl) targets = targets && e.to_ns == ceil10(e.lateness_ns + 150 * MS + 1200 * 1000);
+    CHECK("ramp: in the core, d-e-ramp events from the raise's D_e, each to ceil10(peak + margin + |eps|); not "
+          "counted; D_e ends at the last one's target",
+          rl.size() == 2 && targets && r.st[0].d_e_changes == steps.size() && end == rl.back().to_ns);
+    const Walk w(r.out);
+    std::vector<int64_t> flagged_d, ramp_drops;
+    int last_v = -1, flagged = 0;
+    int64_t last_d = -1;
+    size_t first_ramp = SIZE_MAX;
+    bool versions = true;
+    for (size_t k = 0; k < w.recs.size(); k++) {
+        const Rec& x = w.recs[k];
+        if (x.kind == Rec::pcr && x.pid == 0x100 && x.disc) flagged++;
+        if (x.kind != Rec::pmt) continue;
+        HouseTimeDecl dd;
+        const int64_t de = decl_of(x, &dd) ? pts90k_to_ns(dd.d_e_90k) : -1;
+        if (last_v >= 0 && x.pmt_v.version != last_v) {
+            versions = versions && x.pmt_v.version == (last_v + 1) % 32;
+            const bool disc = k + 1 < w.recs.size() && w.recs[k + 1].kind == Rec::pcr && w.recs[k + 1].disc;
+            if (disc) {
+                flagged_d.push_back(de);
+            } else {
+                ramp_drops.push_back(last_d - de);
+                first_ramp = std::min(first_ramp, x.idx);
+            }
+        }
+        last_v = x.pmt_v.version;
+        last_d = de;
+    }
+    bool rising = true;
+    int64_t prev = -1;
+    int n = 0;
+    for (const Rec& x : w.recs) {
+        if (x.kind != Rec::pcr || x.pid != 0x100 || x.idx <= first_ramp) continue;
+        if (prev >= 0) {
+            const int64_t dd = ((x.pcr27 - prev) % PCR_MODULO + PCR_MODULO) % PCR_MODULO;
+            rising = rising && dd > 0 && dd < PCR_MODULO / 2;
+        }
+        prev = x.pcr27;
+        n++;
+    }
+    const bool drops10 = std::all_of(ramp_drops.begin(), ramp_drops.end(), [](int64_t v) { return v == 10 * MS; });
+    CHECK("ramp: each step a PMT then a flagged PCR; the ramp a PMT per 10 ms down and no flagged PCR; from the "
+          "first ramp PMT the PCR only rises; DTS - PCR >= headroom",
+          versions && flagged == (int)steps.size() && (int64_t)ramp_drops.size() == (rl[0].from_ns - end) / (10 * MS) &&
+              drops10 && rising && n > 1 && dts_pcr_min(r.out, 0x100) >= 20 * MS);
+    const Run r0 = replay(in, lat), r1 = replay(in, lat, 1316, clock_e(), ramp_cfg(0));
+    CHECK("ramp: ramp_ppm 0 is byte for byte the default, with no d-e-ramp",
+          r0.out == r1.out && count(r0.ev, EgressEvent::Kind::d_e_ramp) == 0 && r0.out != r.out);
+}
+
 void test_gap_marker() {
     std::string bus;
     const Bytes in = ts_gen::gap_marker(&bus);
@@ -1085,6 +1385,7 @@ int main() {
     test_d_e();
     test_delay_unit();
     test_recover();
+    test_ramp();
     test_gap_marker();
     test_descriptor_relay();
     test_reepoch();
