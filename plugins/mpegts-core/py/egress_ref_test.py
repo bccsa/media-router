@@ -1229,6 +1229,264 @@ def case_descriptor_dropped():
     ]
 
 
+def _first_payload_pusi(out):
+    """Every PID's first payload packet in the output starts a PES (nothing headless resumes)."""
+    seen = {}
+    for i in range(0, len(out) - PKT + 1, PKT):
+        p = out[i:i + PKT]
+        pid = (p[1] & 0x1F) << 8 | p[2]
+        if pid in (0, ec.PID_NULL) or not p[3] & 0x10 or pid in seen:
+            continue
+        seen[pid] = bool(p[1] & 0x40)
+    return all(seen.values())
+
+
+def _pid(p):
+    return (p[1] & 0x1F) << 8 | p[2]
+
+
+def _pkts(data):
+    return [data[i:i + PKT] for i in range(0, len(data) - PKT + 1, PKT)]
+
+
+def _count(data, pid, payload=False):
+    return sum(1 for p in _pkts(data) if _pid(p) == pid and (not payload or p[3] & 0x10))
+
+
+def interleaved(data, es=(0x100, 0x101, 0x103)):
+    """The ES packets re-dealt over their own slots in proportion to each PID's count: each PID's
+    order kept, its PES overlapping the others' (as a real mux interleaves them)."""
+    ps = _pkts(data)
+    q = {pid: [p for p in ps if _pid(p) == pid] for pid in es}
+    done = {pid: 0 for pid in es}
+    out = []
+    for p in ps:
+        if _pid(p) not in es:
+            out.append(p)
+            continue
+        pid = min((x for x in es if done[x] < len(q[x])), key=lambda x: (done[x] + 1) / len(q[x]))
+        out.append(q[pid][done[pid]])
+        done[pid] += 1
+    return b"".join(out)
+
+
+def scrambled(data, pid):
+    """Every packet of pid marked scrambled (transport_scrambling_control 10)."""
+    d = bytearray(data)
+    for off in range(0, len(d) - PKT + 1, PKT):
+        if _pid(d[off:off + PKT]) == pid:
+            d[off + 3] |= 0x80
+    return bytes(d)
+
+
+def duplicated(data, pid=0x101, nth=3):
+    """pid's nth payload packet sent twice (2.4.3.3)."""
+    ps = _pkts(data)
+    k = [j for j, p in enumerate(ps) if _pid(p) == pid and p[3] & 0x10][nth]
+    return b"".join(ps[:k + 1] + [ps[k]] + ps[k + 1:])
+
+
+def timing_stops(data):
+    """data's video and audio cut after its first video PES: teletext alone goes on."""
+    seen, keep = 0, []
+    for p in _pkts(data):
+        if _pid(p) == 0x100 and p[1] & 0x40:
+            seen += 1
+        if _pid(p) in (0x100, 0x101) and seen >= 2:
+            continue
+        keep.append(p)
+    return b"".join(keep)
+
+
+def pcr_moved(data, at_ns):
+    """The PMT's PCR_PID moved from video (0x100) to audio (0x101) from at_ns of content on."""
+    d = bytearray(data)
+    anchors = ec.content_anchors(data)
+    c0 = anchors[0][1]
+    for off in range(0, len(d) - PKT + 1, PKT):
+        v = hr.parse_packet(bytearray(d[off:off + PKT]))
+        if v.pid != 0x1000 or not v.pusi or ec._interp(anchors, off) - c0 < at_ns:
+            continue
+        k = off + v.payload_off + 1 + d[off + v.payload_off]
+        ln = 3 + (((d[k + 1] & 0x0F) << 8) | d[k + 2])
+        d[k + 8], d[k + 9] = 0xE1, 0x01
+        d[k + 5] = (d[k + 5] & 0xC1) | (1 << 1)
+        d[k + ln - 4:k + ln] = ec.crc32_mpeg(bytes(d[k:k + ln - 4])).to_bytes(4, "big")
+    return bytes(d)
+
+
+def silence_in(data, at, to, chunk=1316):
+    """data's bus buffers with the fraction [at, to) of it never sent: a bus silence."""
+    return [{"off": o, "len": min(chunk, len(data) - o), "pts": None, "dts": None, "dur": None, "flags": 0}
+            for o in range(0, len(data), chunk) if not at <= o / len(data) < to]
+
+
+def split_cut(data):
+    """data cut just after the first half of its last split PES header: flush() emits it."""
+    ps = _pkts(data)
+    last = None
+    for j, p in enumerate(ps):
+        v = hr.parse_packet(bytearray(p))
+        if v is None or not v.pusi or v.payload_off >= PKT:
+            continue
+        h = hr.parse_pes_header(p, v.payload_off, PKT - v.payload_off)
+        if h is not None and not h.complete:
+            last = j
+    return b"".join(ps[:last + 1])
+
+
+def straddled(data, pid=0x103, at=40):
+    """pid's first PES begun before any video or audio packet and ended after the at-th of them: a
+    PES that straddles the skip's opener."""
+    ps = _pkts(data)
+    own = [j for j, p in enumerate(ps) if _pid(p) == pid]
+    k = next(n for n, j in enumerate(own[1:], 1) if ps[j][1] & 0x40)    # its first PES: own[:k]
+    first = set(own[:k])
+    head, tail = [ps[j] for j in own[:k - 1]], ps[own[k - 1]]
+    timing = [j for j, p in enumerate(ps) if _pid(p) in (0x100, 0x101)]
+    res, put = [], False
+    for j, p in enumerate(ps):
+        if j in first:
+            continue
+        if not put and _pid(p) in (0x100, 0x101):
+            res += head
+            put = True
+        res.append(p)
+        if j == timing[at]:
+            res.append(tail)
+    return b"".join(res)
+
+
+def _pes_seq(data, es):
+    """Per PID: its PES as (first payload's length, the payload after it), None for a headless one."""
+    out = {}
+    for p in _pkts(data):
+        pid = _pid(p)
+        if pid not in es or not p[3] & 0x10:
+            continue
+        off = 5 + p[4] if p[3] & 0x20 else 4
+        lst = out.setdefault(pid, [])
+        if p[1] & 0x40:
+            lst.append([PKT - off, b""])
+        elif lst and lst[-1] is not None:
+            lst[-1][1] += p[off:]
+        else:
+            lst.append(None)
+    return {pid: [None if x is None else tuple(x) for x in v] for pid, v in out.items()}
+
+
+def whole_pes(inp, out, es=(0x100, 0x101, 0x103)):
+    """Per PID, the output's PES are whole input PES, in order: a skip drops or keeps one entire."""
+    a, b = _pes_seq(inp, es), _pes_seq(out, es)
+    for pid, ys in b.items():
+        it = iter(a.get(pid, []))
+        if None in ys or not all(any(y == x for x in it) for y in ys):
+            return False
+    return bool(b)
+
+
+def case_start_skip():
+    """B-267 (#897 item 4): a start on a stale backlog drops it while it drains and starts D_e on
+    fresh content; a genuine lateness costs the settle window; a pause inside the backlog does not end
+    it; the bound holds wherever the skip is; PES go whole; the output's CC runs on strictly."""
+    a = gen("--duration", "10", "--audio-only")
+    av = gen("--duration", "10")
+    burst = ((0, 1900), (1870, 30))
+    out, lines, _c = run(a, spec(lateness=burst))
+    sk, st = ev(lines, "d-e-skip"), ev(lines, "d-e-start")
+    _o0, lines0, _c = run(a, spec(lateness=burst, config={"startSkipMs": 0}))
+    st0 = ev(lines0, "d-e-start")
+    outg, linesg, _c = run(fixture("cap-302m-bssd.ts"), spec(lateness=((0, 900),)))
+    gk, gs = ev(linesg, "d-e-skip"), ev(linesg, "d-e-start")
+    # a 9 s backlog draining at 4x: still bursting when start-skip-ms (2 s) runs out, at ~3 s late
+    outb, linesb, _c = run(gen("--duration", "20", "--audio-only"), spec(lateness=((0, 9000), (12000, 0))))
+    bk, bs = ev(linesb, "d-e-skip"), ev(linesb, "d-e-start")
+    outv, linesv, _c = run(av, spec(lateness=burst))
+    vk, vs = ev(linesv, "d-e-skip"), ev(linesv, "d-e-start")
+    h = fixture("syn-pes-header-split.ts")
+    outh, linesh, _c = run(h, spec(lateness=((0, 900), (300, 30))))
+    hs = ev(linesh, "d-e-start")
+    # a pause inside the backlog: one stale PES then 280 ms of nothing; 300 ms of it then 300 ms of
+    # nothing; two such pauses with a 4x drain between them; a pause longer than the settle window
+    pauses = [run(a, spec(lateness=lat)) for lat in (
+        ((0, 1900), (20, 1900), (22, 2179), (2170, 30)), ((0, 1900), (300, 1600), (302, 1900), (2170, 30)),
+        ((0, 1900), (300, 1600), (302, 1900), (1102, 1300), (1104, 1600), (2900, 30)),
+        ((0, 1900), (300, 1600), (302, 2100), (2370, 30)))]
+    sd = straddled(av)
+    outsd, _l, _c = run(sd, spec(lateness=burst))
+    sa = split_with_af(h)[0]
+    outsa, _l, _c = run(sa, spec(lateness=((0, 900), (300, 30))))
+    iv = interleaved(av)
+    outi, linesi, _c = run(iv, spec(lateness=burst))
+    outig, _l, _c = run(iv, spec(lateness=((0, 900),)))
+    dp = dedicated_pcr(av)
+    outd, _l, _c = run(dp, spec(lateness=burst))
+    st_ttx = scrambled(av, 0x103)
+    outs, _l, _c = run(st_ttx, spec(lateness=burst))
+    outx, linesx, _c = run(a, spec(lateness=((0, 1900), (5, 1900), (6, 61000))))
+    outx0, _l, _c = run(a, spec(lateness=((0, 1900), (5, 1900), (6, 61000)), config={"startSkipMs": 0}))
+    ts_only = timing_stops(dp)                    # PCRs on their own PID: the clock runs on
+    outt, linest, _c = run(ts_only, spec(lateness=((0, 900),)))
+    a20 = gen("--duration", "20", "--audio-only")
+    outdup, _l, _c = run(duplicated(a), spec(lateness=burst))
+    # the silence also loses PAT and PMT packets: the input's own CC faults there, carried
+    outsil, _l, _c = run(a20, spec(lateness=((0, 9000), (12000, 0))), bus=silence_in(a20, 0.15, 0.20))
+    outm, _l, _c = run(pcr_moved(gen("--duration", "20"), 2 * SEC), spec(lateness=((0, 9000), (12000, 0))))
+    # flush() after a skip that left the held header's PID renumbered (its shift 8)
+    outf, _l, fcore = run(split_cut(h), spec(lateness=((0, 700), (250, 30))))
+    order = [x["event"] for x in lines if x.get("event", "").startswith("d-e-")]
+    return [
+        ("skip: a 1.9 s backlog dropped while it drains, one d-e-skip just before the d-e-start",
+         len(sk) == 1 and len(st) == 1 and order[:2] == ["d-e-skip", "d-e-start"]
+         and sk[0]["packet"] == st[0]["packet"] and sk[0]["latenessNs"] >= 1700 * MS
+         and 1700 * MS <= sk[0]["gapNs"] <= 3200 * MS),
+        ("skip: D_e starts on the fresh content (<= 250 ms), not the backlog",
+         st and st[0]["latenessNs"] < 100 * MS and st[0]["toNs"] <= 250 * MS),
+        ("skip: off (startSkipMs 0) starts on the backlog as before",
+         not ev(lines0, "d-e-skip") and st0 and st0[0]["latenessNs"] >= 1700 * MS),
+        ("skip: a genuine lateness costs the settle window (~400 ms) and starts D_e on it",
+         len(gk) == 1 and gk[0]["gapNs"] <= 600 * MS and gs and gs[0]["latenessNs"] > 700 * MS
+         and gs[0]["toNs"] == _ceil10(gs[0]["latenessNs"] + 150 * MS + 1200 * 1000)),
+        ("skip: a backlog still bursting after start-skip-ms (2 s) starts anyway",
+         len(bk) == 1 and bk[0]["gapNs"] >= 6 * SEC and bs and 2500 * MS <= bs[0]["latenessNs"] <= 3300 * MS),
+        ("skip: a pause inside the backlog (one, two, longer than the window) does not end it: D_e fresh",
+         all(len(ev(ln, "d-e-skip")) == 1 and ev(ln, "d-e-start")
+             and ev(ln, "d-e-start")[0]["latenessNs"] < 100 * MS for _o, ln, _c in pauses)),
+        ("skip: A/V: one skip, D_e fresh, PES whole, every PID resumes at a PUSI, teletext kept",
+         len(vk) == 1 and vs and vs[0]["latenessNs"] < 100 * MS and _first_payload_pusi(outv)
+         and whole_pes(av, outv) and _count(outv, 0x103, True) > 0),
+        ("skip: interleaved A/V (PES overlapping): each PID's PES whole, begun before the skip or not",
+         whole_pes(iv, outi) and whole_pes(iv, outig) and ev(linesi, "d-e-start")
+         and ev(linesi, "d-e-start")[0]["latenessNs"] < 100 * MS),
+        ("skip: a PES begun before the opener runs to its end, kept whole",
+         whole_pes(sd, outsd) and _pes_seq(outsd, (0x103,))[0x103][0] == _pes_seq(sd, (0x103,))[0x103][0]),
+        ("skip: adaptation-only packets held behind a dropped split header all leave, CC strict",
+         _count(outsa, 0x100) - _count(outsa, 0x100, True) >= _count(sa, 0x100) - _count(sa, 0x100, True)
+         and cc_strict(outsa)),
+        ("skip: a split header's PES dropped with what it held; D_e fresh",
+         len(ev(linesh, "d-e-skip")) == 1 and hs and hs[0]["latenessNs"] < 100 * MS
+         and _first_payload_pusi(outh)),
+        ("skip: a dedicated PCR PID's packets all pass, PCR interval <= 40 ms",
+         _count(outd, PCR_ONLY) >= _count(dp, PCR_ONLY)
+         and max(_pcr_intervals(Walk(outd), PCR_ONLY)) <= 40 * MS),
+        ("skip: a scrambled PID resumes at its next PUSI",
+         _count(outs, 0x103) >= 0.6 * _count(st_ttx, 0x103)),
+        ("skip: off-house PES after the opener: the bound ends it all the same, no d-e-start",
+         len(ev(linesx, "d-e-skip")) == 1 and not ev(linesx, "d-e-start")
+         and _count(outx, 0x101, True) >= 0.95 * _count(outx0, 0x101, True)),
+        ("skip: timing PIDs stop after the opener: teletext resumes at the bound",
+         len(ev(linest, "d-e-skip")) == 1
+         and _count(outt, 0x103) >= 0.6 * _count(ts_only, 0x103)),
+        ("skip: a strict CC walk over every skip's output (a duplicate, a bus silence, a PCR PID moved "
+         "and a flush inside the skip included)",
+         all(cc_strict(o) for o in (out, outg, outb, outv, outh, outi, outig, outd, outs, outx, outt,
+                                    outdup, outm, outf) + tuple(o for o, _l, _c in pauses))
+         and fcore._cc_shift.get(0x100)
+         and not [x for x in cc_walk(outsil)[0] if x[1] not in (0, 0x1000)]),
+        ("skip: DTS - PCR >= headroom for every timing PES after the first",
+         (_dts_pcr_min(out, 0x101) or 0) >= 20 * MS and (_dts_pcr_min(outv, 0x100) or 0) >= 20 * MS),
+    ]
+
 CASES = {
     "hcdesc": case_hcdesc, "wrap": case_wrap, "header-split": case_header_split,
     "sparse-pcr": case_sparse_pcr, "no-pcr-pid": case_no_pcr_pid, "de": case_de, "gap": case_gap,
@@ -1240,7 +1498,7 @@ CASES = {
     "private-pes": case_private_pes, "before-pmt": case_before_pmt,
     "shared-pmt-pid": case_shared_pmt_pid, "pcr-pid-order": case_pcr_pid_order,
     "eps-cap": case_eps_cap, "split-af": case_split_af, "tick": case_tick,
-    "descriptor-dropped": case_descriptor_dropped,
+    "descriptor-dropped": case_descriptor_dropped, "start-skip": case_start_skip,
     "expectations": case_expectations,
 }
 
@@ -1422,6 +1680,50 @@ def _mut_af_never_held():
     return _patch(ec.EgressCore, "MAX_HELD_AF", 0)
 
 
+def _mut_skip_cc_kept():
+    return _patch(ec.EgressCore, "_skip_packet", lambda self, pid: (self._skip_pid.add(pid), ec.DROP)[1])
+
+
+def _mut_skip_threshold_only():
+    orig = ec.EgressCore._skip_at_start
+
+    def skip_at_start(self, i, prog, pid, lam):
+        if prog.skip_since is not None and not prog.skip_over and lam <= self.cfg.gap_lower_min_ns:
+            self._end_skip(i, prog)
+            return False
+        return orig(self, i, prog, pid, lam)
+    return _patch(ec.EgressCore, "_skip_at_start", skip_at_start)
+
+
+def _mut_skip_no_window():
+    return _patch(ec, "SKIP_SETTLE_NS", 0)
+
+
+def _mut_skip_any_spread():
+    return _patch(ec, "SKIP_SETTLE_SPREAD_NS", 10 * SEC)
+
+
+
+def _mut_skip_never_latch():
+    return _patch(ec.EgressCore, "_skip_packet", lambda self, pid: (self._resync.add(pid), ec.DROP)[1])
+
+
+def _mut_skip_unbounded():
+    return _patch(ec.EgressCore, "_skipping", lambda self, i, prog: (
+        prog.skip_since is not None and not prog.skip_over and not prog.delay.started))
+
+
+def _mut_flush_raw_cc():
+    def flush(self):
+        out = []
+        for s in self._span._held:
+            out.append(bytes(s.b))
+            out += [bytes(b) for b in self._held_af.pop(s.pid, [])]
+        self._span._held = []
+        return out
+    return _patch(ec.EgressCore, "flush", flush)
+
+
 def _mut_lower_noop_event():
     def on_pes(self, lateness_ns, eps_ns):
         if self.started and self.gap_ns > 0 and lateness_ns <= self.LATE_MAX_NS:
@@ -1463,6 +1765,15 @@ MUTANTS = [
     ("no 50 ms cap on the clock error", _mut_eps_uncapped, "eps-cap"),
     ("adaptation-only packets never held behind a split header", _mut_af_never_held, "split-af"),
     ("a d-e-lower reported when D_e did not move", _mut_lower_noop_event, "gap"),
+    ("no CC re-sync after a skip's drop", _mut_skip_cc_kept, "start-skip"),
+    ("the skip ends at the first PES under a gap, not the first paced one", _mut_skip_threshold_only,
+     "start-skip"),
+    ("no settle window: two PES alike end the skip", _mut_skip_no_window, "start-skip"),
+    ("any lateness spread settles", _mut_skip_any_spread, "start-skip"),
+    ("a PID's PES dropped by the skip resumes mid-PES (no drop to its next PUSI)", _mut_skip_never_latch,
+     "start-skip"),
+    ("the start-skip-ms bound only at an in-house timing PES", _mut_skip_unbounded, "start-skip"),
+    ("flush() emits held packets with their input CC", _mut_flush_raw_cc, "start-skip"),
 ]
 
 

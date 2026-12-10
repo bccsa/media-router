@@ -537,7 +537,7 @@ def case_timer():
 
 
 PROPS = ["house-clock", "timeline-id", "pcr-interval-ms", "d-e-margin-ms", "d-e-headroom-ms",
-         "d-e-floor-ms", "d-e-max-ms", "gap-lower-min-ms", "stats-interval-ms", "stats", "d-e-ns",
+         "d-e-floor-ms", "d-e-max-ms", "gap-lower-min-ms", "start-skip-ms", "stats-interval-ms", "stats", "d-e-ns",
          "epoch-seq", "abi", "desync-bytes", "cc-lost", "pes-oversize", "pes-dropped-cc",
          "header-spans", "psi-unsupported-sections", "pes-no-pts", "dts-discarded"]
 
@@ -552,12 +552,12 @@ def case_inspect():
     el = Gst.ElementFactory.make("mrtsegress", None)
     d = {p: el.find_property(p).default_value for p in
          ("pcr-interval-ms", "d-e-margin-ms", "d-e-headroom-ms", "d-e-floor-ms", "d-e-max-ms",
-          "gap-lower-min-ms", "stats-interval-ms")}
+          "gap-lower-min-ms", "start-skip-ms", "stats-interval-ms")}
     pi = el.find_property("pcr-interval-ms")
     check(f"defaults are chapter 9's ({d}), pcr-interval-ms 10-40",
           d == {"pcr-interval-ms": 35, "d-e-margin-ms": 150, "d-e-headroom-ms": 20,
                 "d-e-floor-ms": 100, "d-e-max-ms": 0, "gap-lower-min-ms": 500,
-                "stats-interval-ms": 2000} and pi.minimum == 10 and pi.maximum == 40)
+                "start-skip-ms": 2000, "stats-interval-ms": 2000} and pi.minimum == 10 and pi.maximum == 40)
     live = Gst.PARAM_MUTABLE_PLAYING
     check("house-clock, timeline-id and stats-interval-ms are live",
           all(el.find_property(p).flags & live for p in ("house-clock", "timeline-id",

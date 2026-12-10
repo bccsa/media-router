@@ -27,6 +27,8 @@ PCR_MODULO = hr.PCR_MODULO
 MUX_CLOCK_BASE_90K = hr.MUX_CLOCK_BASE_90K
 MS = 1000000
 SEC = 1000000000
+SKIP_SETTLE_NS = 400 * MS                # B-267: a start skip ends once a timing PID's lateness spread
+SKIP_SETTLE_SPREAD_NS = 200 * MS         # over its last SKIP_SETTLE_NS of clock is no more than this
 INSERT, REPLACE, DROP = "insert", "replace", "drop"
 GST_FLAG_GAP = 2048
 
@@ -153,6 +155,7 @@ class EgressConfig:
     floor_ns: int = 100 * MS
     max_ns: int = 0                               # 0: none (OQ-36, a hook)
     gap_lower_min_ns: int = 500 * MS
+    start_skip_ns: int = 2000 * MS                # B-267 (#897 item 4): a start's stale-backlog skip; 0: off
 
 
 @dataclass(frozen=True)
@@ -354,6 +357,13 @@ class _Prog:
         self.disc_pending = False                 # a flagged PCR skipped for it: the next one carries it
         self.grew_told = self.dropped_told = False
         self.pcr_last_t = None
+        # B-267: the start's skip of a stale backlog: when it began (house), the first and the latest
+        # stamp skipped, the highest lateness skipped, whether it is over, and each timing PID's recent
+        # PES (clock, lateness): those of its last SKIP_SETTLE_NS and the one before.
+        self.skip_since = None
+        self.skip_from = self.skip_to = self.skip_lam = 0
+        self.skip_over = False
+        self.skip_recent = {}
         self.st = {"pesRewritten": 0, "pcrWritten": 0, "pcrInserted": 0, "pmtSent": 0,
                    "latenessNs": None, "latenessMaxNs": 0, "pcrIntervalMaxNs": 0}
 
@@ -401,6 +411,11 @@ class EgressCore:
         self._asm = {}
         self._held_af = {}
         self._last_cc = {}
+        self._skip_pid = set()                    # B-267: a PES dropped at the start, the PID to its next PUSI
+        self._resync = set()                      # B-267: a payload packet dropped since the PID's last one out
+        self._cc_shift = {}                       # B-267: input CC - output CC per PID, mod 16
+        self._next_cc = {}                        # the CC the PID's next payload packet out carries
+        self._skip = False                        # B-267: _times dropped the PES it was given
         self._pmt_cc = {}                         # per PMT PID: programs may share one
         self._pat_pkts = deque()
         self._pat_sig = self._pat_new_sig = None
@@ -521,8 +536,12 @@ class EgressCore:
         out = []
         held = self._span._held
         for s in held:
-            out.append(bytes(s.b))
-            out += [bytes(b) for b in self._held_af.pop(s.pid, [])]
+            b = bytearray(s.b)
+            self._out_cc(b, True)
+            out.append(bytes(b))
+            for af in self._held_af.pop(s.pid, []):
+                self._out_cc(af, False)
+                out.append(bytes(af))
         self._span._held = []
         return out
 
@@ -760,6 +779,7 @@ class EgressCore:
         self._edits.append((i, INSERT, build_pcr_packet(
             prog.pcr_out, net_pcr27(t + self._e_ns, prog.delay.d_e), prog.sched.cc(),
             discontinuity)))
+        self._next_cc.setdefault(prog.pcr_out, (prog.sched.cc() + 1) & 0x0F)
         prog.st["pcrInserted"] += 1
         self._saw_pcr(prog, t)
 
@@ -827,7 +847,13 @@ class EgressCore:
         if timing_pes(h.sid, pid, prog.pcr_out):
             # Against the latest clock reading, so DTS - PCR >= headroom for the PCR in force.
             lam = self._t - house_from_mux_pts(dts33 if dts33 >= 0 else pts33, self._t)
+            if self._skip_at_start(i, prog, pid, lam):
+                self._skip = True
+                return pts33, dts33
             self._lateness(i, prog, lam)
+        if self._skipping(i, prog):               # any other PES of a program still skipping
+            self._skip = True
+            return pts33, dts33
         prog.st["pesRewritten"] += 1
         return (bus_to_net(pts33, self._e_ns),
                 bus_to_net(dts33, self._e_ns) if dts33 >= 0 else dts33)
@@ -845,6 +871,85 @@ class EgressCore:
         if any(a != b for _k, a, b, _l, _g in evs):
             self._discontinuity(i, prog)
 
+    def _skip_at_start(self, i, prog, pid, lam):
+        """B-267 (#897 item 4): before D_e starts, a stale backlog is dropped, so D_e starts on fresh
+        content: started on the backlog, it would keep its lateness until a gap. A timing PES later
+        than a gap opens the skip; from then on the program's PES are dropped until a timing PID's
+        lateness has settled, or for at most start_skip_ns of house time. Settled: its PES over the
+        last SKIP_SETTLE_NS of clock, with the one before (so a longer pause is in it), spread no more
+        than SKIP_SETTLE_SPREAD_NS. A backlog draining lowers the lateness, a pause inside it raises
+        it: neither settles. The PES that ends it starts D_e at its own lateness. A genuinely late
+        feed costs about SKIP_SETTLE_NS."""
+        if (prog.skip_over or prog.delay.started or self.cfg.start_skip_ns <= 0
+                or lam > EgressDelay.LATE_MAX_NS):
+            return False
+        t = self._t
+        stamp = t - lam
+        if prog.skip_since is None:
+            if lam <= self.cfg.gap_lower_min_ns:
+                return False
+            prog.skip_since, prog.skip_from, prog.skip_to, prog.skip_lam = t, stamp, stamp, lam
+        prog.skip_to = max(prog.skip_to, stamp)
+        pes = prog.skip_recent.setdefault(pid, deque())
+        pes.append((t, lam))
+        while len(pes) >= 2 and pes[1][0] <= t - SKIP_SETTLE_NS:
+            pes.popleft()
+        settled = (pes[0][0] <= t - SKIP_SETTLE_NS
+                   and max(x for _t, x in pes) - min(x for _t, x in pes) <= SKIP_SETTLE_SPREAD_NS)
+        if settled or t - prog.skip_since >= self.cfg.start_skip_ns:
+            self._end_skip(i, prog)
+            return False
+        prog.skip_lam = max(prog.skip_lam, lam)
+        return True
+
+    def _skipping(self, i, prog):
+        """Whether the program still skips; past start_skip_ns the skip ends here (a skip no timing
+        PES in house time ends: an off-house feed, or one whose timing PIDs stopped)."""
+        if prog.skip_since is None or prog.skip_over:
+            return False
+        if not prog.delay.started and self._t - prog.skip_since < self.cfg.start_skip_ns:
+            return True
+        self._end_skip(i, prog)
+        return False
+
+    def _end_skip(self, i, prog):
+        """The skip is over: event d-e-skip (the highest lateness skipped, the stamps skipped)."""
+        prog.skip_over = True
+        self._event(i, "d-e-skip", program=prog.number, latenessNs=prog.skip_lam,
+                    gapNs=max(0, prog.skip_to - prog.skip_from))
+
+    def _skip_packet(self, pid):
+        """A payload packet dropped by the start's skip: its PID drops to its next PUSI, and its next
+        payload packet out re-syncs the PID's CC (_out_cc)."""
+        self._skip_pid.add(pid)
+        self._resync.add(pid)
+        return DROP
+
+    def _out_cc(self, pkt, payload):
+        """An ES packet on its way out (a bytearray): the CC it carries, the input's less the PID's
+        shift. After a skip's drop, a payload packet takes the CC the PID's last one out leads to and
+        sets the shift (whatever the input lost or repeated in what was dropped); an adaptation-only
+        one takes the CC before it. So the output's CC runs on strictly across a skip, and carries
+        the input's own faults elsewhere."""
+        pid = ((pkt[1] & 0x1F) << 8) | pkt[2]
+        cc_in = pkt[3] & 0x0F
+        nxt = self._next_cc.get(pid)
+        if pid in self._resync and nxt is not None:
+            cc = nxt if payload else (nxt - 1) & 0x0F
+            if payload:
+                self._cc_shift[pid] = (cc_in - cc) & 0x0F
+                self._resync.discard(pid)
+        else:
+            if payload:
+                self._resync.discard(pid)         # nothing out on the PID yet: any CC starts it
+            cc = (cc_in - self._cc_shift.get(pid, 0)) & 0x0F
+        pkt[3] = (pkt[3] & 0xF0) | cc
+        if not payload and nxt is None and pid in self._resync:
+            self._sent(pid, cc)                   # first out after a drop: PCRs inserted follow it
+        if payload or nxt is None:
+            self._next_cc[pid] = (cc + 1) & 0x0F
+        return cc
+
     def _on_es(self, i, v, prog):
         pid = v.pid
         payload = v.payload_off < PKT
@@ -854,16 +959,24 @@ class EgressCore:
             def ts(h, pts33, dts33):
                 joined[0] = True
                 return self._times(i, prog, pid, h, pts33, dts33)
+            self._skip = False
             held = bytearray(self._span.complete(v, ts))
-            self._write_pcr(i, held, prog, pid)
-            self._edits.append((i, INSERT, bytes(held)))
-            self._sent(pid, held[3] & 0x0F)
+            drop = self._skip or self._skipping(i, prog)   # B-267: the held PES is the skip's
+            if drop:
+                self._skip_packet(pid)
+            else:
+                self._write_pcr(i, held, prog, pid)
+                self._sent(pid, self._out_cc(held, True))
+                self._edits.append((i, INSERT, bytes(held)))
             for af in self._held_af.pop(pid, []):
                 self._write_pcr(i, af, prog, pid)
+                self._out_cc(af, False)
                 self._edits.append((i, INSERT, bytes(af)))
             if joined[0]:
+                if drop:
+                    return self._skip_packet(pid)
                 self._write_pcr(i, v.p, prog, pid)
-                self._sent(pid, v.cc)
+                self._sent(pid, self._out_cc(v.p, True))
                 return None
         if not payload:
             if self._span.held(pid):
@@ -872,18 +985,28 @@ class EgressCore:
                     q.append(bytearray(v.p))
                     self.counters["held"] += 1
                     return DROP
-            self._write_pcr(i, v.p, prog, pid)
+            self._write_pcr(i, v.p, prog, pid)    # B-267: never the skip's, PCRs included
+            self._out_cc(v.p, False)
             return None
+        if v.pusi:
+            self._skip_pid.discard(pid)           # B-267: a PES begins, scrambled or not
         if v.pusi and not v.scrambled:
             if self._span.hold(v):
                 self.counters["held"] += 1
                 return DROP
+            self._skip = False
             h = hr.parse_pes_header(v.p, v.payload_off, PKT - v.payload_off)
             if h is not None and h.complete and h.pts >= 0:
                 pts33, dts33 = self._times(i, prog, pid, h, h.pts, h.dts)
-                hr.rewrite_pes_timestamps(v, h, pts33, dts33)
+                if not self._skip:
+                    hr.rewrite_pes_timestamps(v, h, pts33, dts33)
+            if self._skip or self._skipping(i, prog):
+                return self._skip_packet(pid)
+        elif self._skipping(i, prog) if v.pusi else pid in self._skip_pid:
+            # B-267: a PES that began before the skip runs to its end; one begun in it is dropped whole
+            return self._skip_packet(pid)
         self._write_pcr(i, v.p, prog, pid)
-        self._sent(pid, v.cc)
+        self._sent(pid, self._out_cc(v.p, True))
         return None
 
 
@@ -979,7 +1102,7 @@ def config_from_json(j):
     c = EgressConfig()
     for k, a in (("pcrIntervalMs", "pcr_interval_ns"), ("marginMs", "margin_ns"),
                  ("headroomMs", "headroom_ns"), ("floorMs", "floor_ns"), ("maxMs", "max_ns"),
-                 ("gapLowerMinMs", "gap_lower_min_ns")):
+                 ("gapLowerMinMs", "gap_lower_min_ns"), ("startSkipMs", "start_skip_ns")):
         if k in j:
             setattr(c, a, int(j[k]) * MS)
     return c

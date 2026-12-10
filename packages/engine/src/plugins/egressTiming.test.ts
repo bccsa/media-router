@@ -221,6 +221,21 @@ describe('EgressTimingReporter on a writer sequence (start, raise, lower, max)',
         expect(r.summary(300, CHRONY)?.reEpochs).toBe(1);
     });
 
+    it('d-e-skip: logged at info, no D_e change counted (B-267)', () => {
+        const r = new EgressTimingReporter(2000);
+        const skip = r.onEvent(EVENT, event('d-e-skip', { lateness: 1815, gap: 2330 }), 0)!;
+        expect(skip).toEqual([
+            expect.objectContaining({
+                level: 'info',
+                msg: 'Egress skipped 2330 ms at start, up to 1815 ms late, so D_e starts on content arriving on pace',
+            }),
+        ]);
+        r.onEvent(EVENT, event('d-e-start', { to: 160 }), 0);
+        r.onEvent(STATS, stats({ dE: 160, inserted: 0, packets: 10 }), 0);
+        expect(r.summary(0, CHRONY)?.delayChanges).toBe(0);
+        expect(r.warning(0, CHRONY)).toBeNull();
+    });
+
     it('E unknown: not traceable, the warning while the writer reports', () => {
         const r = new EgressTimingReporter(2000);
         r.onEvent(STATS, stats({ dE: 250, inserted: 0, packets: 10, seq: 0, traceable: false }), 0);

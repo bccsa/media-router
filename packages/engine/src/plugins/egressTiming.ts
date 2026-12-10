@@ -254,6 +254,14 @@ export class EgressTimingReporter {
                         msg: `Egress D_e ${to} ms at start (lateness ${lateness} ms)`,
                     },
                 ];
+            case 'd-e-skip':
+                return [
+                    {
+                        level: 'info',
+                        obj,
+                        msg: `Egress skipped ${ms(num(e, 'gap-ns'))} ms at start, up to ${lateness} ms late, so D_e starts on content arriving on pace`,
+                    },
+                ];
             case 'd-e-raise':
                 this.changes.push(now);
                 p.dENs = num(e, 'to-ns');

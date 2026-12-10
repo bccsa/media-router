@@ -1,0 +1,5 @@
+{"event":"d-e-skip","gapNs":1860000000,"latenessNs":882177522,"packet":3289,"program":1}
+{"event":"d-e-start","fromNs":250000000,"latenessNs":0,"packet":3289,"program":1,"toNs":160000000}
+{"stats":{"dEChanges":1,"dENs":160000000,"latenessMaxNs":0,"latenessNs":-680000000,"latenessOffHouse":0,"pcrInserted":92,"pcrIntervalMaxNs":45161290,"pcrPid":256,"pcrWritten":45,"pesRewritten":340,"pmtSent":61,"pmtVersion":1,"program":1}}
+{"counters":{"ccLostIn":0,"droppedBeforePmt":0,"gapMarkers":0,"gaps":0,"held":0,"reEpochs":0}}
+{"output":{"bytes":1406992,"crc32":"7027105e","sha256":"779886f043777d1787c2a5ba51141dded1f3de4c429afba02e395f4e4bda1481"}}

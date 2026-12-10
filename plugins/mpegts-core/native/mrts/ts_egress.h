@@ -28,6 +28,8 @@ struct EgressConfig {
     int64_t floor_ns = 100 * EGRESS_MS;
     int64_t max_ns = 0;                       // 0: none (OQ-36, a hook)
     int64_t gap_lower_min_ns = 500 * EGRESS_MS;
+    // B-267 (#897 item 4): the house time a start may spend dropping a stale backlog; 0: off.
+    int64_t start_skip_ns = 2000 * EGRESS_MS;
 };
 
 // The clock read for a PCR written at packet `packet` of the buffer (the element ignores
@@ -80,12 +82,13 @@ class EgressDelay {
 struct EgressEvent {
     enum class Kind : uint8_t {
         d_e_start, d_e_raise, d_e_lower, d_e_max, re_epoch, pcr_pid_assigned, pmt_grew, cc_lost_in,
-        descriptor_dropped
+        descriptor_dropped, d_e_skip
     };
     Kind kind;
     uint64_t packet = 0;                      // the input packet it came at, from the start
     int program = 0, pid = -1;
-    int64_t from_ns = 0, to_ns = 0, lateness_ns = 0, gap_ns = 0;          // d-e-*
+    // d-e-*; d-e-skip: the highest lateness skipped, gap_ns the content skipped.
+    int64_t from_ns = 0, to_ns = 0, lateness_ns = 0, gap_ns = 0;
     int64_t seq = 0, from_seq = 0, delta_ns = 0;                          // re-epoch
     int in_packets = 0, out_packets = 0;                                  // pmt-grew
 };
@@ -227,6 +230,15 @@ class EgressCore {
     void write_pcr_at(size_t i, uint8_t* buf, Prog& p, int pid);
     void times(size_t i, Prog& p, int pid, const PesHeader& h, int64_t& pts33, int64_t& dts33);
     void lateness(size_t i, Prog& p, int64_t lam);
+    // B-267: a skip ends once a timing PID's lateness has settled: spread no more than
+    // SKIP_SETTLE_SPREAD_NS over its last SKIP_SETTLE_NS of clock.
+    static constexpr int64_t SKIP_SETTLE_NS = 400 * EGRESS_MS;
+    static constexpr int64_t SKIP_SETTLE_SPREAD_NS = 200 * EGRESS_MS;
+    bool skip_at_start(size_t i, Prog& p, int pid, int64_t lam);
+    bool skipping(size_t i, Prog& p);
+    void end_skip(size_t i, Prog& p);
+    Verdict skip_packet(int pid);
+    uint8_t out_cc(uint8_t* pkt, bool payload);
     Verdict on_es(size_t i, PacketView& v, Prog& p);
     Prog* prog_of(int number) const;
 
@@ -239,6 +251,11 @@ class EgressCore {
     std::map<int, SectionAssembler> asm_;
     std::map<int, std::vector<std::array<uint8_t, PKT>>> held_af_;
     int8_t last_cc_[8192];                   // the last payload CC sent per PID, -1 none
+    bool skip_pid_[8192] = {};               // B-267: a PES dropped at the start, the PID to its next PUSI
+    bool resync_[8192] = {};                 // B-267: a payload packet dropped since the PID's last one out
+    uint8_t cc_shift_[8192] = {};            // B-267: input CC - output CC per PID, mod 16
+    int8_t next_cc_[8192];                   // the CC the PID's next payload packet out carries, -1 none
+    bool skip_ = false;                      // B-267: times() dropped the PES it was given
     uint8_t pmt_cc_[8192] = {};              // per PMT PID: programs may share one
     std::deque<TsPacket> pat_pkts_;
     SectionSig pat_sig_, pat_new_sig_;
