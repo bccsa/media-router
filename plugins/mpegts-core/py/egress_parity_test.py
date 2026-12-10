@@ -189,6 +189,34 @@ def cases():
     sd, sb = rt.small_gap(gm, ec.read_bus(os.path.join(FIX, "syn-gap-marker.bus.jsonl")))
     out.append(Case("gen-small-gap", _write("gsg.ts", sd),
                     rt.spec(lateness=((0, 1100), (2900, 1100), (2950, 200))), sb))
+    burst = ((0, 1900), (1870, 30))                  # B-267: a start on a 1.9 s backlog
+    out.append(Case("gen-start-skip-av", g10, rt.spec(lateness=burst)))
+    out.append(Case("gen-start-skip-av-c188", g10, rt.spec(lateness=burst), None, 188))
+    out.append(Case("gen-start-skip-budget", _gen("ga20", "--audio-only", "--duration", "20"),
+                    rt.spec(lateness=((0, 9000), (12000, 0)))))
+    out.append(Case("gen-start-skip-split", os.path.join(FIX, "syn-pes-header-split.ts"),
+                    rt.spec(lateness=((0, 900), (300, 30)))))
+    out.append(Case("gen-start-skip-split-af-c188", sa, rt.spec(lateness=((0, 900), (300, 30))), None, 188))
+    out.append(Case("gen-start-skip-pause", _gen("ga10", "--audio-only", "--duration", "10"),
+                    rt.spec(lateness=((0, 1900), (300, 1600), (302, 1900), (2170, 30)))))
+    out.append(Case("gen-start-skip-interleaved", _write("giv.ts", rt.interleaved(rt.gen("--duration", "10"))),
+                    rt.spec(lateness=burst)))
+    dp = rt.dedicated_pcr(rt.gen("--duration", "10"))
+    out.append(Case("gen-start-skip-dedicated-pcr", _write("gsd.ts", dp), rt.spec(lateness=burst)))
+    out.append(Case("gen-start-skip-ttx-only", _write("gst.ts", rt.timing_stops(dp)), rt.spec(lateness=((0, 900),))))
+    out.append(Case("gen-start-skip-scrambled", _write("gss.ts", rt.scrambled(rt.gen("--duration", "10"), 0x103)),
+                    rt.spec(lateness=burst)))
+    out.append(Case("gen-start-skip-off-house", _gen("ga10b", "--audio-only", "--duration", "10"),
+                    rt.spec(lateness=((0, 1900), (5, 1900), (6, 61000)))))
+    out.append(Case("gen-start-skip-duplicate", _write("gsu.ts", rt.duplicated(rt.gen("--duration", "10", "--audio-only"))),
+                    rt.spec(lateness=burst)))
+    out.append(Case("gen-start-skip-pcr-moved", _write("gsm.ts", rt.pcr_moved(rt.gen("--duration", "20"), 2 * SEC)),
+                    rt.spec(lateness=((0, 9000), (12000, 0)))))
+    a20 = rt.gen("--duration", "20", "--audio-only")
+    out.append(Case("gen-start-skip-silence", _write("gsl.ts", a20), rt.spec(lateness=((0, 9000), (12000, 0))),
+                    rt.silence_in(a20, 0.15, 0.20)))
+    out.append(Case("gen-start-skip-flush", _write("gsf.ts", rt.split_cut(rt.fixture("syn-pes-header-split.ts"))),
+                    rt.spec(lateness=((0, 700), (250, 30)))))
     wrap = os.path.join(FIX, "syn-wrap-33bit.ts")
     with open(wrap, "rb") as f:
         wd = f.read()

@@ -2738,6 +2738,11 @@ std::string egress_event_json(const EgressEvent& e) {
         case K::descriptor_dropped:
             kv["program"] = n(e.program);
             break;
+        case K::d_e_skip:
+            kv["program"] = n(e.program);
+            kv["latenessNs"] = n(e.lateness_ns);
+            kv["gapNs"] = n(e.gap_ns);
+            break;
     }
     return sorted_obj(kv);
 }
@@ -2798,7 +2803,8 @@ int egress_main(int argc, char** argv) {
     if (const Json* c = spec.get("config")) {
         const std::pair<const char*, int64_t*> keys[] = {
             {"pcrIntervalMs", &cfg.pcr_interval_ns}, {"marginMs", &cfg.margin_ns}, {"headroomMs", &cfg.headroom_ns},
-            {"floorMs", &cfg.floor_ns}, {"maxMs", &cfg.max_ns}, {"gapLowerMinMs", &cfg.gap_lower_min_ns}};
+            {"floorMs", &cfg.floor_ns}, {"maxMs", &cfg.max_ns}, {"gapLowerMinMs", &cfg.gap_lower_min_ns},
+            {"startSkipMs", &cfg.start_skip_ns}};
         for (const auto& k : keys) {
             if (const Json* v = c->get(k.first)) {
                 int64_t x;

@@ -929,6 +929,136 @@ void test_descriptor_dropped() {
 
 }  // namespace
 
+// A strict CC walk (py cc_walk): a payload packet is its PID's last payload CC + 1, an
+// adaptation-only one the last payload CC (before any payload, the first payload CC - 1).
+bool cc_strict(const Bytes& d) {
+    std::map<int, int> first, last, af0;
+    for (size_t o = 0; o + PKT <= d.size(); o += PKT)
+        if (d[o + 3] & 0x10) first.emplace(ts_pid(d.data() + o), d[o + 3] & 0x0F);
+    for (size_t o = 0; o + PKT <= d.size(); o += PKT) {
+        const uint8_t* b = d.data() + o;
+        const int pid = ts_pid(b), cc = b[3] & 0x0F;
+        if (pid == PID_NULL) continue;
+        if (b[3] & 0x10) {
+            auto it = last.find(pid);
+            if (it != last.end() && cc != ((it->second + 1) & 0x0F)) return false;
+            last[pid] = cc;
+        } else if (b[3] & 0x20) {
+            auto it = last.find(pid);
+            const int want = it != last.end()   ? it->second
+                             : first.count(pid) ? (first[pid] - 1) & 0x0F
+                                                : af0.emplace(pid, cc).first->second;
+            if (cc != want) return false;
+        }
+    }
+    return true;
+}
+
+// Every PID's first payload packet out starts a PES: nothing resumes headless after a skip.
+bool first_payload_pusi(const Bytes& d) {
+    std::set<int> seen;
+    for (size_t o = 0; o + PKT <= d.size(); o += PKT) {
+        const uint8_t* b = d.data() + o;
+        const int pid = ts_pid(b);
+        if (pid == PID_PAT || pid == PID_NULL || !(b[3] & 0x10) || !seen.insert(pid).second) continue;
+        if (!(b[1] & 0x40)) return false;
+    }
+    return !seen.empty();
+}
+
+const EgressEvent* first_of(const std::vector<EgressEvent>& ev, EgressEvent::Kind k) {
+    for (const EgressEvent& e : ev)
+        if (e.kind == k) return &e;
+    return nullptr;
+}
+
+// B-267 (#897 item 4): a start on a stale backlog drops it while it drains and starts D_e on fresh
+// content; a genuine lateness costs the settle window; a pause inside the backlog does not end it; the
+// bound holds off house time too; the output's CC runs on strictly, a duplicate in the skip included.
+void test_start_skip() {
+    using K = EgressEvent::Kind;
+    const Bytes a = ts_gen::egress(10 * SEC, true, false);
+    const auto burst = ramp({{0, 1900}, {1870, 30}});
+    const Run r = replay(a, burst);
+    const EgressEvent* sk = first_of(r.ev, K::d_e_skip);
+    const EgressEvent* st = first_of(r.ev, K::d_e_start);
+    CHECK("start skip: a 1.9 s backlog dropped, one d-e-skip just before the d-e-start",
+          count(r.ev, K::d_e_skip) == 1 && sk && st && sk + 1 == st && sk->packet == st->packet &&
+              sk->lateness_ns >= 1700 * MS && sk->gap_ns >= 1700 * MS && sk->gap_ns <= 3200 * MS);
+    CHECK("start skip: D_e starts on the fresh content (<= 250 ms)",
+          st && st->lateness_ns < 100 * MS && st->to_ns <= 250 * MS);
+    EgressConfig off;
+    off.start_skip_ns = 0;
+    const Run r0 = replay(a, burst, 1316, clock_e(), off);
+    const EgressEvent* st0 = first_of(r0.ev, K::d_e_start);
+    CHECK("start skip: off (0) starts on the backlog as before",
+          count(r0.ev, K::d_e_skip) == 0 && st0 && st0->lateness_ns >= 1700 * MS);
+    const Run rg = replay(a, fixed(900));
+    const EgressEvent* gk = first_of(rg.ev, K::d_e_skip);
+    const EgressEvent* gs = first_of(rg.ev, K::d_e_start);
+    CHECK("start skip: a steady 900 ms lateness costs about the settle window and starts D_e on it",
+          count(rg.ev, K::d_e_skip) == 1 && gk && gk->gap_ns <= 800 * MS && gs && gs->lateness_ns > 600 * MS &&
+              gs->to_ns == ceil10(gs->lateness_ns + 150 * MS + 1200 * 1000));
+    const Run rb = replay(ts_gen::egress(20 * SEC, true, false), ramp({{0, 9000}, {12000, 0}}));
+    const EgressEvent* bs = first_of(rb.ev, K::d_e_start);
+    CHECK("start skip: a backlog still bursting after start_skip_ns (2 s) starts anyway, ~3 s late",
+          count(rb.ev, K::d_e_skip) == 1 && bs && bs->lateness_ns >= 2500 * MS && bs->lateness_ns <= 3300 * MS);
+    const Run rv = replay(ts_gen::egress(10 * SEC, false, false), burst);
+    const EgressEvent* vs = first_of(rv.ev, K::d_e_start);
+    bool ttx = false;
+    for (const Rec& x : Walk(rv.out).of(Rec::pes, 0x103)) ttx = ttx || x.pts >= 0;
+    CHECK("start skip: A/V: one skip, D_e fresh, every PID resumes at a PUSI, teletext kept",
+          count(rv.ev, K::d_e_skip) == 1 && vs && vs->lateness_ns < 100 * MS && first_payload_pusi(rv.out) && ttx);
+    const Run rh = replay(ts_gen::pes_header_split(), ramp({{0, 900}, {300, 30}}));
+    const Run rh188 = replay(ts_gen::pes_header_split(), ramp({{0, 900}, {300, 30}}), 188);
+    const EgressEvent* hs = first_of(rh.ev, K::d_e_start);
+    CHECK("start skip: a split header's PES dropped with what it held; D_e fresh",
+          count(rh.ev, K::d_e_skip) == 1 && hs && hs->lateness_ns < 100 * MS && first_payload_pusi(rh.out) &&
+              count(rh188.ev, K::d_e_skip) == 1 && first_payload_pusi(rh188.out) && cc_strict(rh188.out));
+    // A pause inside the backlog: one stale PES then 280 ms of nothing; 300 ms of it then 300 ms of
+    // nothing; two such pauses with a 4x drain between them; a pause longer than the settle window.
+    bool pause_ok = true;
+    std::vector<Run> pauses;
+    using Pts = std::vector<std::pair<int64_t, int64_t>>;
+    for (const Pts& pts : {Pts{{0, 1900}, {20, 1900}, {22, 2179}, {2170, 30}}, Pts{{0, 1900}, {300, 1600}, {302, 1900}, {2170, 30}},
+                           Pts{{0, 1900}, {300, 1600}, {302, 1900}, {1102, 1300}, {1104, 1600}, {2900, 30}},
+                           Pts{{0, 1900}, {300, 1600}, {302, 2100}, {2370, 30}}}) {
+        pauses.push_back(replay(a, ramp(pts)));
+        const EgressEvent* ps = first_of(pauses.back().ev, K::d_e_start);
+        pause_ok = pause_ok && count(pauses.back().ev, K::d_e_skip) == 1 && ps && ps->lateness_ns < 100 * MS;
+    }
+    CHECK("start skip: a pause inside the backlog (one, two, longer than the window) does not end it: D_e fresh",
+          pause_ok);
+    // Off house time after the opener: no timing PES ends the skip, the bound does.
+    const auto off_house = ramp({{0, 1900}, {5, 1900}, {6, 61000}});
+    const Run rx = replay(a, off_house);
+    const Run rx0 = replay(a, off_house, 1316, clock_e(), off);
+    auto audio_payload = [](const Bytes& d) {
+        int n = 0;
+        for (size_t o = 0; o + PKT <= d.size(); o += PKT) n += ts_pid(d.data() + o) == 0x101 && (d[o + 3] & 0x10);
+        return n;
+    };
+    CHECK("start skip: off-house PES after the opener: the bound ends it all the same, no d-e-start",
+          count(rx.ev, K::d_e_skip) == 1 && count(rx.ev, K::d_e_start) == 0 &&
+              audio_payload(rx.out) * 100 >= audio_payload(rx0.out) * 95);
+    // One payload packet of the audio repeated inside the backlog (2.4.3.3).
+    Bytes dup;
+    int seen = 0;
+    for (size_t o = 0; o + PKT <= a.size(); o += PKT) {
+        const uint8_t* b = a.data() + o;
+        dup.insert(dup.end(), b, b + PKT);
+        if (ts_pid(b) == 0x101 && (b[3] & 0x10) && seen++ == 3) dup.insert(dup.end(), b, b + PKT);
+    }
+    const Run rd = replay(dup, burst);
+    CHECK("start skip: a strict CC walk over every skip's output (a duplicate and the PCR before the skip included)",
+          cc_strict(r.out) && cc_strict(rg.out) && cc_strict(rb.out) && cc_strict(rv.out) && cc_strict(rh.out) &&
+              cc_strict(pauses[0].out) && cc_strict(pauses[3].out) && cc_strict(rx.out) && cc_strict(rd.out) &&
+              count(rd.ev, K::d_e_skip) == 1);
+    CHECK("start skip: DTS - PCR >= headroom for every timing PES after the first",
+          dts_pcr_min(r.out, 0x101) >= 20 * MS && dts_pcr_min(rv.out, 0x100) >= 20 * MS);
+    CHECK("start skip: edits in order, the input untouched", r.apply_ok && r.input_kept && rv.apply_ok && rh.apply_ok);
+}
+
 int main() {
     test_wrap();
     test_header_split();
@@ -948,5 +1078,6 @@ int main() {
     test_bytes();
     test_tick();
     test_descriptor_dropped();
+    test_start_skip();
     return test_summary("ts_egress");
 }

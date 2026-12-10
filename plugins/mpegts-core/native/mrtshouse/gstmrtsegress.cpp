@@ -27,6 +27,7 @@ enum {
     PROP_D_E_FLOOR_MS,
     PROP_D_E_MAX_MS,
     PROP_GAP_LOWER_MIN_MS,
+    PROP_START_SKIP_MS,
     PROP_STATS_INTERVAL_MS,
     PROP_STATS,
     PROP_D_E_NS,
@@ -59,7 +60,7 @@ struct _GstMrtsEgress {
     gchar* house_clock;
     gchar* timeline_id;
     mrts::ClockDecl* decl;
-    guint pcr_interval_ms, margin_ms, headroom_ms, floor_ms, max_ms, gap_lower_min_ms;
+    guint pcr_interval_ms, margin_ms, headroom_ms, floor_ms, max_ms, gap_lower_min_ms, start_skip_ms;
     std::atomic<bool> dirty;
     std::atomic<guint> stats_interval_ms;
     std::atomic<gint64> d_e_ns;
@@ -193,6 +194,7 @@ static void egress_build(GstMrtsEgress* self) {
     cfg.floor_ns = (int64_t)self->floor_ms * GST_MSECOND;
     cfg.max_ns = (int64_t)self->max_ms * GST_MSECOND;
     cfg.gap_lower_min_ns = (int64_t)self->gap_lower_min_ms * GST_MSECOND;
+    cfg.start_skip_ns = (int64_t)self->start_skip_ms * GST_MSECOND;
     GST_OBJECT_UNLOCK(self);
     self->core = new EgressCore(cfg);
     self->dirty.store(true, std::memory_order_relaxed);   // the declaration in force, at once
@@ -707,6 +709,7 @@ static void egress_set_property(GObject* object, guint prop_id, const GValue* va
         case PROP_D_E_FLOOR_MS: egress_set_uint(self, &self->floor_ms, value); break;
         case PROP_D_E_MAX_MS: egress_set_uint(self, &self->max_ms, value); break;
         case PROP_GAP_LOWER_MIN_MS: egress_set_uint(self, &self->gap_lower_min_ms, value); break;
+        case PROP_START_SKIP_MS: egress_set_uint(self, &self->start_skip_ms, value); break;
         case PROP_STATS_INTERVAL_MS:
             self->stats_interval_ms.store(g_value_get_uint(value), std::memory_order_relaxed);
             break;
@@ -742,6 +745,7 @@ static void egress_get_property(GObject* object, guint prop_id, GValue* value, G
         case PROP_D_E_FLOOR_MS: egress_get_uint(self, &self->floor_ms, value); break;
         case PROP_D_E_MAX_MS: egress_get_uint(self, &self->max_ms, value); break;
         case PROP_GAP_LOWER_MIN_MS: egress_get_uint(self, &self->gap_lower_min_ms, value); break;
+        case PROP_START_SKIP_MS: egress_get_uint(self, &self->start_skip_ms, value); break;
         case PROP_STATS_INTERVAL_MS:
             g_value_set_uint(value, self->stats_interval_ms.load(std::memory_order_relaxed));
             break;
@@ -811,6 +815,7 @@ static void gst_mrtsegress_init(GstMrtsEgress* self) {
     self->floor_ms = (guint)(cfg.floor_ns / GST_MSECOND);
     self->max_ms = (guint)(cfg.max_ns / GST_MSECOND);
     self->gap_lower_min_ms = (guint)(cfg.gap_lower_min_ns / GST_MSECOND);
+    self->start_skip_ms = (guint)(cfg.start_skip_ns / GST_MSECOND);
     self->core = NULL;
     self->pieces = new std::vector<EgressPiece>();
     self->fresh = new std::vector<const guint8*>();
@@ -895,6 +900,13 @@ static void gst_mrtsegress_class_init(GstMrtsEgressClass* klass) {
                           "A bus silence this long counts as a gap, which may lower D_e at the "
                           "next PES as a gap marker does. Applies at the next start.",
                           1, 60000, (guint)(cfg.gap_lower_min_ns / GST_MSECOND), at_start));
+    g_object_class_install_property(
+        gobject_class, PROP_START_SKIP_MS,
+        g_param_spec_uint("start-skip-ms", "Start skip (ms)",
+                          "Before D_e starts, a backlog later than gap-lower-min-ms is dropped until its "
+                          "lateness settles (within 200 ms over 400 ms), for at most this long, so D_e "
+                          "starts from fresh content (B-267); 0: off. Applies at the next start.",
+                          0, 60000, (guint)(cfg.start_skip_ns / GST_MSECOND), at_start));
     g_object_class_install_property(
         gobject_class, PROP_STATS_INTERVAL_MS,
         g_param_spec_uint("stats-interval-ms", "Stats interval (ms)",

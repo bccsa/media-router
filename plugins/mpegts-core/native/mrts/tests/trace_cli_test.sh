@@ -428,9 +428,10 @@ check "fixture_gen --respace: +40 ppm writes syn-foreign-clock-aac.ts, -40 anoth
 EG=$TSFIX/egress
 num() { sed -n "s/.*\"$1\":\(-\{0,1\}[0-9]*\).*/\1/p" "$2" | head -n 1; }   # a number's first match in a file
 sum() { awk -F"\"$1\":" 'NF > 1 { split($2, a, ","); r += a[1] } END { print r + 0 }' "$2"; }   # over programs
-# Every egress case through `mrts_cli egress --out`, then pcrcheck: five clean, the rest only their
+# Every egress case through `mrts_cli egress --out`, then pcrcheck: seven clean, the rest only their
 # replay inputs' faults (sparse packets, CC errors carried, the replay clock's jumps at
-# bus-pmt-change and gap-marker; row B-223). No timing PES is ever at its PCR.
+# bus-pmt-change and gap-marker; row B-223). No timing PES is ever at its PCR, B-267's start skip
+# included.
 all=0
 while read -r name rep jumps cc viol; do
     clock=$EG/$name.clock.json
@@ -466,10 +467,13 @@ mux-unbounded-video 0 0 0 0
 occ-relay-unknown-e 0 0 0 0
 pes-header-split 39 0 0 39
 pmt-version-bump-reepoch 0 0 0 0
+start-backlog 0 0 0 0
+start-backlog-av 25 0 0 25
+start-late-genuine 0 0 0 0
 wrap-33bit 111 0 0 111
 CASES
-[ "$all" -eq 0 ] && [ "$(ls "$EG"/*.clock.json | wc -l)" -eq 12 ]
-check "pcrcheck: the twelve golden outputs, five clean, the rest only their inputs' faults; no timing PES at its PCR" $?
+[ "$all" -eq 0 ] && [ "$(ls "$EG"/*.clock.json | wc -l)" -eq 15 ]
+check "pcrcheck: the fifteen golden outputs, seven clean, the rest only their inputs' faults; no timing PES at its PCR" $?
 grep -q '"pcrFlagged":2,.*"pcrJumpsUnflagged":0,"pcrJumpsFlagged":1,' "$T/pmt-version-bump-reepoch.pcr" &&
     grep -q '"untimedBeforePcr":3,' "$T/occ-relay-unknown-e.pcr" && grep -q '{"pid":32,"timing":false,' "$T/occ-relay-unknown-e.pcr" &&
     grep -q '"intervalHistMs":{"10":1,"20":10,"30":0,"35":0,"40":20,"100":0}' "$T/mux-unbounded-video.pcr"

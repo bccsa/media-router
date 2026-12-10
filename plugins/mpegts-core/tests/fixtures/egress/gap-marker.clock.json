@@ -10,6 +10,9 @@
   "taiOffsetS": 37,
   "traceable": true
  },
+ "config": {
+  "startSkipMs": 0
+ },
  "input": "syn-gap-marker.ts",
  "lateness": [
   [

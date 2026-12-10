@@ -1,6 +1,7 @@
 #include "ts_egress.h"
 
 #include <algorithm>
+#include <deque>
 #include <cstring>
 #include <iterator>
 
@@ -130,6 +131,7 @@ const char* egress_event_name(EgressEvent::Kind k) {
         case EgressEvent::Kind::pmt_grew: return "pmt-grew";
         case EgressEvent::Kind::cc_lost_in: return "cc-lost-in";
         case EgressEvent::Kind::descriptor_dropped: return "descriptor-dropped";
+        case EgressEvent::Kind::d_e_skip: return "d-e-skip";
     }
     return "?";
 }
@@ -185,6 +187,17 @@ struct EgressCore::Prog {
     std::optional<int64_t> pcr_last_t;
     EgressStats st;
     EgressWindow win;
+    // B-267: the start's skip of a stale backlog: when it began (house), the first and the latest
+    // stamp skipped, the highest lateness skipped, whether it is over, and each timing PID's recent
+    // PES (clock, lateness): those of its last SKIP_SETTLE_NS and the one before.
+    std::optional<int64_t> skip_since;
+    int64_t skip_from = 0, skip_to = 0, skip_lam = 0;
+    bool skip_over = false;
+    struct Recent {
+        int pid;
+        std::deque<std::pair<int64_t, int64_t>> pes;
+    };
+    std::vector<Recent> skip_recent;
 };
 
 // --- PMT sections in, packet by packet ------------------------------------------------------
@@ -232,6 +245,7 @@ void EgressCore::SectionAssembler::take(std::vector<uint8_t>& store, std::vector
 
 EgressCore::EgressCore(const EgressConfig& cfg) : cfg_(cfg) {
     std::fill(std::begin(last_cc_), std::end(last_cc_), (int8_t)-1);
+    std::fill(std::begin(next_cc_), std::end(next_cc_), (int8_t)-1);
     one_.resize(1);
     res_.pkts_.reserve(64);
     res_.edits_.reserve(64);
@@ -386,10 +400,14 @@ void EgressCore::flush(std::vector<uint8_t>& out) {
     std::vector<uint8_t> held;
     span_.flush(held);
     for (size_t at = 0; at + PKT <= held.size(); at += PKT) {
+        out_cc(held.data() + at, true);
         out.insert(out.end(), held.begin() + at, held.begin() + at + PKT);
         auto it = held_af_.find(ts_pid(held.data() + at));
         if (it == held_af_.end()) continue;
-        for (const auto& b : it->second) out.insert(out.end(), b.begin(), b.end());
+        for (auto& b : it->second) {
+            out_cc(b.data(), false);
+            out.insert(out.end(), b.begin(), b.end());
+        }
         held_af_.erase(it);
     }
 }
@@ -702,6 +720,7 @@ void EgressCore::insert_pcr(size_t i, Prog& p, bool disc) {
     const int64_t t = read(i);
     uint8_t b[PKT];
     build_pcr_packet(p.pcr_out, net_pcr27(t + e_ns_, p.delay.d_e()), p.sched.cc(), disc, b);
+    if (next_cc_[p.pcr_out] < 0) next_cc_[p.pcr_out] = (int8_t)((p.sched.cc() + 1) & 0x0F);
     res_.push((uint32_t)i, EgressEdit::Op::insert, b);
     p.st.pcr_inserted++;
     saw_pcr(p, t);
@@ -776,7 +795,16 @@ void EgressCore::times(size_t i, Prog& p, int pid, const PesHeader& h, int64_t& 
     if (h.pts < 0) return;
     if (timing_sid(h.sid, pid, p.pcr_out)) {
         // Against the latest clock reading, so DTS - PCR >= headroom for the PCR in force.
-        lateness(i, p, t_ - house_from_mux_pts(dts33 >= 0 ? dts33 : pts33, t_));
+        const int64_t lam = t_ - house_from_mux_pts(dts33 >= 0 ? dts33 : pts33, t_);
+        if (skip_at_start(i, p, pid, lam)) {
+            skip_ = true;
+            return;
+        }
+        lateness(i, p, lam);
+    }
+    if (skipping(i, p)) {                     // any other PES of a program still skipping
+        skip_ = true;
+        return;
     }
     p.st.pes_rewritten++;
     const NetEpoch e{e_ns_};
@@ -812,30 +840,129 @@ void EgressCore::lateness(size_t i, Prog& p, int64_t lam) {
     if (moved) discontinuity(i, p, false);
 }
 
+// B-267 (#897 item 4): before D_e starts, a stale backlog is dropped, so D_e starts on fresh
+// content: started on the backlog, it would keep its lateness until a gap. A timing PES later than a
+// gap opens the skip; from then on the program's PES are dropped until a timing PID's lateness has
+// settled, or for at most start_skip_ns of house time. Settled: its PES over the last SKIP_SETTLE_NS of
+// clock, with the one before (so a longer pause is in it), spread no more than SKIP_SETTLE_SPREAD_NS. A
+// backlog draining lowers the lateness, a pause inside it raises it: neither settles. The PES that
+// ends it starts D_e at its own lateness. A genuinely late feed costs about SKIP_SETTLE_NS.
+bool EgressCore::skip_at_start(size_t i, Prog& p, int pid, int64_t lam) {
+    if (p.skip_over || p.delay.started() || cfg_.start_skip_ns <= 0 || lam > EgressDelay::LATE_MAX_NS)
+        return false;
+    const int64_t stamp = t_ - lam;
+    if (!p.skip_since) {
+        if (lam <= cfg_.gap_lower_min_ns) return false;
+        p.skip_since = t_;
+        p.skip_from = p.skip_to = stamp;
+        p.skip_lam = lam;
+    }
+    p.skip_to = std::max(p.skip_to, stamp);
+    size_t k = 0;
+    while (k < p.skip_recent.size() && p.skip_recent[k].pid != pid) k++;
+    if (k == p.skip_recent.size()) p.skip_recent.push_back({pid, {}});
+    auto& pes = p.skip_recent[k].pes;
+    pes.emplace_back(t_, lam);
+    while (pes.size() >= 2 && pes[1].first <= t_ - SKIP_SETTLE_NS) pes.pop_front();
+    bool settled = false;
+    if (pes.front().first <= t_ - SKIP_SETTLE_NS) {
+        int64_t lo = lam, hi = lam;
+        for (const auto& e : pes) {
+            lo = std::min(lo, e.second);
+            hi = std::max(hi, e.second);
+        }
+        settled = hi - lo <= SKIP_SETTLE_SPREAD_NS;
+    }
+    if (settled || t_ - *p.skip_since >= cfg_.start_skip_ns) {
+        end_skip(i, p);
+        return false;
+    }
+    p.skip_lam = std::max(p.skip_lam, lam);
+    return true;
+}
+
+// Whether the program still skips; past start_skip_ns the skip ends here (a skip no timing PES in
+// house time ends: an off-house feed, or one whose timing PIDs stopped).
+bool EgressCore::skipping(size_t i, Prog& p) {
+    if (!p.skip_since || p.skip_over) return false;
+    if (!p.delay.started() && t_ - *p.skip_since < cfg_.start_skip_ns) return true;
+    end_skip(i, p);
+    return false;
+}
+
+// The skip is over: event d-e-skip (the highest lateness skipped, the stamps skipped).
+void EgressCore::end_skip(size_t i, Prog& p) {
+    p.skip_over = true;
+    EgressEvent e{EgressEvent::Kind::d_e_skip};
+    e.program = p.number;
+    e.lateness_ns = p.skip_lam;
+    e.gap_ns = std::max<int64_t>(0, p.skip_to - p.skip_from);
+    event(i, e);
+}
+
+// A payload packet dropped by the start's skip: its PID drops to its next PUSI, and its next payload
+// packet out re-syncs the PID's CC (out_cc).
+EgressCore::Verdict EgressCore::skip_packet(int pid) {
+    skip_pid_[pid] = true;
+    resync_[pid] = true;
+    return Verdict::drop;
+}
+
+// An ES packet on its way out: the CC it carries, the input's less the PID's shift. After a skip's
+// drop, a payload packet takes the CC the PID's last one out leads to and sets the shift (whatever
+// the input lost or repeated in what was dropped); an adaptation-only one takes the CC before it. So
+// the output's CC runs on strictly across a skip, and carries the input's own faults elsewhere.
+uint8_t EgressCore::out_cc(uint8_t* pkt, bool payload) {
+    const int pid = ts_pid(pkt);
+    const uint8_t in = pkt[3] & 0x0F;
+    uint8_t cc;
+    if (resync_[pid] && next_cc_[pid] >= 0) {
+        cc = payload ? (uint8_t)next_cc_[pid] : (uint8_t)((next_cc_[pid] - 1) & 0x0F);
+        if (payload) {
+            cc_shift_[pid] = (uint8_t)((in - cc) & 0x0F);
+            resync_[pid] = false;
+        }
+    } else {
+        if (payload) resync_[pid] = false;    // nothing out on the PID yet: any CC starts it
+        cc = (uint8_t)((in - cc_shift_[pid]) & 0x0F);
+    }
+    pkt[3] = (uint8_t)((pkt[3] & 0xF0) | cc);
+    if (!payload && next_cc_[pid] < 0 && resync_[pid]) sent(pid, cc);   // first out after a drop: PCRs follow it
+    if (payload || next_cc_[pid] < 0) next_cc_[pid] = (int8_t)((cc + 1) & 0x0F);
+    return cc;
+}
+
 EgressCore::Verdict EgressCore::on_es(size_t i, PacketView& v, Prog& p) {
     const int pid = v.pid;
     const bool payload = v.payload_off < PKT;
     if (payload && span_.held(pid)) {
         bool joined = false;
         uint8_t first[PKT];
+        skip_ = false;
         span_.complete(v, first, [&](const PesHeader& h, int64_t& pts33, int64_t& dts33) {
             joined = true;
             times(i, p, pid, h, pts33, dts33);
         });
-        write_pcr_at(i, first, p, pid);
-        res_.push((uint32_t)i, EgressEdit::Op::insert, first);
-        sent(pid, first[3] & 0x0F);
+        const bool drop = skip_ || skipping(i, p);   // B-267: the held PES is the skip's
+        if (drop) skip_packet(pid);
+        if (!drop) {
+            write_pcr_at(i, first, p, pid);
+            sent(pid, out_cc(first, true));
+            res_.push((uint32_t)i, EgressEdit::Op::insert, first);
+        }
         auto it = held_af_.find(pid);
         if (it != held_af_.end()) {
             for (auto& af : it->second) {
                 write_pcr_at(i, af.data(), p, pid);
+                out_cc(af.data(), false);
                 res_.push((uint32_t)i, EgressEdit::Op::insert, af.data());
             }
             held_af_.erase(it);
         }
         if (joined) {
+            if (drop) return skip_packet(pid);
             write_pcr_at(i, v.p, p, pid);
-            sent(pid, v.cc);
+            sent(pid, out_cc(v.p, true));
             return Verdict::pass;
         }
     }
@@ -849,23 +976,30 @@ EgressCore::Verdict EgressCore::on_es(size_t i, PacketView& v, Prog& p) {
                 return Verdict::drop;
             }
         }
-        write_pcr_at(i, v.p, p, pid);
+        write_pcr_at(i, v.p, p, pid);         // B-267: never the skip's, PCRs included
+        out_cc(v.p, false);
         return Verdict::pass;
     }
+    if (v.pusi) skip_pid_[pid] = false;       // B-267: a PES begins, scrambled or not
     if (v.pusi && !v.scrambled) {
         if (span_.hold(v)) {
             counters_.held++;
             return Verdict::drop;
         }
+        skip_ = false;
         PesHeader h;
         if (parse_pes_header(v.p + v.payload_off, PKT - v.payload_off, &h) && h.complete && h.pts >= 0) {
             int64_t pts33 = h.pts, dts33 = h.dts;
             times(i, p, pid, h, pts33, dts33);
-            rewrite_pes_timestamps(v, h, pts33, dts33);
+            if (!skip_) rewrite_pes_timestamps(v, h, pts33, dts33);
         }
+        if (skip_ || skipping(i, p)) return skip_packet(pid);
+    } else if (v.pusi ? skipping(i, p) : skip_pid_[pid]) {
+        // B-267: a PES that began before the skip runs to its end; one begun in it is dropped whole
+        return skip_packet(pid);
     }
     write_pcr_at(i, v.p, p, pid);
-    sent(pid, v.cc);
+    sent(pid, out_cc(v.p, true));
     return Verdict::pass;
 }
 

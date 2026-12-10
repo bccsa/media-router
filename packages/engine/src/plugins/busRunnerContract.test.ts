@@ -584,6 +584,7 @@ describe('the egress writer (WI-P5-10)', () => {
             'd-e-raise',
             'd-e-lower',
             'd-e-max',
+            'd-e-skip',
             're-epoch',
             'pcr-pid-assigned',
             'pmt-grew',
