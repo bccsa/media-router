@@ -289,7 +289,8 @@ describe('PluginLoader', () => {
                         smoothingCooldownMin: COOLDOWN,
                     },
                 },
-                // An egress gains Egress Delay Recovery only (B-265; egressTimingSettings.test.ts).
+                // An egress gains Egress Delay Recovery (B-265) and Ramp-down (B-269) only
+                // (egressTimingSettings.test.ts).
                 out: {
                     type: 'object',
                     properties: {
@@ -297,6 +298,10 @@ describe('PluginLoader', () => {
                         egressDelayRecoverS: expect.objectContaining({
                             type: 'integer',
                             default: 0,
+                        }),
+                        egressDelayRampDown: expect.objectContaining({
+                            type: 'boolean',
+                            default: false,
                         }),
                     },
                 },
@@ -344,11 +349,13 @@ describe('PluginLoader', () => {
                 expect(keys(id)).not.toContain('pidTrimsMs');
                 expect(keys(id)).not.toContain('smoothingCooldownMin');
                 expect(keys(id)).toContain('egressDelayRecoverS');
+                expect(keys(id)).toContain('egressDelayRampDown');
             }
             expect(keys('srt-input')).toEqual(
                 expect.arrayContaining(['ingestOffsetMs', 'pidTrimsMs', 'smoothingCooldownMin']),
             );
             expect(keys('srt-input')).not.toContain('egressDelayRecoverS');
+            expect(keys('srt-input')).not.toContain('egressDelayRampDown');
         });
     });
 

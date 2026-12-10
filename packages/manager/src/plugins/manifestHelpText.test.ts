@@ -153,4 +153,22 @@ describe('plugin manifest help text', () => {
             /^Egress Delay Recovery\|Lowers this output's egress delay in one step /,
         );
     });
+
+    it('gives Egress Delay Ramp-down, one wording, to the three network egresses and nothing else (B-269)', () => {
+        const injected = loadInjected();
+        const holders = [...injected]
+            .filter(([, props]) => props.egressDelayRampDown)
+            .map(([dir]) => dir);
+        expect(holders.sort()).toEqual(['mpegts-ip-output', 'rist-output', 'srt-output']);
+        const texts = new Set(
+            holders.map((dir) => {
+                const p = injected.get(dir)!.egressDelayRampDown;
+                return `${p.title}|${p.description}`;
+            }),
+        );
+        expect(texts.size).toBe(1);
+        expect([...texts][0]).toMatch(
+            /^Egress Delay Ramp-down\|Once this output's lateness has stayed below /,
+        );
+    });
 });

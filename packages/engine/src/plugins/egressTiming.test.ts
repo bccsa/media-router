@@ -132,6 +132,20 @@ describe('buildEgressWriter and egressBusReports', () => {
         expect(writer(9000)).toBe(`${off} d-e-recover-after-ms=600000`);
         expect(writer(59.6)).toBe(`${off} d-e-recover-after-ms=60000`);
     });
+
+    it('adds d-e-ramp-ppm=60 only for an Egress Delay Ramp-down of exactly true (B-269)', () => {
+        const writer = (rampDown: unknown, recoverAfterS?: unknown) =>
+            buildEgressWriter({
+                houseClock: 'house-clock=""',
+                timelineId: '0000000000000000',
+                recoverAfterS,
+                rampDown,
+            });
+        const off = 'mrtsegress name=egress house-clock="" timeline-id=0000000000000000';
+        for (const v of [undefined, false, 'true', 1, null]) expect(writer(v)).toBe(off);
+        expect(writer(true)).toBe(`${off} d-e-ramp-ppm=60`);
+        expect(writer(true, 60)).toBe(`${off} d-e-recover-after-ms=60000 d-e-ramp-ppm=60`);
+    });
 });
 
 describe('netTimeText', () => {
@@ -263,6 +277,40 @@ describe('EgressTimingReporter on a writer sequence (start, raise, lower, max)',
         r.onEvent(EVENT, event('d-e-recover', { from: 2000, to: 450, lateness: 90 }), 180_000);
         r.onEvent(STATS, stats({ dE: 450, inserted: 20, packets: 30 }), 180_000);
         expect(r.warning(180_000, CHRONY)).toBe(EGRESS_UNSTABLE_TEXT(4));
+    });
+
+    it('a ramp (B-269) is no D_e change: it clears held-at-max, says how long and that nothing is skipped', () => {
+        const r = new EgressTimingReporter(2000);
+        r.onEvent(EVENT, event('d-e-start', { to: 300 }), 0);
+        r.onEvent(STATS, stats({ dE: 300, inserted: 0, packets: 10 }), 0);
+        r.onEvent(EVENT, event('d-e-raise', { from: 300, to: 4000, lateness: 3700 }), 100);
+        r.onEvent(EVENT, event('d-e-max', { from: 4000, to: 4000, lateness: 4100 }), 200);
+        expect(r.warning(200, CHRONY)).toBe(EGRESS_AT_MAX_TEXT);
+        const ramp = r.onEvent(
+            EVENT,
+            event('d-e-ramp', { from: 4000, to: 400, lateness: 180 }),
+            60_200,
+        )!;
+        expect(ramp).toEqual([
+            {
+                level: 'info',
+                obj: { egressEvent: expect.objectContaining({ kind: 'd-e-ramp' }) },
+                msg: 'Egress D_e ramping 4000 → 400 ms (lateness 180 ms), about 1000 min; nothing skipped',
+            },
+        ]);
+        expect(r.warning(60_200, CHRONY)).toBeNull();
+        // The stats carry D_e as it falls; the ramp itself counts toward no "unstable".
+        r.onEvent(STATS, stats({ dE: 3900, inserted: 10, packets: 20 }), 90_000);
+        expect(r.summary(90_000, CHRONY)).toMatchObject({ delayMs: 3900, delayChanges: 1 });
+        for (let k = 1; k <= 4; k++) {
+            r.onEvent(
+                EVENT,
+                event('d-e-ramp', { from: 3900, to: 400, lateness: 180 }),
+                90_000 + k * 1000,
+            );
+        }
+        r.onEvent(STATS, stats({ dE: 3800, inserted: 20, packets: 30 }), 95_000);
+        expect(r.warning(95_000, CHRONY)).toBeNull();
     });
 
     it('E unknown: not traceable, the warning while the writer reports', () => {

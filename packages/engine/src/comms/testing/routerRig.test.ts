@@ -6,6 +6,7 @@ describe('repoPlugin: the timing settings as PluginLoader adds them', () => {
         for (const id of ['srt-output', 'rist-output', 'mpegts-ip-output']) {
             const props = repoPlugin(id).schema.properties as Record<string, unknown>;
             expect(props).toHaveProperty('egressDelayRecoverS');
+            expect(props).toHaveProperty('egressDelayRampDown');
             expect(props).not.toHaveProperty('ingestOffsetMs');
             expect(props).not.toHaveProperty('pidTrimsMs');
             expect(props).not.toHaveProperty('smoothingCooldownMin');
