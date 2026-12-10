@@ -2712,7 +2712,7 @@ std::string egress_event_json(const EgressEvent& e) {
         case K::d_e_lower:
             kv["gapNs"] = n(e.gap_ns);
             [[fallthrough]];
-        case K::d_e_start: case K::d_e_raise: case K::d_e_max: case K::d_e_recover:
+        case K::d_e_start: case K::d_e_raise: case K::d_e_max: case K::d_e_recover: case K::d_e_ramp:
             kv["program"] = n(e.program);
             kv["fromNs"] = n(e.from_ns);
             kv["toNs"] = n(e.to_ns);
@@ -2799,13 +2799,18 @@ int egress_main(int argc, char** argv) {
         const std::pair<const char*, int64_t*> keys[] = {
             {"pcrIntervalMs", &cfg.pcr_interval_ns}, {"marginMs", &cfg.margin_ns}, {"headroomMs", &cfg.headroom_ns},
             {"floorMs", &cfg.floor_ns}, {"maxMs", &cfg.max_ns}, {"gapLowerMinMs", &cfg.gap_lower_min_ns},
-            {"recoverAfterMs", &cfg.recover_after_ns}, {"recoverMinMs", &cfg.recover_min_ns}};
+            {"recoverAfterMs", &cfg.recover_after_ns}, {"recoverMinMs", &cfg.recover_min_ns},
+            {"rampAfterMs", &cfg.ramp_after_ns}};
         for (const auto& k : keys) {
             if (const Json* v = c->get(k.first)) {
                 int64_t x;
                 if (!py_int(*v, &x)) return std::fprintf(stderr, "mrts_cli: bad config %s\n", k.first), 2;
                 *k.second = x * MS;
             }
+        }
+        if (const Json* v = c->get("rampPpm")) {   // B-269: a rate, not ms; unclamped for fixtures
+            if (!py_int(*v, &cfg.ramp_ppm) || cfg.ramp_ppm < 0)
+                return std::fprintf(stderr, "mrts_cli: bad config rampPpm\n"), 2;
         }
     }
     ClockDecl clock;

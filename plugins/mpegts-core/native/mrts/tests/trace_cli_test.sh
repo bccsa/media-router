@@ -431,7 +431,9 @@ sum() { awk -F"\"$1\":" 'NF > 1 { split($2, a, ","); r += a[1] } END { print r +
 # Every egress case through `mrts_cli egress --out`, then pcrcheck: five clean, the rest only their
 # replay inputs' faults (sparse packets, CC errors carried, the replay clock's jumps at
 # bus-pmt-change and gap-marker; row B-223; at mixer-302m-recover's rise the clock runs 1.9 times
-# content, stretching the capture's burst gaps past 40 ms, B-265). No timing PES is ever at its PCR.
+# content, stretching the capture's burst gaps past 40 ms, B-265; mixer-302m-ramp's test ramp runs
+# the PCR 10 % fast, so its intervals read 10 % long in PCR time, B-269: at 60 ppm, 2 us on 35 ms).
+# No timing PES is ever at its PCR.
 all=0
 while read -r name rep jumps cc viol; do
     clock=$EG/$name.clock.json
@@ -462,6 +464,7 @@ bus-pmt-change 39 1 23 63
 gap-marker 0 2 0 2
 hevc-aac-max 96 0 0 96
 mixer-302m-ptp 0 0 0 0
+mixer-302m-ramp 68 0 0 68
 mixer-302m-recover 10 0 0 10
 mpts-two-programs 0 0 128 128
 mux-unbounded-video 0 0 0 0
@@ -470,8 +473,8 @@ pes-header-split 39 0 0 39
 pmt-version-bump-reepoch 0 0 0 0
 wrap-33bit 111 0 0 111
 CASES
-[ "$all" -eq 0 ] && [ "$(ls "$EG"/*.clock.json | wc -l)" -eq 13 ]
-check "pcrcheck: the thirteen golden outputs, five clean, the rest only their inputs' faults; no timing PES at its PCR" $?
+[ "$all" -eq 0 ] && [ "$(ls "$EG"/*.clock.json | wc -l)" -eq 14 ]
+check "pcrcheck: the fourteen golden outputs, five clean, the rest only their inputs' faults; no timing PES at its PCR" $?
 grep -q '"pcrFlagged":2,.*"pcrJumpsUnflagged":0,"pcrJumpsFlagged":1,' "$T/pmt-version-bump-reepoch.pcr" &&
     grep -q '"untimedBeforePcr":3,' "$T/occ-relay-unknown-e.pcr" && grep -q '{"pid":32,"timing":false,' "$T/occ-relay-unknown-e.pcr" &&
     grep -q '"intervalHistMs":{"10":1,"20":10,"30":0,"35":0,"40":20,"100":0}' "$T/mux-unbounded-video.pcr"

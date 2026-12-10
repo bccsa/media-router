@@ -35,9 +35,10 @@ bool timing_sid(uint8_t sid, int pid, int timing_pid) {
 
 // --- EgressDelay (part 4.4) -----------------------------------------------------------------
 
-EgressDelay::EgressDelay(const EgressConfig& cfg)
-    : cfg_(cfg), d_e_(cfg.floor_ns + cfg.margin_ns),
-      bucket_ns_(std::max<int64_t>(cfg.recover_after_ns / RECOVER_BUCKETS, 1)) {}
+EgressDelay::EgressDelay(const EgressConfig& cfg) : cfg_(cfg), d_e_(cfg.floor_ns + cfg.margin_ns) {
+    recover_win_.bucket_ns = std::max<int64_t>(cfg.recover_after_ns / RECOVER_BUCKETS, 1);
+    ramp_win_.bucket_ns = std::max<int64_t>(cfg.ramp_after_ns / RECOVER_BUCKETS, 1);
+}
 
 int64_t EgressDelay::eps_ns(const std::optional<int64_t>& error_us) {
     return error_us ? std::min(*error_us, EPS_CAP_NS / 1000) * 1000 : EPS_CAP_NS;
@@ -62,42 +63,98 @@ int EgressDelay::count(Change* out, int n) {
     return n;
 }
 
-// B-265: the window starts anew, its first bucket open from `now`; the PES that restarts it (a
-// raise's, a lowering's) does not count in it.
+void EgressDelay::PeakWindow::restart(int64_t now_ns) {
+    next_rot = now_ns + bucket_ns;
+    closed = 0;
+    open_peak = 0;
+}
+
+bool EgressDelay::PeakWindow::feed(int64_t now_ns, int64_t lam, int64_t* peak) {
+    if (now_ns >= next_rot + bucket_ns) {
+        restart(now_ns);
+        return false;
+    }
+    if (now_ns >= next_rot) {
+        for (int i = 0; i + 1 < RECOVER_BUCKETS; i++) peaks[i] = peaks[i + 1];
+        peaks[RECOVER_BUCKETS - 1] = open_peak;
+        next_rot += bucket_ns;
+        closed = std::min(closed + 1, RECOVER_BUCKETS);
+        open_peak = lam;
+    } else {
+        open_peak = std::max(open_peak, lam);   // in the open bucket, a reading behind it too
+    }
+    if (closed < RECOVER_BUCKETS) return false;
+    int64_t p = open_peak;
+    for (int64_t v : peaks) p = std::max(p, v);
+    *peak = p;
+    return true;
+}
+
+// B-265, B-269: the windows start anew, their first bucket open from `now`; the PES that restarts
+// them (a step's) does not count in them. Every D_e step restarts them; a ramp's progress does not.
 void EgressDelay::restart(int64_t now_ns) {
-    if (cfg_.recover_after_ns <= 0) return;
-    next_rot_ = now_ns + bucket_ns_;
-    closed_ = 0;
-    open_peak_ = 0;
+    if (cfg_.recover_after_ns > 0) recover_win_.restart(now_ns);
+    if (cfg_.ramp_ppm > 0) ramp_win_.restart(now_ns);
 }
 
 // B-265: a timing PES that neither started, lowered nor raised D_e. Once four whole buckets have
 // closed since the restart, D_e falls in one step to what the peak lateness over them and the open
 // bucket needs, when that is at least recover_min down. A bucket with no timing PES restarts.
 int EgressDelay::recover(int64_t now_ns, int64_t lam, int64_t eps, Change out[2]) {
-    if (now_ns >= next_rot_ + bucket_ns_) {
-        restart(now_ns);
-        return 0;
-    }
-    if (now_ns >= next_rot_) {
-        for (int i = 0; i + 1 < RECOVER_BUCKETS; i++) peaks_[i] = peaks_[i + 1];
-        peaks_[RECOVER_BUCKETS - 1] = open_peak_;
-        next_rot_ += bucket_ns_;
-        closed_ = std::min(closed_ + 1, RECOVER_BUCKETS);
-        open_peak_ = lam;
-    } else {
-        open_peak_ = std::max(open_peak_, lam);   // in the open bucket, a reading behind it too
-    }
-    if (closed_ < RECOVER_BUCKETS) return 0;
-    int64_t peak = open_peak_;
-    for (int64_t v : peaks_) peak = std::max(peak, v);
+    int64_t peak = 0;
+    if (!recover_win_.feed(now_ns, lam, &peak)) return 0;
     const int64_t target = std::max(cfg_.floor_ns, need(peak, eps));
     if (d_e_ - target < cfg_.recover_min_ns) return 0;
     out[0] = {Kind::recover, d_e_, target, peak, 0};
     d_e_ = target;
     max_episode_ = false;
+    ramping_ = false;
     restart(now_ns);
     return count(out, 1);
+}
+
+// B-269: a timing PES that neither started, lowered, raised nor recovered D_e. Once four whole
+// buckets of ramp_after / 4 have closed since the last step, a target under D_e starts a ramp to
+// it. While it runs, each full window re-reads the target: lower or higher, the ramp heads for it;
+// at or above the D_e reached, the ramp finishes on the 10 ms step below, so D_e is on the step
+// whenever no ramp runs. A window that restarts for a bucket with no PES leaves the target as it
+// was. Never counted: no step, so no discontinuity and no "unstable" alarm.
+int EgressDelay::ramp(int64_t now_ns, int64_t lam, int64_t eps, Change out[2]) {
+    int64_t peak = 0;
+    if (!ramp_win_.feed(now_ns, lam, &peak)) return 0;
+    const int64_t target = std::max(cfg_.floor_ns, need(peak, eps));
+    if (ramping_) {
+        ramp_to_ = target < d_e_ ? target : std::max(cfg_.floor_ns, floor_div(d_e_, STEP_NS) * STEP_NS);
+        if (ramp_to_ >= d_e_) ramping_ = false;   // on the step already: nothing left to ramp
+        return 0;
+    }
+    if (target >= d_e_) return 0;
+    ramping_ = true;
+    ramp_t0_ = now_ns;
+    ramp_from_ = d_e_;
+    ramp_to_ = target;
+    max_episode_ = false;
+    out[0] = {Kind::ramp, d_e_, target, peak, 0};
+    return 1;
+}
+
+int64_t EgressDelay::at(int64_t t) const {
+    if (!ramping_) return d_e_;
+    const int64_t el = t - ramp_t0_;
+    if (el <= 0) return ramp_from_;
+    // Past el_max the line is under ramp_to whatever ramp_to is; capped so el * ppm cannot overflow.
+    const int64_t el_max = (ramp_from_ - ramp_to_) * 1000000 / cfg_.ramp_ppm + 1;
+    return std::max(ramp_to_, ramp_from_ - std::min(el, el_max) * cfg_.ramp_ppm / 1000000);
+}
+
+void EgressDelay::advance(int64_t t) {
+    if (!ramping_) return;
+    d_e_ = at(t);
+    if (d_e_ <= ramp_to_) ramping_ = false;
+}
+
+int64_t EgressDelay::published() const {
+    return cfg_.ramp_ppm > 0 ? floor_div(d_e_, STEP_NS) * STEP_NS : d_e_;
 }
 
 int EgressDelay::on_pes(int64_t lateness_ns, int64_t eps, int64_t now_ns, Change out[2]) {
@@ -107,6 +164,7 @@ int EgressDelay::on_pes(int64_t lateness_ns, int64_t eps, int64_t now_ns, Change
     }
     const int64_t lam = std::max<int64_t>(0, lateness_ns);
     const int64_t nd = need(lam, eps);
+    advance(now_ns);                          // B-269: where a ramp has got to by now
     const int64_t old = d_e_;
     if (!started_) {
         started_ = true;
@@ -129,22 +187,30 @@ int EgressDelay::on_pes(int64_t lateness_ns, int64_t eps, int64_t now_ns, Change
         gap_ns_ = 0;
         const int64_t target = std::max(cfg_.floor_ns, nd);
         const int64_t low = std::max(target, ceil_step(d_e_ - g, STEP_NS));
-        if (low < d_e_) {  // a gap under one step moves nothing: no event
+        // A gap under one step moves nothing: no event. With the ramp on, D_e can sit off the step
+        // (mid-ramp, or held just under max), so the lowering must be a whole step too, or a gap
+        // would flag a PCR for a sliver.
+        const bool off_step = cfg_.ramp_ppm > 0 && d_e_ % STEP_NS != 0;
+        if (low <= d_e_ - (off_step ? STEP_NS : 1)) {
             d_e_ = low;
             max_episode_ = false;
+            ramping_ = false;
             restart(now_ns);
             out[0] = {Kind::lower, old, d_e_, lam, g};
             return count(out, 1);
         }
     }
     if (lam > d_e_ - cfg_.headroom_ns) {
+        ramping_ = false;                     // from where the ramp had got to
         restart(now_ns);
         int64_t v = nd;
         if (cfg_.max_ns > 0 && v > cfg_.max_ns) {
             v = cfg_.max_ns;
             const bool first = !max_episode_;
             max_episode_ = true;
-            if (v <= old) {
+            // A ramp can leave D_e off the step just under max: a raise to max by less than a step
+            // would flag a PCR for a sliver, so D_e is held where it is (B-269).
+            if (v <= old || (cfg_.ramp_ppm > 0 && v - old < STEP_NS)) {
                 if (!first) return 0;
                 out[0] = {Kind::max, old, old, lam, 0};
                 return 1;
@@ -159,7 +225,11 @@ int EgressDelay::on_pes(int64_t lateness_ns, int64_t eps, int64_t now_ns, Change
         out[0] = {Kind::raise, old, v, lam, 0};
         return count(out, 1);
     }
-    return cfg_.recover_after_ns > 0 ? recover(now_ns, lam, eps, out) : 0;
+    if (cfg_.recover_after_ns > 0) {
+        const int n = recover(now_ns, lam, eps, out);
+        if (n > 0) return n;
+    }
+    return cfg_.ramp_ppm > 0 ? ramp(now_ns, lam, eps, out) : 0;
 }
 
 const char* egress_event_name(EgressEvent::Kind k) {
@@ -174,6 +244,7 @@ const char* egress_event_name(EgressEvent::Kind k) {
         case EgressEvent::Kind::pmt_grew: return "pmt-grew";
         case EgressEvent::Kind::cc_lost_in: return "cc-lost-in";
         case EgressEvent::Kind::descriptor_dropped: return "descriptor-dropped";
+        case EgressEvent::Kind::d_e_ramp: return "d-e-ramp";
     }
     return "?";
 }
@@ -229,6 +300,7 @@ struct EgressCore::Prog {
     std::optional<int64_t> pcr_last_t;
     EgressStats st;
     EgressWindow win;
+    int64_t published = INT64_MIN;           // the descriptor's D_e last judged (B-269)
 };
 
 // --- PMT sections in, packet by packet ------------------------------------------------------
@@ -493,7 +565,7 @@ HouseTimeDecl EgressCore::decl(const Prog& p) const {
     d.clock_error_class = pub_class_;
     d.gm_identity = ptp ? *c.gm : ~0ull;
     d.epoch_seq = (uint16_t)(c.seq & 0xFFFF);
-    d.d_e_90k = (uint32_t)ns_to_pts90k(p.delay.d_e());
+    d.d_e_90k = (uint32_t)ns_to_pts90k(p.delay.published());
     d.timeline_id = c.timeline_id;
     return d;
 }
@@ -744,8 +816,9 @@ void EgressCore::insert_pcr(size_t i, Prog& p, bool disc) {
     disc = disc || p.disc_pending;
     p.disc_pending = false;
     const int64_t t = read(i);
+    follow_ramp(i, p, t);
     uint8_t b[PKT];
-    build_pcr_packet(p.pcr_out, net_pcr27(t + e_ns_, p.delay.d_e()), p.sched.cc(), disc, b);
+    build_pcr_packet(p.pcr_out, net_pcr27(t + e_ns_, p.delay.at(t)), p.sched.cc(), disc, b);
     res_.push((uint32_t)i, EgressEdit::Op::insert, b);
     p.st.pcr_inserted++;
     saw_pcr(p, t);
@@ -811,7 +884,8 @@ void EgressCore::gap(int pid, int64_t end, int64_t g) {
 void EgressCore::write_pcr_at(size_t i, uint8_t* buf, Prog& p, int pid) {
     if (read_pcr(buf) < 0) return;
     const int64_t t = read(i);
-    write_pcr(buf, net_pcr27(t + e_ns_, p.delay.d_e()));
+    follow_ramp(i, p, t);
+    write_pcr(buf, net_pcr27(t + e_ns_, p.delay.at(t)));
     p.st.pcr_written++;
     if (pid == p.pcr_out) saw_pcr(p, t);
 }
@@ -844,7 +918,7 @@ void EgressCore::lateness(size_t i, Prog& p, int64_t lam) {
     for (int k = 0; k < n; k++) {
         static const EgressEvent::Kind kinds[] = {EgressEvent::Kind::d_e_start, EgressEvent::Kind::d_e_raise,
                                                   EgressEvent::Kind::d_e_lower, EgressEvent::Kind::d_e_max,
-                                                  EgressEvent::Kind::d_e_recover};
+                                                  EgressEvent::Kind::d_e_recover, EgressEvent::Kind::d_e_ramp};
         EgressEvent e{kinds[(int)ch[k].kind]};
         e.program = p.number;
         e.from_ns = ch[k].from_ns;
@@ -852,9 +926,28 @@ void EgressCore::lateness(size_t i, Prog& p, int64_t lam) {
         e.lateness_ns = ch[k].lateness_ns;
         e.gap_ns = ch[k].gap_ns;
         event(i, e);
-        moved = moved || ch[k].from_ns != ch[k].to_ns;
+        // A ramp's start is no step: its PCRs stay continuous (B-269).
+        moved = moved || (ch[k].kind != EgressDelay::Kind::ramp && ch[k].from_ns != ch[k].to_ns);
     }
-    if (moved) discontinuity(i, p, false);
+    if (moved) {
+        discontinuity(i, p, false);
+        p.published = p.delay.published();
+    } else {
+        publish(i, p);
+    }
+}
+
+void EgressCore::follow_ramp(size_t i, Prog& p, int64_t t) {
+    if (!p.delay.ramping()) return;
+    p.delay.advance(t);
+    publish(i, p);
+}
+
+void EgressCore::publish(size_t i, Prog& p) {
+    // B-269: a ramp crossed a 10 ms step. The new PMT, with no flagged PCR: the PCR is continuous.
+    if (cfg_.ramp_ppm <= 0 || !p.has_section || p.delay.published() == p.published) return;
+    p.published = p.delay.published();
+    if (rebuild(i, p)) emit_pmt(i, p);
 }
 
 EgressCore::Verdict EgressCore::on_es(size_t i, PacketView& v, Prog& p) {

@@ -32,6 +32,11 @@ struct EgressConfig {
     // D_e falls to it in one step, content the receivers skip. 0: off, D_e lowered only at a gap.
     int64_t recover_after_ns = 0;
     int64_t recover_min_ns = 500 * EGRESS_MS;
+    // B-269, opt-in: once the peak lateness over ramp_after needs a lower D_e, D_e falls to it
+    // continuously at ramp_ppm (the PCR runs that much fast; nothing is dropped, no discontinuity).
+    // 0: off. Restamp receivers follow up to about 100 ppm without a relock or a rate alarm.
+    int64_t ramp_ppm = 0;
+    int64_t ramp_after_ns = 60000 * EGRESS_MS;
 };
 
 // The clock read for a PCR written at packet `packet` of the buffer (the element ignores
@@ -45,7 +50,9 @@ class ClockReader {
 // D_e of one program (part 4.4): started from its first timing PES, raised when the
 // lateness comes within the headroom, lowered at a gap and by at most the gap time no
 // earlier gap covered, held at max_ns when set. With recover_after set (B-265), also lowered
-// in one step to what the window's peak lateness needs, a skip the receivers hear.
+// in one step to what the window's peak lateness needs, a skip the receivers hear. With
+// ramp_ppm set (B-269), also lowered continuously to it at ramp_ppm, which receivers follow as a
+// sender clock that runs fast for a while: nothing is skipped.
 class EgressDelay {
   public:
     static constexpr int64_t LATE_MAX_NS = 60000000000LL;   // S22: beyond, off house time
@@ -54,7 +61,9 @@ class EgressDelay {
     // The recover window: this many closed buckets of recover_after / 4 on `now`, the grid
     // anchored at the window's restart, and the open one beside them.
     static constexpr int RECOVER_BUCKETS = 4;
-    enum class Kind : uint8_t { start, raise, lower, max, recover };
+    // `ramp` (B-269) starts a ramp: from the D_e it leaves, to its target then. It is not a step: it
+    // is not counted in changes() and moves no PCR discontinuity.
+    enum class Kind : uint8_t { start, raise, lower, max, recover, ramp };
     struct Change {
         Kind kind;
         int64_t from_ns, to_ns, lateness_ns, gap_ns;
@@ -68,6 +77,17 @@ class EgressDelay {
     // the clock reading the lateness was taken at (the recover window's time).
     int on_pes(int64_t lateness_ns, int64_t eps_ns, int64_t now_ns, Change out[2]);
     int64_t d_e() const { return d_e_; }
+    // D_e for a PCR written at clock reading `t` (the same clock as on_pes's `now`, never behind
+    // it): d_e() but while a ramp runs, where it falls at ramp_ppm from the ramp's start.
+    int64_t at(int64_t t) const;
+    // B-269: D_e to where the ramp has got at clock reading `t`; the ramp ends at its target. Each
+    // timing PES does this first; a PCR written with no timing PES (a silence's timer PCR, a
+    // PCR-only packet) does it too, so the descriptor and stats keep up with the PCRs.
+    void advance(int64_t t);
+    // What the descriptor declares (B-269): with ramp_ppm set, d_e() floored to the 10 ms step, so a
+    // ramp changes it once per step and a Trust receiver's transit reads it at most a step high.
+    int64_t published() const;
+    bool ramping() const { return ramping_; }
     bool started() const { return started_; }
     uint64_t changes() const { return changes_; }
     uint64_t off_house() const { return off_house_; }
@@ -77,6 +97,21 @@ class EgressDelay {
     int count(Change* out, int n);
     void restart(int64_t now_ns);
     int recover(int64_t now_ns, int64_t lam, int64_t eps, Change out[2]);
+    int ramp(int64_t now_ns, int64_t lam, int64_t eps, Change out[2]);
+
+    // The peak lateness of four closed buckets of a span / 4 on `now`, the grid anchored at the
+    // restart, and the open one beside them: B-265's recover window and B-269's ramp window.
+    struct PeakWindow {
+        int64_t bucket_ns = 1;
+        int64_t next_rot = 0;                 // when the open bucket closes
+        int closed = 0;                       // buckets closed since the restart, up to 4
+        int64_t open_peak = 0;
+        std::array<int64_t, RECOVER_BUCKETS> peaks{};   // oldest first
+        void restart(int64_t now_ns);
+        // One timing PES: true, with the peak, once four buckets have closed since the restart.
+        // A bucket with no timing PES restarts it, that PES not counted.
+        bool feed(int64_t now_ns, int64_t lam, int64_t* peak);
+    };
 
     EgressConfig cfg_;
     int64_t d_e_;
@@ -86,18 +121,16 @@ class EgressDelay {
     int64_t gap_until_ = 0;                   // the end of the latest gap counted
     bool max_episode_ = false;
     uint64_t off_house_ = 0, changes_ = 0;
-    // The recover window (B-265): the peak lateness of the open bucket and of the last closed ones.
-    int64_t bucket_ns_;
-    int64_t next_rot_ = 0;                    // when the open bucket closes
-    int closed_ = 0;                          // buckets closed since the restart, up to 4
-    int64_t open_peak_ = 0;
-    std::array<int64_t, RECOVER_BUCKETS> peaks_{};   // oldest first
+    PeakWindow recover_win_, ramp_win_;
+    // The ramp (B-269): D_e = max(ramp_to, ramp_from - (t - ramp_t0) * ramp_ppm / 1e6).
+    bool ramping_ = false;
+    int64_t ramp_t0_ = 0, ramp_from_ = 0, ramp_to_ = 0;
 };
 
 struct EgressEvent {
     enum class Kind : uint8_t {
         d_e_start, d_e_raise, d_e_lower, d_e_max, d_e_recover, re_epoch, pcr_pid_assigned, pmt_grew,
-        cc_lost_in, descriptor_dropped
+        cc_lost_in, descriptor_dropped, d_e_ramp
     };
     Kind kind;
     uint64_t packet = 0;                      // the input packet it came at, from the start
@@ -244,6 +277,10 @@ class EgressCore {
     void write_pcr_at(size_t i, uint8_t* buf, Prog& p, int pid);
     void times(size_t i, Prog& p, int pid, const PesHeader& h, int64_t& pts33, int64_t& dts33);
     void lateness(size_t i, Prog& p, int64_t lam);
+    // B-269: a PCR at clock reading t moves a running ramp's D_e (advance); then publish.
+    void follow_ramp(size_t i, Prog& p, int64_t t);
+    // B-269: the descriptor's D_e moved with no step: the new PMT before packet i, no flagged PCR.
+    void publish(size_t i, Prog& p);
     Verdict on_es(size_t i, PacketView& v, Prog& p);
     Prog* prog_of(int number) const;
 

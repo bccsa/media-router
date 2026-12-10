@@ -3439,6 +3439,57 @@ void test_vstc_crawl() {
               b.locked_at > 120 * S && b.end == VirtualStc::State::locked);
 }
 
+// B-269: a sender's network egress ramping its D_e down. From 900 s its PCR runs ppm fast until
+// D_e has fallen total_ms (PTS unchanged), on an exact house clock (no source drift, as between two
+// house-locked engines) and the usual path.
+struct RampRun {
+    int relocks = 0, steps = 0, warn_posts = 0, degraded = 0;
+    VirtualStc::State end = VirtualStc::State::acquiring;
+};
+
+RampRun ramp_run(int64_t ppm, int64_t total_ms, int64_t secs) {
+    const int64_t t0 = 900 * S, dur = ppm > 0 ? total_ms * MS * 1000000 / ppm : 0;
+    VirtualStc v;
+    Fnv f;
+    RampRun r;
+    int64_t last = INT64_MIN;
+    auto shape = [=](int pid, int64_t t) {
+        Shape sh;
+        if (pid == PCR_PID && ppm > 0 && t > t0) sh.pcr_ns = std::min(t - t0, dur) * ppm / 1000000;
+        return sh;
+    };
+    drive(v, program(secs, 0, 11, shape), f, [&](const Pkt& p, const VirtualStc::Mapping&) {
+        if (last != INT64_MIN && p.h - last < 2 * S) return;
+        last = p.h;
+        const VirtualStc::Stats st = v.stats();
+        r.warn_posts += st.state == VirtualStc::State::locked && st.rate_warning;
+    });
+    for (const StcEvent& e : fold_events(v, f)) {
+        r.relocks += e.kind == StcEvent::Kind::relock;
+        r.steps += e.kind == StcEvent::Kind::relock && !std::strcmp(e.reason, "envelope-step");
+        r.degraded += e.kind == StcEvent::Kind::degraded;
+    }
+    r.end = v.state();
+    std::printf("  ramp %lld ppm, %lld ms: %d relock(s), %d envelope step(s), %d rate-warning post(s), %d "
+                "degraded, end %s\n",
+                (long long)ppm, (long long)total_ms, r.relocks, r.steps, r.warn_posts, r.degraded, state_name(r.end));
+    return r;
+}
+
+void test_vstc_egress_ramp() {
+    // 300 ms at 60 ppm is 5000 s of ramp; 1500 s after it for the line to settle.
+    const RampRun none = ramp_run(0, 0, 7400), slow = ramp_run(60, 300, 7400);
+    CHECK("vstc egress ramp (B-269): D_e down 300 ms at 60 ppm, the PCR that much fast for 5000 s, is followed "
+          "as a sender clock: no relock or envelope step beyond the unramped run's, no rate warning, never degraded, "
+          "locked at the end",
+          slow.relocks == none.relocks && slow.steps == none.steps && slow.warn_posts == 0 && slow.degraded == 0 &&
+              slow.end == VirtualStc::State::locked && none.end == VirtualStc::State::locked);
+    const RampRun fast = ramp_run(300, 300, 2800);
+    CHECK("vstc egress ramp: the bound is real: 300 ms at 300 ppm relocks or warns (why the egress's rate stays "
+          "under 100 ppm)",
+          fast.relocks > none.relocks || fast.warn_posts > 0);
+}
+
 void test_determinism() {
     const uint64_t d1 = degraded_scenario(false), d2 = degraded_scenario(false);
     const uint64_t s1 = straddle_scenario(false), s2 = straddle_scenario(false);
@@ -3508,6 +3559,7 @@ int main(int argc, char** argv) {
     test_vstc_one_timeline();
     test_vstc_first_fit();
     test_vstc_crawl();
+    test_vstc_egress_ramp();
     test_determinism();
     std::printf("\n  CHECKSUM ts_stc %016llx (compare across machines)\n", (unsigned long long)g_all.h);
     return test_summary("ts_stc");

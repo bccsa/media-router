@@ -11,6 +11,7 @@
 
 #include "mrts/ts_egress.h"
 #include "mrts/ts_hcdesc.h"
+#include "mrts/ts_pcr.h"
 #include "mrtshouse.h"
 
 #define GST_CAT_DEFAULT mrtshouse_debug
@@ -29,6 +30,7 @@ enum {
     PROP_GAP_LOWER_MIN_MS,
     PROP_D_E_RECOVER_AFTER_MS,
     PROP_D_E_RECOVER_MIN_MS,
+    PROP_D_E_RAMP_PPM,
     PROP_STATS_INTERVAL_MS,
     PROP_STATS,
     PROP_D_E_NS,
@@ -62,7 +64,7 @@ struct _GstMrtsEgress {
     gchar* timeline_id;
     mrts::ClockDecl* decl;
     guint pcr_interval_ms, margin_ms, headroom_ms, floor_ms, max_ms, gap_lower_min_ms;
-    guint recover_after_ms, recover_min_ms;
+    guint recover_after_ms, recover_min_ms, ramp_ppm;
     std::atomic<bool> dirty;
     std::atomic<guint> stats_interval_ms;
     std::atomic<gint64> d_e_ns;
@@ -198,6 +200,7 @@ static void egress_build(GstMrtsEgress* self) {
     cfg.gap_lower_min_ns = (int64_t)self->gap_lower_min_ms * GST_MSECOND;
     cfg.recover_after_ns = (int64_t)self->recover_after_ms * GST_MSECOND;
     cfg.recover_min_ns = (int64_t)self->recover_min_ms * GST_MSECOND;
+    cfg.ramp_ppm = (int64_t)self->ramp_ppm;
     GST_OBJECT_UNLOCK(self);
     self->core = new EgressCore(cfg);
     self->dirty.store(true, std::memory_order_relaxed);   // the declaration in force, at once
@@ -226,7 +229,7 @@ static void egress_post_events(GstMrtsEgress* self) {
     for (const mrts::EgressEvent& e : self->core->take_events()) {
         GST_DEBUG_OBJECT(self, "event %s program %d", mrts::egress_event_name(e.kind), e.program);
         moved = moved || e.kind == K::d_e_start || e.kind == K::d_e_raise || e.kind == K::d_e_lower ||
-                e.kind == K::d_e_recover;
+                e.kind == K::d_e_recover || e.kind == K::d_e_ramp;
         egress_post(self, gst_structure_new(
             "mrtsegress-event", "kind", G_TYPE_STRING, mrts::egress_event_name(e.kind), "program",
             G_TYPE_INT, e.program, "pid", G_TYPE_INT, e.pid, "from-ns", G_TYPE_INT64, (gint64)e.from_ns,
@@ -556,7 +559,9 @@ static void egress_timer_tick(GstMrtsEgress* self) {
     const gint64 now = clk.read(0);
     if (self->core->pcr_due_at() <= now) {
         const mrts::EgressResult& r = self->core->tick(now, clk);
-        const size_t made = r.edits().size();
+        size_t made = 0;                      /* PCRs only: a ramp's PMT can ride with them (B-269) */
+        for (const mrts::EgressEdit& e : r.edits())
+            if (mrts::read_pcr(r.bytes(e)) >= 0) made++;
         GstBuffer* out = egress_output(self, NULL, NULL, 0, r);
         if (out) {
             self->timer_pcrs += made;
@@ -715,6 +720,7 @@ static void egress_set_property(GObject* object, guint prop_id, const GValue* va
         case PROP_GAP_LOWER_MIN_MS: egress_set_uint(self, &self->gap_lower_min_ms, value); break;
         case PROP_D_E_RECOVER_AFTER_MS: egress_set_uint(self, &self->recover_after_ms, value); break;
         case PROP_D_E_RECOVER_MIN_MS: egress_set_uint(self, &self->recover_min_ms, value); break;
+        case PROP_D_E_RAMP_PPM: egress_set_uint(self, &self->ramp_ppm, value); break;
         case PROP_STATS_INTERVAL_MS:
             self->stats_interval_ms.store(g_value_get_uint(value), std::memory_order_relaxed);
             break;
@@ -752,6 +758,7 @@ static void egress_get_property(GObject* object, guint prop_id, GValue* value, G
         case PROP_GAP_LOWER_MIN_MS: egress_get_uint(self, &self->gap_lower_min_ms, value); break;
         case PROP_D_E_RECOVER_AFTER_MS: egress_get_uint(self, &self->recover_after_ms, value); break;
         case PROP_D_E_RECOVER_MIN_MS: egress_get_uint(self, &self->recover_min_ms, value); break;
+        case PROP_D_E_RAMP_PPM: egress_get_uint(self, &self->ramp_ppm, value); break;
         case PROP_STATS_INTERVAL_MS:
             g_value_set_uint(value, self->stats_interval_ms.load(std::memory_order_relaxed));
             break;
@@ -823,6 +830,7 @@ static void gst_mrtsegress_init(GstMrtsEgress* self) {
     self->gap_lower_min_ms = (guint)(cfg.gap_lower_min_ns / GST_MSECOND);
     self->recover_after_ms = (guint)(cfg.recover_after_ns / GST_MSECOND);
     self->recover_min_ms = (guint)(cfg.recover_min_ns / GST_MSECOND);
+    self->ramp_ppm = (guint)cfg.ramp_ppm;
     self->core = NULL;
     self->pieces = new std::vector<EgressPiece>();
     self->fresh = new std::vector<const guint8*>();
@@ -921,6 +929,14 @@ static void gst_mrtsegress_class_init(GstMrtsEgressClass* klass) {
                           "The least step down d-e-recover-after-ms takes. Applies at the next "
                           "start.",
                           100, 60000, (guint)(cfg.recover_min_ns / GST_MSECOND), at_start));
+    g_object_class_install_property(
+        gobject_class, PROP_D_E_RAMP_PPM,
+        g_param_spec_uint("d-e-ramp-ppm", "D_e ramp (ppm)",
+                          "Opt-in (B-269): once the peak lateness over 60 s needs a lower D_e, D_e "
+                          "falls to it at this rate, with a d-e-ramp event; the PCR runs this much "
+                          "fast meanwhile, no content is skipped. Restamp receivers follow up to "
+                          "about 100 ppm. 0: off. Applies at the next start.",
+                          0, 1000, (guint)cfg.ramp_ppm, at_start));
     g_object_class_install_property(
         gobject_class, PROP_STATS_INTERVAL_MS,
         g_param_spec_uint("stats-interval-ms", "Stats interval (ms)",

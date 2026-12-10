@@ -1338,6 +1338,256 @@ def case_recover():
     return res
 
 
+# --- B-269: the opt-in ramp ---------------------------------------------------------------------
+
+def _ramps(evs):
+    return [(t, e) for t, e in evs if e[0] == "d-e-ramp"]
+
+
+def _rcfg(ppm=100000, after_ms=2000, **kw):
+    """A ramp of ppm (100000: 0.1 ms a ms, so a test's seconds do what 80 ppm does in hours)."""
+    return ec.EgressConfig(ramp_ppm=ppm, ramp_after_ns=after_ms * MS, **kw)
+
+
+RAMP_CONFIG = {"rampPpm": 100000, "rampAfterMs": 2000}
+
+
+def _ramp_walk(out, pcr_pid):
+    """The PMT version bumps of an output: (d_e of each step's PMT, which a flagged PCR-only packet
+    follows), ([(from, to)] of each ramp's PMT, which none follows), the flagged PCRs on pcr_pid,
+    and whether its PCRs from the first ramp PMT on only ever rise (the replay's clock, content +
+    lateness, runs back where a lateness spike falls, so before it they may not); None for a
+    version that skips."""
+    recs = Walk(out).recs
+    steps, ramps = [], []
+    first_ramp = None
+    last_v = last_d = None
+    for k, (kind, _idx, r) in enumerate(recs):
+        if kind != "pmt":
+            continue
+        d = ec.pts90k_to_ns(r["decl"].d_e_90k) if r["decl"] else None
+        if last_v is not None and r["version"] != last_v:
+            if r["version"] != (last_v + 1) % 32:
+                return None
+            nxt = recs[k + 1] if k + 1 < len(recs) else None
+            if nxt is not None and nxt[0] == "pcr" and nxt[2]["disc"]:
+                steps.append(d)
+            else:
+                ramps.append((last_d, d))
+                first_ramp = _idx if first_ramp is None else first_ramp
+        last_v, last_d = r["version"], d
+    pcrs = [r for kind, i, r in recs if kind == "pcr" and r["pid"] == pcr_pid
+            and first_ramp is not None and i > first_ramp]
+    rising = all(0 < (b["pcr"] - a["pcr"]) % ec.PCR_MODULO < ec.PCR_MODULO // 2
+                 for a, b in zip(pcrs, pcrs[1:]))
+    flagged = sum(1 for kind, _i, r in recs if kind == "pcr" and r["pid"] == pcr_pid and r["disc"])
+    return steps, ramps, flagged, rising and len(pcrs) > 1
+
+
+def _ramp_silence():
+    """A raise at content 1 s, its ramp (0.1 ms a ms) from about 5 s, then content [7 s, 12 s)
+    never comes and the element's timer fills it: the output, {output packet index: clock reading}
+    of each tick's packets, and {clock reading: dENs after that tick}."""
+    data = gen("--duration", "15")
+    anchors = ec.content_anchors(data)
+    c0 = anchors[0][1]
+    lo, hi = c0 + 7 * SEC, c0 + 12 * SEC
+    core = ec.EgressCore(_rcfg())
+    core.set_clock(ec.clock_from_json(CLOCK))
+    out, tick_at, st = bytearray(), {}, {}
+    last, held = None, False
+    for off in range(0, len(data), 1316):
+        at = ec._interp(anchors, off)
+        if lo <= at < hi:
+            held = True
+            continue
+        now = at + (1500 * MS if c0 + SEC <= at < c0 + SEC + 20 * MS else 100 * MS)
+        while held:
+            due = core.pcr_due_at()
+            if due is None or due >= now:
+                break
+            t = max(due, last)
+            r = core.tick(t)
+            if not r.edits:
+                break
+            pk = ec.apply_edits(r.packets, r.edits)
+            for k in range(len(pk) // PKT):
+                tick_at[len(out) // PKT + k] = t
+            out += pk
+            st[t] = core.stats(1)["dENs"]
+            last = t
+        held = False
+        r = core.process(data[off:off + 1316], now)
+        out += ec.apply_edits(r.packets, r.edits)
+        core.take_events()
+        last = now
+    return bytes(out), tick_at, st
+
+
+def case_ramp():
+    res = []
+    dflt = ec.EgressConfig()
+    d = ec.EgressDelay(dflt)
+    f0 = _feed(d, _after_raise(100, 200000))
+    res.append(("ramp: off by default (ramp_ppm 0, ramp_after 60 s): a raised D_e with low lateness "
+                "never moves, and the descriptor declares D_e exactly",
+                dflt.ramp_ppm == 0 and dflt.ramp_after_ns == 60 * SEC and len(f0) == 2
+                and d.d_e == 3650 * MS and not d.ramping and d.published() == d.d_e))
+    d = ec.EgressDelay(_rcfg())
+    f1 = _feed(d, _after_raise(100, 3020))
+    res.append(("ramp: one d-e-ramp 3650 -> need(100) = 250 ms once four whole 500 ms buckets have "
+                "closed after the raise (t 3000), not counted as a change",
+                _ramps(f1) == [(3000, ("d-e-ramp", 3650 * MS, 250 * MS, 100 * MS, 0))]
+                and d.changes == 2 and d.ramping))
+    line = [d.at(t * MS) for t in (2000, 3000, 3001, 13000, 36999, 37000, 50000)]
+    res.append(("ramp: at(t) holds before the start, falls 0.1 ms a ms from 3650 at t 3000, and "
+                "stops at 250 from t 37000",
+                line == [3650 * MS, 3650 * MS, 3650 * MS - 100000, 2650 * MS, 250 * MS + 100000,
+                         250 * MS, 250 * MS]))
+    f1b = _feed(d, [(13010, 100)])
+    pub = d.published()
+    f1c = _feed(d, [(t, 100) for t in range(13020, 40000, 20)])
+    res.append(("ramp: mid-ramp the descriptor declares D_e floored to the step (2649 -> 2640 ms); "
+                "the ramp reaches 250 ms and stops there with no event",
+                not f1b and pub == 2640 * MS and not f1c and d.d_e == 250 * MS and not d.ramping
+                and d.published() == 250 * MS))
+    d = ec.EgressDelay(_rcfg())
+    f2 = _feed(d, _after_raise(lambda t: 3000 if t == 10000 else 100, 15000))
+    res.append(("ramp: a raise mid-ramp steps from where the ramp had got to (2950 -> 3150 at t "
+                "10000); the next ramp starts a whole window later (t 12000)",
+                [(t, e) for t, e in f2 if t >= 3000] == [
+                    (3000, ("d-e-ramp", 3650 * MS, 250 * MS, 100 * MS, 0)),
+                    (10000, ("d-e-raise", 2950 * MS, 3150 * MS, 3000 * MS, 0)),
+                    (12000, ("d-e-ramp", 3150 * MS, 250 * MS, 100 * MS, 0))] and d.changes == 3))
+    d = ec.EgressDelay(_rcfg())
+    f3 = _feed(d, _after_raise(lambda t: 1850 if 20020 <= t < 22000 else 100, 21000))
+    held = d.d_e
+    f3b = _feed(d, [(t, 1850 if t < 22000 else 100) for t in range(21000, 30000, 20)])
+    r3 = _ramps(f3b)
+    res.append(("ramp: a target that rises past the D_e reached (need(1850) = 2000 > 1948 ms at t "
+                "20020) finishes on the step below and holds at 1940 ms, no raise, no event; once "
+                "1850 leaves the window a new ramp 1940 -> 250",
+                [e[0] for _t, e in f3] == ["d-e-start", "d-e-raise", "d-e-ramp"]
+                and held == 1940 * MS and len(r3) == 1 and r3[0][1][1:3] == (1940 * MS, 250 * MS)
+                and 24000 <= r3[0][0] <= 24600))
+    d = ec.EgressDelay(_rcfg())
+    _feed(d, _after_raise(100, 10020) + [(10010, 100)])
+    d.on_gap(10010 * MS, 12 * MS)
+    f4 = _feed(d, [(10020, 100)])
+    mid = d.ramping
+    d.on_gap(12000 * MS, 600 * MS)
+    f5 = _feed(d, [(12000, 100)])
+    res.append(("ramp: mid-ramp a gap lowers by whole steps only (12 ms at 2948 ms: no move, the "
+                "ramp runs on); a 600 ms gap lowers 2750 -> 2150 as a step and ends the ramp",
+                not f4 and mid and f5 == [(12000, ("d-e-lower", 2750 * MS, 2150 * MS, 100 * MS,
+                                                   600 * MS))] and not d.ramping))
+    c = _rcfg(recover_after_ns=2000 * MS)
+    d = ec.EgressDelay(c)
+    f6 = _feed(d, _after_raise(100, 5000))
+    d7 = ec.EgressDelay(c)
+    f7 = _feed(d7, _after_raise(0, 5000, top_ms=300))
+    res.append(("ramp: with recover set, an excess of 500 ms or more recovers (one step, no ramp); "
+                "under it (450 -> 150 ms) ramps",
+                [e[0] for _t, e in f6][2:] == ["d-e-recover"] and d.d_e == 250 * MS
+                and [(t, e) for t, e in f7][2:] == [(3000, ("d-e-ramp", 450 * MS, 150 * MS, 0, 0))]))
+    d = ec.EgressDelay(_rcfg(max_ns=2000 * MS))
+    f8 = _feed(d, _after_raise(lambda t: 3500 if t == 5000 else 100, 6000))
+    res.append(("ramp: from held at max a ramp clears the episode; the next raise past max (from "
+                "1800 ms) reports d-e-max again",
+                [(t, e[0]) for t, e in f8] == [(0, "d-e-start"), (1000, "d-e-raise"),
+                                               (1000, "d-e-max"), (3000, "d-e-ramp"),
+                                               (5000, "d-e-raise"), (5000, "d-e-max")]
+                and f8[4][1][1] == 1800 * MS))
+    d = ec.EgressDelay(_rcfg())
+    hole = [(t, lam) for t, lam in _after_raise(100, 40000) if not 5000 <= t < 6200]
+    f9 = _feed(d, hole)
+    res.append(("ramp: a bucket with no timing PES mid-ramp restarts the window but keeps the "
+                "target: one ramp, to 250 ms by t 37000",
+                len(_ramps(f9)) == 1 and d.d_e == 250 * MS and not d.ramping))
+    d = ec.EgressDelay(_rcfg(ppm=1))
+    _feed(d, _after_raise(100, 3020))
+    res.append(("ramp: at(t) far past the end is the target (no overflow at 1 ppm)",
+                d.ramping and d.at(10 ** 18) == 250 * MS and d.at(3000 * MS + SEC) == 3650 * MS - 1000))
+    d = ec.EgressDelay(_rcfg(recover_after_ns=4000 * MS))
+    f10 = _feed(d, _after_raise(100, 6000))
+    res.append(("ramp: a recover mid-ramp (recover 4 s, ramp 2 s) steps from where the ramp had got "
+                "to (3450 -> 250 at t 5000) and ends the ramp: D_e stays at 250",
+                f10[2:] == [(3000, ("d-e-ramp", 3650 * MS, 250 * MS, 100 * MS, 0)),
+                            (5000, ("d-e-recover", 3450 * MS, 250 * MS, 100 * MS, 0))]
+                and d.d_e == 250 * MS and not d.ramping and d.at(6000 * MS) == 250 * MS))
+    d = ec.EgressDelay(_rcfg())
+    f11 = _feed(d, _after_raise(lambda t: 600 if t < 3000 else 100, 40000))
+    res.append(("ramp: a target that falls mid-ramp (need(600) = 750, then need(100) = 250 once 600 "
+                "leaves the window at t 5000) moves the ramp's end on the same line: one d-e-ramp, "
+                "D_e ends at 250 ms",
+                f11[2:] == [(3000, ("d-e-ramp", 3650 * MS, 750 * MS, 600 * MS, 0))]
+                and d.d_e == 250 * MS and not d.ramping))
+    d = ec.EgressDelay(_rcfg(max_ns=2000 * MS))
+    f12 = _feed(d, _after_raise(lambda t: 1990 if t == 3020 else 100, 3100))
+    d.on_gap(3110 * MS, 9 * MS)
+    f12b = _feed(d, [(3120, 100)])
+    res.append(("ramp: a raise to max from just under it mid-ramp (1998 ms at t 3020) is held, not a "
+                "flagged step of 2 ms: d-e-max alone, D_e stays at 1998 ms; held there, a 9 ms gap "
+                "lowers nothing (not 1998 -> 1990 for a sliver)",
+                f12[3:] == [(3000, ("d-e-ramp", 2000 * MS, 250 * MS, 100 * MS, 0)),
+                            (3020, ("d-e-max", 1998 * MS, 1998 * MS, 1990 * MS, 0))]
+                and not f12b and d.changes == 2 and d.d_e == 1998 * MS and not d.ramping))
+    d = ec.EgressDelay(_rcfg(floor_ns=255 * MS))
+    f13 = _feed(d, _after_raise(lambda t: 200 if t >= 36920 else 100, 40000))
+    res.append(("ramp: with a floor off the step (255 ms), a target that rises past the D_e reached "
+                "(258 ms at t 36920) finishes at the floor, not on the step under it",
+                [e[0] for _t, e in f13] == ["d-e-start", "d-e-raise", "d-e-ramp"]
+                and d.d_e == 255 * MS and not d.ramping))
+    sout, tick_at, st = _ramp_silence()
+    recs = Walk(sout).recs
+    rows, decl = [], None
+    for kind, idx, r in recs:
+        if kind == "pmt" and r["decl"]:
+            decl = ec.pts90k_to_ns(r["decl"].d_e_90k)
+        elif kind == "pcr" and idx in tick_at:
+            t = tick_at[idx]
+            rows.append((t, ((ec.ns_to_pcr27(t + E1) - r["pcr"]) % ec.PCR_MODULO) * 1000 // 27,
+                         decl, r["disc"]))
+    tick_pmts = sum(1 for kind, idx, _r in recs if kind == "pmt" and idx in tick_at)
+    res.append(("ramp: through a 5 s silence the timer's PCRs follow the ramp's line (0.1 ms a ms), "
+                "unflagged; the descriptor follows them, a PMT per 10 ms (never above the PCR's D_e, "
+                "never a step below); d-e-ns follows too",
+                len(rows) > 100 and not any(r[3] for r in rows)
+                and abs((rows[0][1] - rows[-1][1]) - (rows[-1][0] - rows[0][0]) // 10) <= 200
+                and all(-100 <= imp - dec < 10 * MS + 100 for _t, imp, dec, _x in rows)
+                and all(abs(st[t] - imp) <= 100 for t, imp, _d, _x in rows)
+                and tick_pmts >= 45))
+    data = gen("--duration", "25")
+    out, lines, _c = run(data, spec(lateness=RECOVER_LATENESS, config=RAMP_CONFIG))
+    rl = ev(lines, "d-e-ramp")
+    steps = [e for e in lines if e.get("event", "") in ("d-e-start", "d-e-raise", "d-e-lower",
+                                                       "d-e-recover") and e["fromNs"] != e["toNs"]]
+    walk = _ramp_walk(out, 0x100)
+    end = stats(lines, 1)["dENs"]
+    res.append(("ramp: in the core, d-e-ramp lines (program, from, to, lateness), the first from the "
+                "raise's D_e, each to ceil10(peak + margin + |eps|) (980 -> 170, then 170 -> 160 as "
+                "the window's peak eases); not counted; D_e ends at the last one's target",
+                len(rl) == 2 and all(set(e) == {"event", "packet", "program", "fromNs", "toNs",
+                                                "latenessNs"} for e in rl)
+                and rl[0]["fromNs"] == steps[-1]["toNs"] and rl[1]["fromNs"] == rl[0]["toNs"]
+                and all(e["toNs"] == _ceil10(e["latenessNs"] + 150 * MS + 1200 * 1000) for e in rl)
+                and stats(lines, 1)["dEChanges"] == len(steps) and end == rl[-1]["toNs"]))
+    res.append(("ramp: each step a PMT then a flagged PCR; the ramp a PMT per 10 ms down and no "
+                "flagged PCR; after the last step the PCR only rises; a strict CC walk; DTS - PCR >= "
+                "headroom",
+                walk is not None and walk[0] in ([e["toNs"] for e in steps],
+                                                 [e["toNs"] for e in steps[1:]])
+                and len(walk[1]) == (rl[0]["fromNs"] - end) // (10 * MS)
+                and all(a - b == 10 * MS for a, b in walk[1]) and walk[2] == len(steps) and walk[3]
+                and cc_strict(out)
+                and (_dts_pcr_min(out, 0x100) or 0) >= 20 * MS))
+    o0, l0, _c = run(data, spec(lateness=RECOVER_LATENESS))
+    o1, l1, _c = run(data, spec(lateness=RECOVER_LATENESS, config={"rampPpm": 0}))
+    res.append(("ramp: rampPpm 0 is byte for byte no key at all, with no d-e-ramp",
+                o0 == o1 and l0 == l1 and not ev(l0, "d-e-ramp") and o0 != out))
+    return res
+
+
 CASES = {
     "hcdesc": case_hcdesc, "wrap": case_wrap, "header-split": case_header_split,
     "sparse-pcr": case_sparse_pcr, "no-pcr-pid": case_no_pcr_pid, "de": case_de, "gap": case_gap,
@@ -1350,6 +1600,7 @@ CASES = {
     "shared-pmt-pid": case_shared_pmt_pid, "pcr-pid-order": case_pcr_pid_order,
     "eps-cap": case_eps_cap, "split-af": case_split_af, "tick": case_tick,
     "descriptor-dropped": case_descriptor_dropped, "recover": case_recover,
+    "ramp": case_ramp,
     "expectations": case_expectations,
 }
 
@@ -1551,7 +1802,7 @@ def _mut_recover_early():
 
     def restart(self, now_ns):
         orig(self, now_ns)
-        self.closed = 1                           # one bucket short of four whole ones
+        self.recover_win.closed = 1               # one bucket short of four whole ones
     return _patch(ec.EgressDelay, "_restart", restart)
 
 
@@ -1559,7 +1810,8 @@ def _mut_recover_peak_ignored():
     orig = ec.EgressDelay._recover
 
     def recover(self, now_ns, lam, eps_ns):
-        self.open_peak, self.peaks = 0, [0] * self.RECOVER_BUCKETS   # this PES's lateness alone
+        w = self.recover_win                      # this PES's lateness alone
+        w.open_peak, w.peaks = 0, [0] * self.RECOVER_BUCKETS
         return orig(self, now_ns, lam, eps_ns)
     return _patch(ec.EgressDelay, "_recover", recover)
 
@@ -1570,6 +1822,76 @@ def _mut_recover_on_by_default():
     def init(self, cfg):
         on = dataclasses.replace(cfg, recover_after_ns=2 * SEC)
         orig(self, cfg if cfg.recover_after_ns else on)
+    return _patch(ec.EgressDelay, "__init__", init)
+
+
+def _mut_ramp_flagged():
+    orig = ec.EgressCore._lateness
+
+    def lateness(self, i, prog, lam):
+        before = prog.delay.ramping
+        orig(self, i, prog, lam)
+        if prog.delay.ramping and not before:     # a ramp's start treated as a step
+            self._discontinuity(i, prog)
+    return _patch(ec.EgressCore, "_lateness", lateness)
+
+
+def _mut_ramp_pcr_stale():
+    return _patch(ec.EgressDelay, "at", lambda self, t: self.d_e)
+
+
+def _mut_ramp_desc_ceil():
+    return _patch(ec.EgressDelay, "published",
+                  lambda self: self._ceil(self.d_e) if self.cfg.ramp_ppm > 0 else self.d_e)
+
+
+def _mut_ramp_gap_sliver():
+    orig = ec.EgressDelay.on_pes
+
+    def on_pes(self, lateness_ns, eps_ns, now_ns):
+        was, self.ramping = self.ramping, False
+        if was:
+            self.d_e = max(self.ramp_to, self.ramp_from - (now_ns - self.ramp_t0)
+                           * self.cfg.ramp_ppm // 1000000)
+            self.ramping = self.gap_ns <= 0
+        return orig(self, lateness_ns, eps_ns, now_ns)
+    return _patch(ec.EgressDelay, "on_pes", on_pes)
+
+
+def _mut_ramp_recover_keeps():
+    orig = ec.EgressDelay._recover
+
+    def recover(self, now_ns, lam, eps_ns):
+        was = self.ramping
+        evs = orig(self, now_ns, lam, eps_ns)
+        if evs:
+            self.ramping = was                    # the ramp left running under the recover
+        return evs
+    return _patch(ec.EgressDelay, "_recover", recover)
+
+
+def _mut_ramp_lower_ignored():
+    orig = ec.EgressDelay._ramp
+
+    def ramp(self, now_ns, lam, eps_ns):
+        to = self.ramp_to if self.ramping else None
+        evs = orig(self, now_ns, lam, eps_ns)
+        if to is not None and self.ramping and self.ramp_to < to:
+            self.ramp_to = to                     # a lower target mid-ramp ignored
+        return evs
+    return _patch(ec.EgressDelay, "_ramp", ramp)
+
+
+def _mut_ramp_silence_frozen():
+    return _patch(ec.EgressCore, "_follow_ramp", lambda self, i, prog, t: None)
+
+
+def _mut_ramp_on_by_default():
+    orig = ec.EgressDelay.__init__
+
+    def init(self, cfg):
+        orig(self, cfg if cfg.ramp_ppm else dataclasses.replace(cfg, ramp_ppm=100000,
+                                                                 ramp_after_ns=2 * SEC))
     return _patch(ec.EgressDelay, "__init__", init)
 
 
@@ -1604,6 +1926,15 @@ MUTANTS = [
     ("a recover to the last lateness, the window's peak ignored", _mut_recover_peak_ignored,
      "recover"),
     ("the recover on by default", _mut_recover_on_by_default, "recover"),
+    ("a ramp's start flagged as a step", _mut_ramp_flagged, "ramp"),
+    ("the PCR written at the D_e of the last PES, not the ramp's line", _mut_ramp_pcr_stale, "ramp"),
+    ("the descriptor ceiled, not floored, mid-ramp", _mut_ramp_desc_ceil, "ramp"),
+    ("a gap mid-ramp lowers by a sliver", _mut_ramp_gap_sliver, "ramp"),
+    ("the ramp on by default", _mut_ramp_on_by_default, "ramp"),
+    ("a recover mid-ramp leaves the ramp running", _mut_ramp_recover_keeps, "ramp"),
+    ("a lower target mid-ramp ignored", _mut_ramp_lower_ignored, "ramp"),
+    ("a silence's timer PCRs leave D_e, the descriptor and stats where the last PES left them",
+     _mut_ramp_silence_frozen, "ramp"),
 ]
 
 

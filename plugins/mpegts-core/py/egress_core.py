@@ -157,6 +157,11 @@ class EgressConfig:
     # D_e falls to it in one step, content the receivers skip. 0: off, D_e lowered only at a gap.
     recover_after_ns: int = 0
     recover_min_ns: int = 500 * MS
+    # B-269, opt-in: once the peak lateness over ramp_after needs a lower D_e, D_e falls to it
+    # continuously at ramp_ppm (the PCR runs that much fast; nothing is dropped, no discontinuity).
+    # 0: off. Restamp receivers follow up to about 100 ppm without a relock or a rate alarm.
+    ramp_ppm: int = 0
+    ramp_after_ns: int = 60000 * MS
 
 
 @dataclass(frozen=True)
@@ -207,15 +212,52 @@ class PcrScheduler:
 
 # --- EgressDelay (part 4.4) -------------------------------------------------------------------
 
+class PeakWindow:
+    """The peak lateness of four closed buckets of a span / 4 on `now`, the grid anchored at the
+    restart, and the open one beside them: B-265's recover window and B-269's ramp window."""
+    BUCKETS = 4
+
+    def __init__(self, span_ns):
+        self.bucket_ns = max(span_ns // self.BUCKETS, 1)
+        self.next_rot = 0                         # when the open bucket closes
+        self.closed = 0                           # buckets closed since the restart, up to 4
+        self.open_peak = 0
+        self.peaks = [0] * self.BUCKETS           # oldest first
+
+    def restart(self, now_ns):
+        self.next_rot = now_ns + self.bucket_ns
+        self.closed = 0
+        self.open_peak = 0
+
+    def feed(self, now_ns, lam):
+        """One timing PES: the peak once four buckets have closed since the restart, else None. A
+        bucket with no timing PES restarts the window, that PES not counted."""
+        if now_ns >= self.next_rot + self.bucket_ns:
+            self.restart(now_ns)
+            return None
+        if now_ns >= self.next_rot:
+            self.peaks = self.peaks[1:] + [self.open_peak]
+            self.next_rot += self.bucket_ns
+            self.closed = min(self.closed + 1, self.BUCKETS)
+            self.open_peak = lam
+        else:                                     # in the open bucket, a reading behind it too
+            self.open_peak = max(self.open_peak, lam)
+        if self.closed < self.BUCKETS:
+            return None
+        return max([self.open_peak] + self.peaks)
+
+
 class EgressDelay:
     """D_e of one program: started from its first timing PES, raised when the lateness comes within
     the headroom, lowered at a gap and by at most the gap, held at max_ns when set. With
     recover_after set (B-265), also lowered in one step to what the window's peak lateness needs,
-    a skip the receivers hear."""
+    a skip the receivers hear. With ramp_ppm set (B-269), also lowered continuously to it at
+    ramp_ppm, which receivers follow as a sender clock that runs fast for a while: nothing is
+    skipped."""
     LATE_MAX_NS = 60 * SEC                        # S22: beyond this a PES is off house time
     STEP_NS = 10 * MS
     EPS_CAP_NS = 50 * MS
-    RECOVER_BUCKETS = 4                           # closed ones of recover_after / 4, the open apart
+    RECOVER_BUCKETS = PeakWindow.BUCKETS          # closed ones of recover_after / 4, the open apart
 
     def __init__(self, cfg):
         self.cfg = cfg
@@ -226,14 +268,11 @@ class EgressDelay:
         self.max_episode = False
         self.off_house = 0
         self.changes = 0
-        # The recover window (B-265): when the open bucket closes on `now` (the grid anchored at
-        # the restart), how many have closed since the restart (up to 4), and the peak lateness of
-        # the open one and of the last closed ones, oldest first.
-        self.bucket_ns = max(cfg.recover_after_ns // self.RECOVER_BUCKETS, 1)
-        self.next_rot = 0
-        self.closed = 0
-        self.open_peak = 0
-        self.peaks = [0] * self.RECOVER_BUCKETS
+        self.recover_win = PeakWindow(cfg.recover_after_ns)
+        self.ramp_win = PeakWindow(cfg.ramp_after_ns)
+        # The ramp (B-269): D_e = max(ramp_to, ramp_from - (t - ramp_t0) * ramp_ppm // 1e6).
+        self.ramping = False
+        self.ramp_t0 = self.ramp_from = self.ramp_to = 0
 
     @classmethod
     def eps_ns(cls, error_us):
@@ -255,39 +294,84 @@ class EgressDelay:
         self.gap_until = end_ns if self.gap_until is None else max(self.gap_until, end_ns)
 
     def _restart(self, now_ns):
-        """B-265: the window starts anew, its first bucket open from `now`; the PES that restarts it
-        (a raise's, a lowering's) does not count in it."""
-        if self.cfg.recover_after_ns <= 0:
-            return
-        self.next_rot = now_ns + self.bucket_ns
-        self.closed = 0
-        self.open_peak = 0
+        """B-265, B-269: the windows start anew, their first bucket open from `now`; the PES that
+        restarts them (a step's) does not count in them. Every D_e step restarts them; a ramp's
+        progress does not."""
+        if self.cfg.recover_after_ns > 0:
+            self.recover_win.restart(now_ns)
+        if self.cfg.ramp_ppm > 0:
+            self.ramp_win.restart(now_ns)
 
     def _recover(self, now_ns, lam, eps_ns):
         """B-265: a timing PES that neither started, lowered nor raised D_e. Once four whole buckets
         have closed since the restart, D_e falls in one step to what the peak lateness over them and
         the open bucket needs, when that is at least recover_min down. A bucket with no timing PES
         restarts."""
-        if now_ns >= self.next_rot + self.bucket_ns:
-            self._restart(now_ns)
+        peak = self.recover_win.feed(now_ns, lam)
+        if peak is None:
             return []
-        if now_ns >= self.next_rot:
-            self.peaks = self.peaks[1:] + [self.open_peak]
-            self.next_rot += self.bucket_ns
-            self.closed = min(self.closed + 1, self.RECOVER_BUCKETS)
-            self.open_peak = lam
-        else:                                     # in the open bucket, a reading behind it too
-            self.open_peak = max(self.open_peak, lam)
-        if self.closed < self.RECOVER_BUCKETS:
-            return []
-        peak = max([self.open_peak] + self.peaks)
         target = max(self.cfg.floor_ns, self._need(peak, eps_ns))
         if self.d_e - target < self.cfg.recover_min_ns:
             return []
         old, self.d_e = self.d_e, target
         self.max_episode = False
+        self.ramping = False
         self._restart(now_ns)
         return self._count([("d-e-recover", old, target, peak, 0)])
+
+    def _floor_step(self, v):
+        return v // self.STEP_NS * self.STEP_NS
+
+    def _ramp(self, now_ns, lam, eps_ns):
+        """B-269: a timing PES that neither started, lowered, raised nor recovered D_e. Once four
+        whole buckets of ramp_after / 4 have closed since the last step, a target under D_e starts a
+        ramp to it. While it runs, each full window re-reads the target: lower or higher, the ramp
+        heads for it; at or above the D_e reached, the ramp finishes on the 10 ms step below, so D_e
+        is on the step whenever no ramp runs. A window that restarts for a bucket with no PES
+        leaves the target as it was. Never counted: no step, so no discontinuity."""
+        peak = self.ramp_win.feed(now_ns, lam)
+        if peak is None:
+            return []
+        target = max(self.cfg.floor_ns, self._need(peak, eps_ns))
+        if self.ramping:
+            self.ramp_to = (target if target < self.d_e
+                            else max(self.cfg.floor_ns, self._floor_step(self.d_e)))
+            if self.ramp_to >= self.d_e:          # on the step already: nothing left to ramp
+                self.ramping = False
+            return []
+        if target >= self.d_e:
+            return []
+        self.ramping = True
+        self.ramp_t0, self.ramp_from, self.ramp_to = now_ns, self.d_e, target
+        self.max_episode = False
+        return [("d-e-ramp", self.d_e, target, peak, 0)]
+
+    def at(self, t):
+        """D_e for a PCR written at clock reading `t` (the clock of on_pes's `now`, never behind it):
+        d_e but while a ramp runs, where it falls at ramp_ppm from the ramp's start."""
+        if not self.ramping:
+            return self.d_e
+        el = t - self.ramp_t0
+        if el <= 0:
+            return self.ramp_from
+        el_max = (self.ramp_from - self.ramp_to) * 1000000 // self.cfg.ramp_ppm + 1
+        return max(self.ramp_to, self.ramp_from - min(el, el_max) * self.cfg.ramp_ppm // 1000000)
+
+    def advance(self, t):
+        """B-269: D_e to where the ramp has got at clock reading `t`; the ramp ends at its target.
+        Each timing PES does this first; a PCR written with no timing PES (a silence's timer PCR, a
+        PCR-only packet) does it too, so the descriptor and stats keep up with the PCRs."""
+        if not self.ramping:
+            return
+        self.d_e = self.at(t)
+        if self.d_e <= self.ramp_to:
+            self.ramping = False
+
+    def published(self):
+        """What the descriptor declares (B-269): with ramp_ppm set, d_e floored to the 10 ms step,
+        so a ramp changes it once per step and a Trust receiver's transit reads it at most a step
+        high."""
+        return self._floor_step(self.d_e) if self.cfg.ramp_ppm > 0 else self.d_e
 
     def on_pes(self, lateness_ns, eps_ns, now_ns):
         """[(kind, from, to, lateness, gap)]; D_e changed when any has from != to. `now_ns`: the
@@ -297,6 +381,7 @@ class EgressDelay:
             return []
         lam = max(0, lateness_ns)
         need = self._need(lam, eps_ns)
+        self.advance(now_ns)                      # B-269: where a ramp has got to by now
         old = self.d_e
         cfg = self.cfg
         if not self.started:
@@ -316,26 +401,38 @@ class EgressDelay:
             self.gap_ns = 0
             target = max(cfg.floor_ns, need)
             low = max(target, self._ceil(self.d_e - g))
-            if low < self.d_e:                    # a gap under one step moves nothing: no event
+            # A gap under one step moves nothing: no event. With the ramp on, D_e can sit off the
+            # step (mid-ramp, or held just under max), so the lowering must be a whole step too,
+            # or a gap would flag a PCR for a sliver.
+            off_step = cfg.ramp_ppm > 0 and self.d_e % self.STEP_NS != 0
+            if low <= self.d_e - (self.STEP_NS if off_step else 1):
                 self.d_e = low
                 self.max_episode = False
+                self.ramping = False
                 self._restart(now_ns)
                 return self._count([("d-e-lower", old, low, lam, g)])
         if lam > self.d_e - cfg.headroom_ns:
+            self.ramping = False                  # from where the ramp had got to
             self._restart(now_ns)
             new = need
             if cfg.max_ns > 0 and new > cfg.max_ns:
                 new = cfg.max_ns
                 first = not self.max_episode
                 self.max_episode = True
-                if new <= old:
+                # A ramp can leave D_e off the step just under max: a raise to max by less than a
+                # step would flag a PCR for a sliver, so D_e is held where it is (B-269).
+                if new <= old or (cfg.ramp_ppm > 0 and new - old < self.STEP_NS):
                     return [("d-e-max", old, old, lam, 0)] if first else []
                 self.d_e = new
                 return self._count([("d-e-raise", old, new, lam, 0)]
                                    + ([("d-e-max", new, new, lam, 0)] if first else []))
             self.d_e = new
             return self._count([("d-e-raise", old, new, lam, 0)])
-        return self._recover(now_ns, lam, eps_ns) if cfg.recover_after_ns > 0 else []
+        if cfg.recover_after_ns > 0:
+            evs = self._recover(now_ns, lam, eps_ns)
+            if evs:
+                return evs
+        return self._ramp(now_ns, lam, eps_ns) if cfg.ramp_ppm > 0 else []
 
     def _count(self, evs):
         self.changes += sum(1 for e in evs if e[1] != e[2])
@@ -408,6 +505,7 @@ class _Prog:
         self.disc_pending = False                 # a flagged PCR skipped for it: the next one carries it
         self.grew_told = self.dropped_told = False
         self.pcr_last_t = None
+        self.published = None                     # the descriptor's D_e last judged (B-269)
         self.st = {"pesRewritten": 0, "pcrWritten": 0, "pcrInserted": 0, "pmtSent": 0,
                    "latenessNs": None, "latenessMaxNs": 0, "pcrIntervalMaxNs": 0}
 
@@ -617,7 +715,7 @@ class EgressCore:
             ptp_valid=ptp, sync_source=c.source, tai_utc_offset_s=min(max(c.tai_offset_s, 0), 255),
             ptp_domain=c.ptp_domain if ptp else 0xFF, clock_error_class=self._pub_class,
             gm_identity=c.gm if ptp else hcdesc.ALL_ONES, epoch_seq=c.seq & 0xFFFF,
-            d_e_90k=ns_to_pts90k(prog.delay.d_e), timeline_id=c.timeline_id)
+            d_e_90k=ns_to_pts90k(prog.delay.published()), timeline_id=c.timeline_id)
 
     def _head(self):
         """A re-epoch or a declaration change: each program's new PMT at the buffer's head, and
@@ -811,8 +909,9 @@ class EgressCore:
             return
         discontinuity, prog.disc_pending = discontinuity or prog.disc_pending, False
         t = self._read(i)
+        self._follow_ramp(i, prog, t)
         self._edits.append((i, INSERT, build_pcr_packet(
-            prog.pcr_out, net_pcr27(t + self._e_ns, prog.delay.d_e), prog.sched.cc(),
+            prog.pcr_out, net_pcr27(t + self._e_ns, prog.delay.at(t)), prog.sched.cc(),
             discontinuity)))
         prog.st["pcrInserted"] += 1
         self._saw_pcr(prog, t)
@@ -869,7 +968,8 @@ class EgressCore:
         if hr.read_pcr(buf) < 0:
             return
         t = self._read(i)
-        hr.write_pcr(buf, net_pcr27(t + self._e_ns, prog.delay.d_e))
+        self._follow_ramp(i, prog, t)
+        hr.write_pcr(buf, net_pcr27(t + self._e_ns, prog.delay.at(t)))
         prog.st["pcrWritten"] += 1
         if pid == prog.pcr_out:
             self._saw_pcr(prog, t)
@@ -896,8 +996,28 @@ class EgressCore:
             if kind == "d-e-lower":
                 kw["gapNs"] = g
             self._event(i, kind, **kw)
-        if any(a != b for _k, a, b, _l, _g in evs):
+        # A ramp's start is no step: its PCRs stay continuous (B-269).
+        if any(k != "d-e-ramp" and a != b for k, a, b, _l, _g in evs):
             self._discontinuity(i, prog)
+            prog.published = prog.delay.published()
+        else:
+            self._publish(i, prog)
+
+    def _follow_ramp(self, i, prog, t):
+        """B-269: a PCR at clock reading t moves a running ramp's D_e (advance); then publish."""
+        if not prog.delay.ramping:
+            return
+        prog.delay.advance(t)
+        self._publish(i, prog)
+
+    def _publish(self, i, prog):
+        """B-269: a ramp crossed a 10 ms step. The new PMT before packet i, with no flagged PCR."""
+        if (self.cfg.ramp_ppm <= 0 or prog.section is None
+                or prog.delay.published() == prog.published):
+            return
+        prog.published = prog.delay.published()
+        if self._rebuild(i, prog):
+            self._emit_pmt(i, prog)
 
     def _on_es(self, i, v, prog):
         pid = v.pid
@@ -1034,9 +1154,11 @@ def config_from_json(j):
     for k, a in (("pcrIntervalMs", "pcr_interval_ns"), ("marginMs", "margin_ns"),
                  ("headroomMs", "headroom_ns"), ("floorMs", "floor_ns"), ("maxMs", "max_ns"),
                  ("gapLowerMinMs", "gap_lower_min_ns"), ("recoverAfterMs", "recover_after_ns"),
-                 ("recoverMinMs", "recover_min_ns")):
+                 ("recoverMinMs", "recover_min_ns"), ("rampAfterMs", "ramp_after_ns")):
         if k in j:
             setattr(c, a, int(j[k]) * MS)
+    if "rampPpm" in j:                            # B-269: a rate, not ms; unclamped for fixtures
+        c.ramp_ppm = int(j["rampPpm"])
     return c
 
 
