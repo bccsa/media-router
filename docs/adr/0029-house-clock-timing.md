@@ -4510,3 +4510,62 @@ Each step counts toward the receiver's re-lock alarm (> 3).
 when a PID's lead against arrival stays above `lead_max_ns` (4 s) for 5 s,
 and that lead is about the sender's D_e. A D_e of 3–4 s straddles the
 bound, which is why some stations accepted the held lead and one degraded.
+
+## Amendment (2026-12-10, B-269): a network egress may ramp its D_e down, opt-in per egress
+
+Issue #902. This amends the same controller as B-265 (chapter 9 part 4.4)
+and the design's §7 and §15, which say D_e cannot be slewed; the design
+amends them the same day (§13.1, last row).
+
+**What was left.** The recover steps only when the excess is at least
+500 ms, and its step costs receivers content. A continuous feed left
+100–300 ms above what its lateness needs stays there for good. The owner
+asked for that excess to come down after a steady minute, with nothing
+dropped, on programme and talkback feeds alike.
+
+**The choice.** A slow slew, off by default. MPEG's ±30 ppm is not the
+limit for our own receivers, so the ramp uses the rate they follow cleanly.
+
+- **Element** (`mrtsegress`, `EgressConfig`): `d-e-ramp-ppm` ρ (0–1000,
+  default 0 = off, today's output byte for byte), applied at start. The
+  cooldown `ramp_after_ns` is 60 s in the element; fixture and CLI keys
+  `rampPpm` and `rampAfterMs`.
+- **Window:** a second `PeakWindow` (the recover's, factored out), four
+  buckets of 15 s, reset on the same events. Ramp progress does not reset
+  it.
+- **Ramp:** once the window is full, `target = max(floor, need(peak, ε))`;
+  if it is below D_e, by any amount, D_e falls along
+  `D_e(t) = max(to, from − (t − t0) · ρ / 10^6)`. A lower target moves
+  `to` on the same line; a higher one ends the ramp at the 10 ms step at or
+  below `D_e(now)`, not under the floor. A raise, a gap lower or a recover
+  ends it; the recover keeps priority. While D_e is off the step
+  (mid-ramp, or held under max), a gap lowers only by a whole step, and a
+  raise clamped at max by less than a step is held (`d-e-max` alone).
+- **PCR:** written at `D_e(t)` for its own clock reading, so it runs
+  exactly `1 + ρ` fast and stays monotone, unflagged. PTS do not move. A
+  PCR with no timing PES (a silence's timer PCR, a PCR-only packet) moves
+  D_e along the line first, so the descriptor and stats keep up with it.
+- **Descriptor:** `d_e` floored to 10 ms whenever ρ > 0. A change sends the
+  PMT one version on with no flagged PCR. Floored, a Trust ingest's transit
+  check reads at most a step high, never low.
+- **Event:** a new kind `d-e-ramp` (from, to = the target then, lateness =
+  the window's peak, gap 0), at the start only. It is not a D_e change: it
+  does not count toward "Egress delay unstable" and flags no PCR. It
+  clears held at max.
+- **Module setting:** `egressDelayRampDown` on srt-output, rist-output and
+  mpegts-ip-output, injected by the engine: a boolean, off by default; on
+  adds `d-e-ramp-ppm=60`. The rate is not a setting.
+
+**Why 60 ppm.** A restamp ingest's rate fit lags about 125–150 s, so its
+mapping is off by about ρ times that lag at each end of a ramp. Past 20 ms
+for 10 s it re-locks: in simulation with the real `VirtualStc`, at 200 ppm
+and above. Above 100 ppm the engine warns "Source clock off". At 60 ppm the
+error is about 9 ms, and 300 ms drains in about 83 minutes with no re-lock
+and no warning (`ts_stc_test.cpp`). Minutes would need receivers that read
+the ramp from the descriptor and take it as planned; that is not built.
+
+**Why off by default.** A decode ASRC behind a restamp ingest engages to
+follow the ramp. Its lock then reads under its 2 ppm release floor, so it
+stays engaged after the ramp, at #876's CPU cost. The receiver must release
+it first. And 60 ppm is twice MPEG's ±30 ppm, which a hardware decoder may
+refuse.

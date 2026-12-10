@@ -586,7 +586,8 @@ lands `λ_monitor + reaction` after the content it answers.
   raise is a flagged PCR discontinuity, so D_e starts with a margin. By
   default D_e comes back down only at a gap: receivers follow our PCR, which
   MPEG limits to ±30 ppm off nominal, so slewing away 1 s would take about 9
-  hours.
+  hours. Our own receivers follow a faster slew, which the ramp-down below
+  uses (B-269).
 - **Recover: an operator's skip, per egress, off by default** (decided
   2026-12-09, §13.1; B-265). A continuous feed, such as a talkback output,
   may never gap, so one stall leaves its D_e raised for good. An operator can
@@ -605,6 +606,38 @@ lands `λ_monitor + reaction` after the content it answers.
   - It is §15's operator-started Skip, made per egress, so it does not fit
     P11. Each step counts toward the egress's "Egress delay unstable" alarm
     and the receiver's re-lock alarm.
+- **Ramp-down: a slow slew, per egress, off by default** (decided
+  2026-12-10, §13.1; B-269, issue #902). An operator can set a network
+  egress to ramp its D_e down (`egressDelayRampDown`), which takes no
+  content from receivers.
+  - The egress keeps the recover's peak-lateness window, over a fixed 60 s.
+    Once the D_e that peak needs is below D_e, by any amount, D_e falls to it
+    in a straight line at 60 ppm, which is 3.6 ms a minute. 300 ms of excess
+    drains in about 83 minutes.
+  - On the wire, the PCR runs 60 ppm fast while the ramp lasts. PTS do not
+    move and no PCR is flagged. A receiver that follows the PCR plays that
+    much fast, and nothing is dropped (P11).
+  - The PMT carries D_e floored to the 10 ms step, so a ramp changes it once
+    per step, about every 2.8 minutes. Each change is a new PMT version with
+    no flagged PCR. A Trust receiver's transit check reads at most one step
+    high. Through a silence the ramp goes on in the PCRs the egress still
+    writes, and the PMT keeps up with them.
+  - A raise, a gap or a recover ends the ramp, and the recover keeps
+    priority. A ramp is not a step: it does not count toward "Egress delay
+    unstable". The engine logs its start, with the minutes it will take.
+  - The rate is set by our Restamp receivers, not by MPEG. Their rate fit
+    lags about 125–150 s. At each end of a ramp their mapping is off by the
+    rate times that lag, and past 20 ms for 10 s they re-lock. At 60 ppm
+    that is about 9 ms. 60 ppm is also under the 100 ppm "Source clock off"
+    warning. It is twice MPEG's ±30 ppm, so it stays off for hardware
+    decoders.
+  - Not solved: a decode ASRC behind a Restamp receiver engages to follow the
+    ramp. Its lock then reads under the 2 ppm release floor, so it stays
+    engaged after the ramp ends, at #876's CPU cost. The receiver must
+    release it before the ramp can be on by default.
+  - Draining in minutes rather than an hour needs receivers that read the
+    ramp from the descriptor and take it as planned, not as clock drift
+    (§15). That is not built.
 - **Why the mux PCR is not kept.** It is house-locked, but it rides on the mux's
   output timing:
   - a third-party decoder would slave to our lateness jitter and get only 125 ms
@@ -1122,7 +1155,7 @@ stable between versions, so a later addition can sit out of sequence.
 | S4 | M | **Latency follows the slowest aligned input.** | Source-natural landing adds the source's PTS−PCR lead. Aligning with a remote stream adds its transit. Content cannot be aligned without waiting for it. |
 | S5 | M | **Bad source clocks still need estimation.** | A broken PCR, no PCR, or bursty delivery (vMix CBR, some software encoders, HLS) cannot be locked. The degraded fallback is a smaller arrival-based estimator, confined to ingest. |
 | S6 | M | **Trust is a per-link operator decision.** | Trust where it isn't needed adds the link's transit to every local route that aligns with it. Restamp where origin alignment is needed loses that alignment. The module should show the link's measured transit and whether the stream qualifies, so the choice is informed. |
-| S10 | M | **Latency comes down only at gaps.** | Because nothing is discarded for being late, content delayed by a stall or a pace step is still played: an output keeps the backlog in its buffers, and an egress keeps D_e raised, until a gap in the content or a restart of the output. The output stays that much later meanwhile, and its lateness display shows it. A catch-up is a follow-up (§15). Since 2026-12-09 an operator can set a network egress to recover: after a quiet recover time D_e steps down once, and its receivers skip that much (§7, B-265). |
+| S10 | M | **Latency comes down only at gaps.** | Because nothing is discarded for being late, content delayed by a stall or a pace step is still played: an output keeps the backlog in its buffers, and an egress keeps D_e raised, until a gap in the content or a restart of the output. The output stays that much later meanwhile, and its lateness display shows it. A catch-up is a follow-up (§15). Since 2026-12-09 an operator can set a network egress to recover: after a quiet recover time D_e steps down once, and its receivers skip that much (§7, B-265). Since 2026-12-10 an operator can set a network egress to ramp down instead: D_e falls at 60 ppm to what the last minute's lateness needs, and nothing is skipped (§7, B-269). |
 | S7 | L | **Talent feedback loops tie an ingest offset to an output's lateness.** | An interpreter microphone's O must follow its monitor's lateness, by hand (§5.5). A rise in that lateness without a matching O shifts the interpretation. |
 | S8 | L | **Changing content time at ingest is lossy.** | A live offset edit, a re-lock or a trust-mode switch produces a gap, or drops the overlap. Content cannot move without a discontinuity. |
 | S9 | L | **The absolute PTS wraps at the same instant fleet-wide.** | It happens every 26.5 h. Any consumer with a wrap bug fails everywhere at once, not at random per device as today. |
@@ -1187,7 +1220,7 @@ one is decided (§13.1).
 | 2026-10-12 | **Paced egress is deferred** (was Q16). TS egress stays unpaced in this version. Paced egress is added per egress when a hardware IRD or a strict TR 101 290 probe is a real receiver (§7, §15). |
 | 2026-10-12 | **Talent loops are operator-set** (was Q11). The microphone ingest's O is set by hand from the monitor output's displayed lateness (§5.5, §9.5); there is no automatic tie of an ingest offset to an output. A change is applied at a pause in the talent's speech. |
 | 2026-10-12 | **No output-side A/V trim.** The decode and render difference between a video player and an audio output fed by one muxer is tens of milliseconds, not noticeable by eye, and is accepted. There is no per-leg or per-output trim, and outputs show lateness, not an A/V offset (§8, §9.5). |
-| 2026-10-12 | **No catch-up (was Q17).** An output's backlog and D_e come down only at a gap in the content, where nothing is lost. A catch-up is a follow-up (§15). Amended for D_e on 2026-12-09: an operator may set a network egress to recover (last row). |
+| 2026-10-12 | **No catch-up (was Q17).** An output's backlog and D_e come down only at a gap in the content, where nothing is lost. A catch-up is a follow-up (§15). Amended for D_e on 2026-12-09: an operator may set a network egress to recover (2026-12-09 row), and on 2026-12-10 to ramp down (2026-12-10 row). |
 | 2026-10-12 | **Silent inputs, the aligner's pace, and D_e (was Q8).** An aligner does not wait for an input that has gone silent: after a short silence limit W (a few hundred ms, not 5 s), it continues with its other inputs. When the input returns, its frames for time already emitted are discarded, and it rejoins at the current position. A late input that is still delivering is still waited for (P11). The aligner's pace goes up when a slower input joins (one brief gap, no restart), holds while an input is absent, comes down only when an operator removes the slow input, and starts at what its configured inputs will need. §6 sets out how. D_e follows the lateness at the egress from a starting margin; each raise is a flagged PCR discontinuity, with an alarm above a threshold. |
 | 2026-10-12 | **Physical outputs play as soon as they can (was Q10).** Audio and video outputs decode and play content on arrival, with no presentation delay and no presentation groups. Streams that must be seen and heard together are aligned upstream, by passing them through a muxer. The remaining A/V offset, between a video player and an audio output, is the difference in decode and render time, accepted as not noticeable, with no trim (§8). |
 | 2026-10-12 | **Phases 1–4 ship as one release** (revises Q1; the implementation plan's OQ-13). Phase 0 ships alone first; Phases 1, 2, 3 and 4 are developed in that order and ship together, each still deleting what it replaces inside that release; Phase 5 ships after. There is therefore no interim release in which outputs present at `stamp + D` on source-natural stamps (§14). |
@@ -1195,6 +1228,7 @@ one is decided (§13.1).
 | 2026-10-12 | **Trust switches: a fallback at once, a return or an operator's change at a gap.** A fallback to Restamp is taken as soon as the transit check fails, the switch being itself the gap; a return to Trust and an operator's mode change wait up to 30 s for a natural gap and are then taken at once; every switch raises an event (§10.4). |
 | 2026-10-12 | **The implementation plan's remaining questions were delegated to the orchestrator.** The owner answered the plan's OQ-1 to OQ-10 and OQ-13 and overruled its C-1; the rest (OQ-11, OQ-12, OQ-14 to OQ-40 and the demux stand-in gap) were decided by the orchestrator under that delegation and are recorded in the plan's register (`docs/house-clock-timing-implementation-plan.md`, chapter 15). Two of them corrected this document's text: the arrival definition (§5.1) and the straddle tie-break (§5.2). |
 | 2026-12-09 | **A network egress may recover D_e, by an operator's choice per egress** (amends Q17 and S10 for D_e; B-265, issue #894). Off by default: D_e still comes down only at a gap, where nothing is lost. With a recover time set (`egressDelayRecoverS`, 10–600 s), once the peak lateness over that time needs a D_e at least 500 ms lower, D_e steps down to it once. Nothing new goes on the wire. A restamp receiver skips the step as one jump cut; a trust receiver loses nothing; a third-party decoder may drop up to the step. This is §15's operator-started Skip, made per egress. Why: after one transient stall a continuous feed, such as a language master's talkback outputs, never gaps, so its D_e stayed at 3–4 s for good and translation stations held talkback about 3.7 s (§7). |
+| 2026-12-10 | **A network egress may ramp D_e down, by an operator's choice per egress** (amends Q17 and S10 for D_e; B-269, issue #902). Off by default. With `egressDelayRampDown` on, once the peak lateness over the last 60 s needs a lower D_e, D_e falls to it at a fixed 60 ppm (3.6 ms a minute). The PCR runs that much fast, unflagged; nothing is dropped; the PMT carries D_e floored to 10 ms. A raise, a gap or a recover ends it, and the recover keeps priority. Why 60 ppm and not minutes: our Restamp receivers' rate fit lags about 125–150 s and re-locks past 20 ms, and the engine warns above 100 ppm; a faster ramp needs those receivers to take a declared ramp as planned (§15, not built). Why off by default: a decode ASRC that follows the ramp stays engaged after it (#876 CPU), and 60 ppm is outside MPEG's ±30 ppm for hardware decoders. Why: the owner asked for excess egress latency to come down after a steady minute with nothing dropped (§7). |
 
 ### 13.2 Questions put to the design owner
 
@@ -1215,7 +1249,7 @@ and §13.1 carries the decisions themselves.
 | Q9 | What becomes of today's timing settings | **Decided on 2026-10-12:** all of today's timing settings fall away with their mechanisms: `playoutOffsetMs`, `lipSyncMs`, `syncOffsetMs`, `mixLatencyMs`, `subtitleDelayMs`. Nothing is migrated; the new settings start at their defaults (§13.1). | — |
 | Q10 | How physical outputs time their playout | **Decided on 2026-10-12**: they play as soon as they can, with no presentation delay or groups; streams that must be aligned pass through a muxer first (§13.1). | — |
 | Q11 | Talent loops (§5.5) | **Decided on 2026-10-12:** operator-set only. The operator reads the monitor output's lateness from the display and sets O on the microphone ingest by hand; there is no automatic tie to an output (§13.1). | — |
-| Q17 | Bringing latency back down after a stall (S10) | **Decided on 2026-10-12**: no catch-up; an output's backlog comes down only at gaps. A catch-up is a follow-up (§15). **Amended on 2026-12-09** for D_e: a network egress may recover, by an operator's choice per egress and off by default (§7, §13.1). | — |
+| Q17 | Bringing latency back down after a stall (S10) | **Decided on 2026-10-12**: no catch-up; an output's backlog comes down only at gaps. A catch-up is a follow-up (§15). **Amended on 2026-12-09** for D_e: a network egress may recover, by an operator's choice per egress and off by default (§7, §13.1). **Amended on 2026-12-10**: it may also ramp D_e down at 60 ppm, by an operator's choice per egress and off by default (§7, §13.1). | — |
 | Q18 | Should a player that renders both audio and video of one program align them itself? | **Decided on 2026-10-12:** no. The video player renders video only and drops any audio PID, so it plays as fast as it can. A program that must stay in lipsync passes through a muxer first (§13.1). | — |
 | Q12 | The minimum time discipline for Trust | **Decided on 2026-10-12:** SNTP, chrony or PTP. The transit check of §10.4, with a per-input tolerance of 0.2 s above the transport latency by default, is the gate (§13.1). | — |
 | Q13 | An ingest offset on a trusted stream | **Decided on 2026-10-12:** not allowed; trust means untouched. The controls stay visible but disabled, and the reason is shown next to them so it reads as a rule, not a fault: switch the ingest to Restamp to set an offset (§13.1). | — |
@@ -1302,7 +1336,12 @@ the clock ratio (§8).
   which MPEG limits to ±30 ppm off nominal. By default it comes down only at
   a gap. Since 2026-12-09 the Skip above exists here, per egress and off by
   default: the recover (§7, B-265). D_e steps down once, and each restamp
-  receiver skips that much.
+  receiver skips that much. Since 2026-12-10 a slow slew exists too, per
+  egress and off by default: the ramp-down (§7, B-269). D_e falls at 60 ppm,
+  which our Restamp receivers follow, so 300 ms takes about 83 minutes. A
+  faster slew needs receivers that take the declared ramp as planned. Their
+  rate fit would not see it then, and their decode ASRC would drain the
+  backlog at up to 0.5 % (the slew above).
 - **Talent loops.** A monitor output whose lateness an operator used to set a
   microphone ingest's O (§5.5) is not slewed, because slewing would shift the
   interpretation against the programme.

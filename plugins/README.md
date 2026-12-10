@@ -2555,6 +2555,16 @@ it for that long, and posts `d-e-recover`. Receivers that follow the PCR
 skip that much content once. It is meant for talkback and return feeds:
 by default D_e comes down only at a gap (house-clock design §7).
 
+**Egress Delay Ramp-down (B-269).** The same path injects
+`egressDelayRampDown` (a boolean, default off, not live). When it is on,
+`buildEgressWriter` adds `d-e-ramp-ppm=60` to `mrtsegress`. Once the
+lateness has stayed below D_e for a minute, the writer lowers D_e slowly
+(3.6 ms a minute) to what that minute's lateness needs, and posts
+`d-e-ramp` at the start. The PCR runs 60 ppm fast meanwhile, unflagged, and
+receivers that follow it play that much fast: nothing is skipped. The rate
+is fixed, because our own receivers warn or re-lock above about 100 ppm.
+Leave it off for hardware decoders, which expect MPEG's ±30 ppm.
+
 ### The restamp and ASRC elements (`libgstmrtshouse.so`)
 
 Both live in mpegts-core's one house-clock plugin, which both runners load
