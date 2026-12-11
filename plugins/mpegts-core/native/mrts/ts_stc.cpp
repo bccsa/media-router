@@ -807,6 +807,13 @@ void VirtualStc::check_failure(int64_t h) {
 void VirtualStc::enter_degraded(int64_t h) {
     degraded_ = true;
     degraded_reason_ = val_.reason();
+    // B-270: the lead row failing again soon after it recovered is the source's mux, not a fault that
+    // passes (vMix over SRT: a PCR from a constant-rate model, sent unpaced, runs up to 0.75 s ahead of
+    // its own PTS on a busy picture). Each switch moves the timeline by that lead, a gap one way and an
+    // overlap the other, so the program keeps the reference PID's timing, which the bursts do not move.
+    if (degraded_reason_ == PcrValidator::Reason::lead && lead_recovered_ &&
+        sat_sub(h, lead_recovered_h_) <= val_.config().lead_relapse_ns)
+        held_ = true;
     clamps_.clear();
     freeze_current();
     pcr_.relock(true);   // the bad PCR must not train it; its ε is the guess on recovery
@@ -818,7 +825,7 @@ void VirtualStc::enter_degraded(int64_t h) {
 }
 
 void VirtualStc::try_recover(int64_t sigma, int64_t h) {
-    if (!pcr_.started() || pcr_.phase() != ClockLock::Phase::locked) return;
+    if (held_ || !pcr_.started() || pcr_.phase() != ClockLock::Phase::locked) return;
     if (val_.clean_ns(h) < val_.config().recover_ns) return;
     val_.clear_failure();
     degraded_ = false;
@@ -826,6 +833,10 @@ void VirtualStc::try_recover(int64_t sigma, int64_t h) {
     clamps_.clear();
     open_epoch(Src::pcr, sigma, h, true);   // the estimate moved, not the timeline (B-96)
     emit(StcEvent::Kind::recovered, reason_name(degraded_reason_), h, 0);
+    if (degraded_reason_ == PcrValidator::Reason::lead) {
+        lead_recovered_ = true;
+        lead_recovered_h_ = h;
+    }
     degraded_reason_ = PcrValidator::Reason::none;
 }
 
@@ -1105,6 +1116,7 @@ void VirtualStc::relock() {
     }
     pcr_.relock(true);
     val_.restart_pcr();
+    held_ = lead_recovered_ = false;   // a new PCR PID: judged afresh (B-270)
 }
 
 void VirtualStc::set_step_fall_hold(int64_t ns) {
@@ -1136,6 +1148,7 @@ VirtualStc::Stats VirtualStc::stats() {
     s.cadence_warning = val_.cadence_warning();
     s.pcr_cadence_ns = val_.pcr_cadence_ns();
     s.pcr_gap_max_ns = val_.pcr_gap_max_ns();
+    s.held = held_;
     const int64_t w = a.config().rate_warn_ppm * 1000;
     s.rate_warning = s.ppb > w || s.ppb < -w;
     return s;

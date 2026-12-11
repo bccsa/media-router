@@ -774,6 +774,7 @@ const Knob64 kKnobs64[] = {
     {"lead_median_window_ns", nullptr, &PcrValidatorConfig::lead_median_window_ns},
     {"lead_hold_ns", nullptr, &PcrValidatorConfig::lead_hold_ns},
     {"recover_ns", nullptr, &PcrValidatorConfig::recover_ns},
+    {"lead_relapse_ns", nullptr, &PcrValidatorConfig::lead_relapse_ns},
     {"lead_clamp_ns", nullptr, &PcrValidatorConfig::lead_clamp_ns},
 };
 const KnobInt kKnobsInt[] = {
@@ -960,7 +961,8 @@ void print_stats(int64_t t, const RestampCore::Stats& s) {
                     "\"residual-p99-ns\":%lld,\"residual-max-ns\":%lld,\"residual-count\":%u,"
                     "\"pcr-interval-max-ns\":%lld,\"cadence-warning\":%s,\"rate-warning\":%s,\"relocks\":%llu,"
                     "\"epoch\":%u,\"gaps\":%llu,\"gap-ns-total\":%lld,\"dropped-pes\":%llu,\"dropped-ns-total\":%lld,"
-                    "\"cc-lost\":%llu,\"desync-bytes\":%llu,\"pcr-cadence-ns\":%lld,\"pcr-gap-max-ns\":%lld}\n",
+                    "\"cc-lost\":%llu,\"desync-bytes\":%llu,\"pcr-cadence-ns\":%lld,\"pcr-gap-max-ns\":%lld,"
+                    "\"held\":%s}\n",
                     (long long)t, p.program, state_name(c.state), reason_name(c.reason), (long long)c.ppb,
                     (long long)c.offset_drift_ns, (long long)c.residual.min_ns, (long long)c.residual.p50_ns,
                     (long long)c.residual.p99_ns, (long long)c.residual.max_ns, c.residual.count,
@@ -968,7 +970,7 @@ void print_stats(int64_t t, const RestampCore::Stats& s) {
                     c.rate_warning ? "true" : "false", (unsigned long long)c.relocks, c.epoch,
                     (unsigned long long)p.gaps, (long long)p.gap_ns_total, (unsigned long long)p.dropped_pes,
                     (long long)p.dropped_ns_total, (unsigned long long)s.cc_lost, (unsigned long long)s.desync_bytes,
-                    (long long)c.pcr_cadence_ns, (long long)c.pcr_gap_max_ns);
+                    (long long)c.pcr_cadence_ns, (long long)c.pcr_gap_max_ns, c.held ? "true" : "false");
     }
     for (const RestampCore::PidStats& q : s.pids)
         std::printf("{\"msg\":\"mrtsrestamp-pid\",\"t\":%lld,\"program\":%d,\"pid\":%d,\"stream-type\":%d,"

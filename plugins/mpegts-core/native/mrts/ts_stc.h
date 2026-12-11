@@ -192,6 +192,9 @@ struct PcrValidatorConfig {
     int64_t lead_median_window_ns = 1000000000;   // the median that must stay out ...
     int64_t lead_hold_ns = 5000000000LL;          // ... this long
     int64_t recover_ns = 30000000000LL;           // no row failing this long before leaving degraded
+    // The lead row failing again this soon after a recovery from it holds the program degraded
+    // (B-270): the source's PCR and PTS disagree by the stream, not by a fault that passes.
+    int64_t lead_relapse_ns = 600000000000LL;
     // Degraded: a PID further ahead of arrival under the reference mapping gets its own
     // envelope (lead 0), under the 5 s bus ingress queue (part 4.3, B-8).
     int64_t lead_clamp_ns = 4000000000LL;
@@ -325,6 +328,7 @@ class VirtualStc {
         bool rate_warning = false;
         int64_t pcr_cadence_ns = 0;         // the PCR's own cadence (B-86); 0 while unknown
         int64_t pcr_gap_max_ns = 0;         // the longest late PCR interval of the last minute
+        bool held = false;                  // degraded for good: a lead-row relapse (B-270)
     };
     struct LeadStats {
         int64_t min_ns = 0, median_ns = 0, max_ns = 0;
@@ -415,6 +419,11 @@ class VirtualStc {
     PcrValidator val_;
     bool degraded_ = false;
     PcrValidator::Reason degraded_reason_ = PcrValidator::Reason::none;
+    // B-270: the last recovery from a lead-row degrade, and the hold a relapse within
+    // lead_relapse_ns of it sets (until the PCR PID changes).
+    bool lead_recovered_ = false;
+    int64_t lead_recovered_h_ = 0;
+    bool held_ = false;
     bool have_pcr_ = false;
     int64_t pcr_unwrapped_ = 0;      // 27 MHz
     bool pcr_pending_ = false;       // relocked: the next PCR opens an epoch

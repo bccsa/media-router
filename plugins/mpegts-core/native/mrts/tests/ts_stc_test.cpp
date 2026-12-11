@@ -2553,6 +2553,79 @@ void test_vstc_recovery() {
               r.end == VirtualStc::State::locked);
 }
 
+// B-270: the lead row failing again within lead_relapse_ns of its recovery holds the program degraded
+// (vMix over SRT: a PCR from a constant-rate mux model, sent unpaced, leads its own PTS by up to 0.5 s
+// in bursts, and each switch moved the timeline by that lead). A later relapse recovers as before, and
+// a new PCR PID (the external relock) clears the hold.
+struct RelapseRun {
+    std::vector<StcEvent> ev;
+    VirtualStc::Stats end;
+    bool held_before_relock = false;
+    int64_t at(StcEvent::Kind k, int nth) const {   // rel() of the nth such event, -1: none
+        for (const StcEvent& e : ev)
+            if (e.kind == k && nth-- == 0) return rel(e.house_ns);
+        return -1;
+    }
+};
+
+template <class F>
+RelapseRun relapse_run(const char* label, F shape, int64_t secs, uint64_t seed, const PcrValidatorConfig& pcr,
+                       int64_t relock_at = -1) {
+    VirtualStc v(ClockLockConfig(), pcr);
+    Fnv f;
+    RelapseRun r;
+    drive(v, program(secs, 50000, seed, shape), f, [&](const Pkt& p, const VirtualStc::Mapping&) {
+        if (relock_at < 0 || p.t < relock_at) return;
+        r.held_before_relock = v.stats().held;
+        v.relock();   // the PMT's PCR PID changed
+        relock_at = -1;
+    });
+    r.ev = fold_events(v, f);
+    r.end = v.stats();
+    print_events(label, r.ev);
+    std::printf("  %s: end %s, held %s\n", label, state_name(r.end.state), r.end.held ? "yes" : "no");
+    g_all.add((int64_t)f.h);
+    return r;
+}
+
+void test_vstc_relapse() {
+    using K = StcEvent::Kind;
+    // The PTS 300 ms behind its own PCR in 0-40 s, 100-120 s and 300-320 s, 100 ms ahead otherwise.
+    auto episodes = [](int pid, int64_t t) {
+        Shape s = lead100(pid);
+        const bool behind = t < 40 * S || (t >= 100 * S && t < 120 * S) || (t >= 300 * S && t < 320 * S);
+        if (behind && pid != PCR_PID) s.pts_ns -= 400 * MS;
+        return s;
+    };
+    auto within = [](int64_t v, int64_t lo, int64_t hi) { return v >= lo && v <= hi; };
+    const PcrValidatorConfig dflt;
+    const RelapseRun a = relapse_run("PTS behind its PCR 0-40, 100-120 and 300-320 s", episodes, 400, 81, dflt);
+    CHECK("vstc relapse: degraded (lead), recovered 30 s after the first episode, degraded again 35 s later ...",
+          kinds_are(a.ev, {K::degraded, K::recovered, K::degraded}) && !std::strcmp(a.ev[2].reason, "lead") &&
+              within(a.at(K::degraded, 0), 5 * S, 5600 * MS) && within(a.at(K::recovered, 0), 70 * S, 71 * S) &&
+              within(a.at(K::degraded, 1), 105 * S, 105600 * MS));
+    CHECK("vstc relapse: ... and held: no recovery in the 280 s after, the third episode no event",
+          a.end.state == VirtualStc::State::degraded && a.end.held &&
+              a.end.reason == PcrValidator::Reason::lead);
+
+    PcrValidatorConfig brief;
+    brief.lead_relapse_ns = 20 * S;
+    const RelapseRun b = relapse_run("... a relapse window of 20 s", episodes, 400, 81, brief);
+    CHECK("vstc relapse: a relapse past lead_relapse_ns recovers as before: three cycles, never held",
+          kinds_are(b.ev, {K::degraded, K::recovered, K::degraded, K::recovered, K::degraded, K::recovered}) &&
+              within(b.at(K::recovered, 1), 150 * S, 151 * S) && within(b.at(K::degraded, 2), 305 * S, 305600 * MS) &&
+              within(b.at(K::recovered, 2), 350 * S, 351 * S) && b.end.state == VirtualStc::State::locked &&
+              !b.end.held);
+
+    const RelapseRun c = relapse_run("... the PCR PID changed at 200 s", episodes, 400, 81, dflt, 200 * S);
+    CHECK("vstc relapse: a new PCR PID clears the hold: recovered once the new PCR locks, held again at the "
+          "next relapse",
+          c.held_before_relock &&
+              kinds_are(c.ev, {K::degraded, K::recovered, K::degraded, K::recovered, K::degraded}) &&
+              within(c.at(K::recovered, 1), 200 * S, 210 * S) && within(c.at(K::degraded, 2), 305 * S, 305600 * MS) &&
+              c.end.state == VirtualStc::State::degraded && c.end.held);
+}
+
 // B-86: program()'s PCR on every 20th slot only, a steady 2 s PCR (vMix's), and none in
 // [from, to) while the PES flow on (audio the reference).
 Shape sparse2s(int pid, int64_t t, int64_t from = -1, int64_t to = -1) {
@@ -3499,6 +3572,7 @@ int main(int argc, char** argv) {
     test_vstc_window();
     test_vstc_stream_lead();
     test_vstc_recovery();
+    test_vstc_relapse();
     test_vstc_sparse();
     test_vstc_straddle();
     test_vstc_map_pcr();

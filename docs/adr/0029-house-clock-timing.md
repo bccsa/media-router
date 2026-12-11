@@ -1349,6 +1349,13 @@ rows B-1 to B-48) holds the same records with their work items.
   single frozen pairs no longer hold a program degraded for good; a new PCR
   epoch then opens with a `recovered` event, one timeline with the reference's
   (B-96), and the windowed counts (late crossings, leaps) start afresh (B-86).
+  B-270: a lead-row failure within `lead_relapse_ns` (10 min) of a recovery
+  from one holds the program degraded until the PCR PID changes or the module
+  restarts (stats `held`). vMix over SRT stamps its PCR from a constant-rate
+  mux model and sends unpaced, so on a busy picture its PCR runs up to 0.75 s
+  ahead of its own PTS: the program failed the lead row on every busy picture and
+  recovered on every calm one, and each switch moved the timeline by that lead
+  (a gap at the entry, an overlap drop at the recovery), every few minutes.
 - **The per-PID lead clamp** (plan part 4.3; B-8, built 2026-10-16, B-45).
   Degraded, a PID other than the reference whose lead under the reference
   mapping passes `lead_clamp_ns` (4 s, under the 5 s bus ingress queue)

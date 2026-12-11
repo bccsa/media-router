@@ -299,6 +299,20 @@ describe('IngestTimingReporter: the warnings of part 10', () => {
         );
     });
 
+    it('a lead-row relapse held degraded says so until a restart (B-270)', () => {
+        const { rep, card } = setup();
+        rep.onEvent(CH.event, event('degraded', { reason: 'lead', pid: 257 }), 1000);
+        run(rep, 2000, 2000, { state: 'degraded', reason: 'lead', held: true });
+        expect(card.data.clock.state).toBe('Degraded (lead out of range, held)');
+        expect(card.warning).toBe(
+            'Degraded clock: lead out of range again after recovering, held until a restart — ' +
+                'timing from PID 0x0101 PTS against arrival',
+        );
+        // A report without the flag (an element from before B-270) reads as before.
+        run(rep, 4000, 4000, { state: 'degraded', reason: 'lead' });
+        expect(card.data.clock.state).toBe('Degraded (lead out of range)');
+    });
+
     it('transport errors rising for 10 s; a single glitch does not warn', () => {
         const glitch = setup();
         run(glitch.rep, 2000, 2000);
