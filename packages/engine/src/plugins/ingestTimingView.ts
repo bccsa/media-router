@@ -164,7 +164,8 @@ function networkView(v: View, c: IngestClock, now: number, staleMs: number): voi
         const fresh = now - (p.at ?? 0) <= staleMs && !p.down;
         const state: ClockState = fresh ? p.state : 'lost';
         if (!worst || CLOCK_STATES[state].rank > CLOCK_STATES[worst].rank) worst = state;
-        const why = p.reason ? ` (${reasonText(p.reason)})` : '';
+        const kept = p.held ? ', held' : '';
+        const why = p.reason ? ` (${reasonText(p.reason)}${kept})` : '';
         // A steady PCR sparser than the spec locks (B-86): the State row says how sparse.
         const sparse =
             (state === 'locked' || state === 'acquiring') &&
@@ -198,7 +199,9 @@ function networkView(v: View, c: IngestClock, now: number, staleMs: number): voi
         const from = p.refPid === undefined ? "the reference PID's" : `PID ${pidHex(p.refPid)}`;
         if (state === 'degraded') {
             const cause = p.reason ? reasonText(p.reason) : 'PCR unusable';
-            v.warnings.push(`Degraded clock: ${cause} — timing from ${from} PTS against arrival`);
+            // B-270: a relapse soon after recovering holds it until the module restarts.
+            const until = p.held ? ' again after recovering, held until a restart' : '';
+            v.warnings.push(`Degraded clock: ${cause}${until} — timing from ${from} PTS against arrival`);
         }
         // Degraded, the rate and the re-locks are the reference lock's, not the PCR's (B-90).
         const subject = state === 'degraded' ? `Timing from ${from} PTS` : 'Source clock';
