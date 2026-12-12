@@ -104,7 +104,8 @@ export function buildModuleMenuItems(
                   label: 'Enable',
                   action: 'enable',
                   icon: icons.enable,
-                  tooltip: 'Start the module and reconnect links',
+                  tooltip:
+                      'Start the module and reconnect links; on a stopped router, at its next Start',
               },
         divider,
         isFocused
@@ -155,7 +156,7 @@ export function buildGroupMenuItems(
             action: 'enable',
             icon: icons.enable,
             disabled: mods.every((m) => m.enabled !== false),
-            tooltip: 'Start every selected module',
+            tooltip: 'Start every selected module; on a stopped router, at its next Start',
         },
         {
             label: 'Disable all',
