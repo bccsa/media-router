@@ -373,6 +373,35 @@ describe('build302mMixBranch — the watchdog in front of the aggregator', () =>
         }
     });
 
+    it('common-stall=false only when asked (B-268), before any seed; every other mix keeps the default', () => {
+        const opts = { mixerName: 'mixin', demuxName: 'd', asrcName: 'a' };
+        expect(build302mMixBranch(SRC, opts)).not.toContain('common-stall');
+        expect(build302mMixBranch(SRC, { ...opts, commonStall: true })).not.toContain(
+            'common-stall',
+        );
+        expect(
+            build302mMixBranch({ ...SRC, seedLatenessMs: 12.5 }, { ...opts, commonStall: false }),
+        ).toMatch(/ hold-on-eos=true common-stall=false seed-lateness=12500000$/);
+        // Through the live arm (the N:1 mixer's fan-in) and a live add's branch.
+        const live = buildLiveMixInput({ sources: [SRC, SRC2], commonStall: false });
+        expect(live.inputs.map((b) => b.description?.endsWith(' common-stall=false'))).toEqual([
+            true,
+            true,
+        ]);
+        expect(liveMixInputBranch('mixin', SRC, { commonStall: false }).description).toMatch(
+            / hold-on-eos=true common-stall=false$/,
+        );
+        // Not given: the start-time mixer arms and the live arm as before.
+        for (const liveInputs of [false, true]) {
+            expect(buildAudioMixInput({ sources: [SRC, SRC2], liveInputs }).fragment).not.toContain(
+                'common-stall',
+            );
+        }
+        expect(buildLiveMixInput({ sources: [SRC] }).inputs[0].description).not.toContain(
+            'common-stall',
+        );
+    });
+
     it('a seed reaches the start-time pipeline in both mixer modes, but not the direct branch', () => {
         const s = { ...SRC, seedLatenessMs: 250 };
         for (const liveInputs of [false, true]) {

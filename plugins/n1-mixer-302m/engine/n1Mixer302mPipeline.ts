@@ -23,6 +23,13 @@ import {
 
 export type { DynamicPort };
 
+/** The N:1 mixer's aligners never hold a quiet input as a common stall (B-268). An output's
+ *  mix leaves its own input out, so one input stopping while the others flow (B-80: never a
+ *  stall) can leave an output with no member still flowing (with two inputs, every output),
+ *  and B-243 would hold it up to 4 s, then send the held span late at once: its egress raises
+ *  D_e by it. Off, the input is absent at its W and gapped, as one that stops alone. */
+export const N1_COMMON_STALL = false;
+
 /** Name of input `index`'s fan-in aggregator — what its live branches link into. */
 export function n1InputMixerName(index: number): string {
     return `inmix${index}`;
@@ -35,7 +42,10 @@ export function n1InputBranch(
     source: AudioMixSource | undefined,
     channels: number,
 ): LiveInputBranch {
-    return liveInputBranchFor(n1InputMixerName(index), connectionId, source, { channels });
+    return liveInputBranchFor(n1InputMixerName(index), connectionId, source, {
+        channels,
+        commonStall: N1_COMMON_STALL,
+    });
 }
 
 export const MIN_PAIRS = 2;
@@ -146,7 +156,7 @@ export function isMatrixAligner(aligner: string): boolean {
 function n1MatrixLink(i: number, o: number): string {
     return (
         `mralignwatch name=omix${o}_aw${i} aligner=omix${o} input=in${i}` +
-        ` silence-floor=${N1_MATRIX_SILENCE_FLOOR_NS}`
+        ` silence-floor=${N1_MATRIX_SILENCE_FLOOR_NS} common-stall=${N1_COMMON_STALL}`
     );
 }
 
@@ -184,6 +194,7 @@ export function buildN1Parts(
             sources,
             channels,
             mixerName: n1InputMixerName(i),
+            commonStall: N1_COMMON_STALL,
         });
         parts.push(`${fragment} ${continuationName}. ! tee name=in${i}t`);
         liveInputs.push(...inputs);
