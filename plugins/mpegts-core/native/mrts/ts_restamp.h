@@ -147,6 +147,9 @@ class RestampCore {
     // Live ClockLockConfig::step_fall_hold_ns: every program's clock from its next close, and any
     // program the PAT adds later.
     void set_step_fall_hold(int64_t ns);
+    // Live PcrValidatorConfig::lead_relapse_ns and lead_retry_ns (B-270): every program's hold,
+    // and any program the PAT adds later.
+    void set_pcr_hold(int64_t window_ns, int64_t retry_ns);
     void tick(int64_t now_ns);                        // no input: lets a clock go lost
     // Trust, live (house time, as arrivals): the selection (O and trims apply only under
     // Restamp), the local house-clock (a receiver re-epoch switches each mapped program), L, tau.

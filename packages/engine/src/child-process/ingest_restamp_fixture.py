@@ -11,7 +11,8 @@ clock at 2 h, each datagram arriving 20 ms after it was sent. Options: an outage
 source clock jump, extra PMT entries, PSI-only lead-in datagrams, a path delay that moves.
 
 Reference: `reference()` runs mrtshouse/tests/restamp_ref (the core, no GStreamer) over records
-("B", arrival, bytes), ("O", ns), ("T", {pid: ns}), ("C", ns), ("R", path), ("F",), ("E",).
+("B", arrival, bytes), ("O", ns), ("T", {pid: ns}), ("C", ns), ("P", window_ns, retry_ns), ("R",
+path), ("F",), ("E",).
 `expected_items` is what the element pushes for them: each buffer's bytes split around its
 markers, a marker's PTS the gap's end on the bus convention. `identity_stamps` is what an
 identity egress then stamps on each data buffer (`mrts::IdentityStamp`, ts_house.cpp)."""
@@ -235,6 +236,8 @@ def reference(records, tmp, fixed=False, stats_ms=2000, base=None):
                 fh.write(b"B" + struct.pack("<qI", r[1], len(r[2])) + r[2])
             elif r[0] in ("O", "C"):
                 fh.write(r[0].encode() + struct.pack("<q", r[1]))
+            elif r[0] == "P":   # (window_ns, retry_ns): set_pcr_hold (B-270)
+                fh.write(b"P" + struct.pack("<qq", r[1], r[2]))
             elif r[0] == "T":
                 fh.write(b"T" + struct.pack("<I", len(r[1]))
                          + b"".join(struct.pack("<iq", p, ns) for p, ns in sorted(r[1].items())))

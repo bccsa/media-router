@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { IngestTimingReporter, isIngestTimingSection } from './ingestTimingReporter.js';
+import { IngestClock } from './ingestTimingState.js';
 import {
     CH,
     MS,
@@ -13,6 +14,7 @@ import {
 
 type Reporter = IngestTimingReporter;
 const LEAD = [300, 340, 420];
+const MIN = 60_000 * MS;
 
 /** The element's reports every 2 s from `from` to `to`, each followed by the publication tick. */
 function run(rep: Reporter, from: number, to: number, s: Record<string, unknown> = {}): void {
@@ -299,6 +301,72 @@ describe('IngestTimingReporter: the warnings of part 10', () => {
         );
     });
 
+    it('a lead-row relapse held degraded says how long it waits for a clean PCR: minutes, from 2 h hours and minutes (B-270)', () => {
+        const { rep, card } = setup();
+        rep.onEvent(CH.event, event('degraded', { reason: 'lead', pid: 257 }), 1000);
+        const held = (wait: unknown) => ({
+            state: 'degraded',
+            reason: 'lead',
+            held: true,
+            'hold-retry-ns': wait,
+        });
+        const warning = (until: string) =>
+            `Degraded clock: lead out of range again after recovering, held until ${until} — ` +
+            'timing from PID 0x0101 PTS against arrival';
+        run(rep, 2000, 2000, held(30 * MIN));
+        expect(card.data.clock.state).toBe('Degraded (lead out of range, held)');
+        expect(card.warning).toBe(warning('30 min clean'));
+        // Each relapse after a retry doubles the wait: 60 min still in minutes, 2 h in hours.
+        run(rep, 4000, 4000, held(60 * MIN));
+        expect(card.warning).toBe(warning('60 min clean'));
+        run(rep, 6000, 6000, held(120 * MIN));
+        expect(card.warning).toBe(warning('2 h clean'));
+        run(rep, 8000, 8000, held(1440 * MIN));
+        expect(card.warning).toBe(warning('24 h clean'));
+        // A retry that is not 30 min doubles to waits that are not whole hours: to the minute,
+        // and a wait that rounds to 120 min is 2 h, not "120 min".
+        run(rep, 10000, 10000, held(150 * MIN));
+        expect(card.warning).toBe(warning('2 h 30 min clean'));
+        run(rep, 12000, 12000, held(200 * MIN));
+        expect(card.warning).toBe(warning('3 h 20 min clean'));
+        run(rep, 14000, 14000, held(119.6 * MIN));
+        expect(card.warning).toBe(warning('2 h clean'));
+        run(rep, 16000, 16000, held(119 * MIN));
+        expect(card.warning).toBe(warning('119 min clean'));
+        // The State row stays as it was.
+        expect(card.data.clock.state).toBe('Degraded (lead out of range, held)');
+    });
+
+    it('a hold with no retry, or from an element without the field, is held until a restart (B-270)', () => {
+        const { rep, card } = setup();
+        rep.onEvent(CH.event, event('degraded', { reason: 'lead', pid: 257 }), 1000);
+        const until =
+            'Degraded clock: lead out of range again after recovering, held until a restart — ' +
+            'timing from PID 0x0101 PTS against arrival';
+        run(rep, 2000, 2000, { state: 'degraded', reason: 'lead', held: true, 'hold-retry-ns': 0 });
+        expect(card.data.clock.state).toBe('Degraded (lead out of range, held)');
+        expect(card.warning).toBe(until);
+        run(rep, 4000, 4000, {
+            state: 'degraded',
+            reason: 'lead',
+            held: true,
+            'hold-retry-ns': undefined,
+        });
+        expect(card.data.clock.state).toBe('Degraded (lead out of range, held)');
+        expect(card.warning).toBe(until);
+        // A report without either field (an element from before B-270) reads as before.
+        run(rep, 6000, 6000, {
+            state: 'degraded',
+            reason: 'lead',
+            held: undefined,
+            'hold-retry-ns': undefined,
+        });
+        expect(card.data.clock.state).toBe('Degraded (lead out of range)');
+        expect(card.warning).toBe(
+            'Degraded clock: lead out of range — timing from PID 0x0101 PTS against arrival',
+        );
+    });
+
     it('transport errors rising for 10 s; a single glitch does not warn', () => {
         const glitch = setup();
         run(glitch.rep, 2000, 2000);
@@ -475,5 +543,26 @@ describe('IngestTimingReporter: lifecycle', () => {
         expect(['clock', 'clock-2', 'pid-256'].every(isIngestTimingSection)).toBe(true);
         const theirs = ['caller-0', 'peer-1', 'timing', 'pid-0x100', 'clocks', 'stats'];
         expect(theirs.some(isIngestTimingSection)).toBe(false);
+    });
+});
+
+describe('IngestClock: the PCR hold of a program (B-270)', () => {
+    it('reads hold-retry-ns as ms only while held and above 0', () => {
+        const c = new IngestClock();
+        const read = (o: Record<string, unknown>) => {
+            c.stats(stats({ state: 'degraded', reason: 'lead', ...o }), 1000);
+            const p = c.programs.get(1)!;
+            return [p.held, p.holdRetryMs];
+        };
+        expect(read({ held: true, 'hold-retry-ns': 30 * MIN })).toEqual([true, 30 * 60_000]);
+        expect(read({ held: true, 'hold-retry-ns': 2 * 60 * MIN })).toEqual([true, 120 * 60_000]);
+        // The retry off reports 0; neither 0, a negative, junk nor no field is a wait.
+        for (const wait of [0, -5 * MIN, '1800000000000', Number.NaN, undefined]) {
+            expect(read({ held: true, 'hold-retry-ns': wait })).toEqual([true, undefined]);
+        }
+        // Not held, a stray value is no wait; off the hold, the last wait goes with it.
+        expect(read({ held: false, 'hold-retry-ns': 30 * MIN })).toEqual([false, undefined]);
+        read({ held: true, 'hold-retry-ns': 30 * MIN });
+        expect(read({ state: 'locked', reason: 'none' })).toEqual([false, undefined]);
     });
 });

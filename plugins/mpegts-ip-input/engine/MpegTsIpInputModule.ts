@@ -2,6 +2,8 @@ import {
     GstPluginBase,
     INGEST_OFFSET_KEY,
     IngestTimingReporter,
+    PCR_HOLD_RETRY_KEY,
+    PCR_HOLD_WINDOW_KEY,
     PID_TRIMS_KEY,
     RESTAMP_ELEMENT,
     SMOOTHING_COOLDOWN_KEY,
@@ -47,12 +49,14 @@ const JITTER_BUFFER = 'jbuf';
 const JITTER_BUFFER_DEFAULT_MS = 200;
 
 export class MpegTsIpInputModule extends GstPluginBase {
-    /** O, the trims, the smoothing cooldown, Timing Mode and τ are the restamp's live properties
-     *  (§5.5, B-95, WI-P5-11). */
+    /** O, the trims, the smoothing cooldown, the PCR hold, Timing Mode and τ are the restamp's
+     *  live properties (§5.5, B-95, B-270, WI-P5-11). */
     protected liveUpdatableParams = [
         INGEST_OFFSET_KEY,
         PID_TRIMS_KEY,
         SMOOTHING_COOLDOWN_KEY,
+        PCR_HOLD_WINDOW_KEY,
+        PCR_HOLD_RETRY_KEY,
         TIMING_MODE_KEY,
         TRUST_TOLERANCE_KEY,
     ];
@@ -280,6 +284,8 @@ export class MpegTsIpInputModule extends GstPluginBase {
             offsetMs: config[INGEST_OFFSET_KEY],
             pidTrimsMs: config[PID_TRIMS_KEY],
             smoothingCooldownMin: config[SMOOTHING_COOLDOWN_KEY],
+            pcrHoldWindowMin: config[PCR_HOLD_WINDOW_KEY],
+            pcrHoldRetryMin: config[PCR_HOLD_RETRY_KEY],
             timingMode: config[TIMING_MODE_KEY] ?? 'restamp',
             transportLatencyMs: rtp ? JITTER_BUFFER_DEFAULT_MS : 0,
             trustToleranceMs: config[TRUST_TOLERANCE_KEY],

@@ -7,6 +7,50 @@ what to expect, what to do. Engineering detail is in `docs/adr/`.
 
 Draft: Phase 5 is being built. Lines are added as its parts land.
 
+**An input whose clock fails again soon after recovering stays on its streams' timing**
+
+- **SRT Input, RIST Input and MPEG-TS over IP Input fed by vMix** switched
+  between "Degraded clock: lead out of range" and their clock every few
+  minutes, as the picture got busy and calm again: a gap of 0.2 to 0.55 s in
+  picture and sound at most switches to degraded, and up to half a second
+  dropped at most returns. On a busy picture vMix stamps its clock reference
+  up to 0.75 s ahead of the picture's own timestamps.
+- **Now, when the clock reference runs ahead of the stream's timestamps again
+  within 10 minutes of the input recovering**, the input stays on its streams'
+  own timing ("held") and tries its clock again only after 30 minutes with no
+  fault; time in which nothing arrives (an outage) does not count toward the
+  30 minutes. Each time the fault comes back that soon after such a return,
+  the wait doubles (1 h, 2 h, … up to a day); a fault that comes back later
+  counts as a first one again, back after 30 s. The State row reads "Degraded
+  (lead out of range, held)" and the warning "Degraded clock: lead out of
+  range again after recovering, held until 30 min clean — timing from PID 0x…
+  PTS against arrival".
+- **New settings on the three network inputs: PCR Hold Window** (min,
+  default 10, 0 to 120, live) **and PCR Hold Retry** (min, default 30, 0 to
+  1,440, live). PCR Hold Window 0 never holds (the input switches as before);
+  PCR Hold Retry 0 keeps a held input held until the hold ends early (below),
+  the PCR PID changes or the module restarts, and the warning says "held
+  until a restart". They apply live, when you press Enter or leave the box.
+- **A hold ends early** when the stream the input's timing follows goes silent
+  for 10 s while the clock reference goes on, when the sender restarts, or
+  when PCR Hold Window is set to 0: the input then returns to its clock after
+  30 s with no fault, as any degraded input does, and a hold after that waits
+  30 minutes again. An input whose timing stream is silent when the fault
+  comes back is not held. A stream that only stalls on the way, or whose path
+  delay builds up faster than about 1 ms a second and is then flushed, stays
+  held, even when part of it is lost. A delay that builds up more slowly looks
+  like the sender's clock running slow, so its flush looks like a sender
+  restart and ends the hold.
+- **A change of the input's PCR PID starts afresh**, as for a newly started
+  input: a hold ends, and the next fault counts as a first one.
+- **A stream clamped while an input is held** (more than 4 s ahead, the
+  "clamped" warning) returns to the input's timing once it has been back in
+  range for 30 s, instead of staying clamped, out of sync with the other
+  streams, until the hold ends.
+- **Unchanged:** the first such failure still returns after 30 s. A missing,
+  frozen, jumping or off-rate clock reference, and a stream more than 4 s
+  ahead of its arrival, never hold on their own.
+
 **Mixer inputs behind an Audio Transcoder no longer resample twice**
 
 - **An Audio Mixer input** fed by an Audio Transcoder's PCM (302M) output of a

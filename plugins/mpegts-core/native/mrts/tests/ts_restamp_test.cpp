@@ -123,6 +123,9 @@ struct Gen {
     // A stalled link's return (B-185, the field's 2026-10-14 shape): what was sent in
     // [stale_from, stale_to) arrives from stale_arrive on, 20 times faster.
     int64_t stale_from = -1, stale_to = -1, stale_arrive = -1;
+    // B-270: the PES of the slots in these [from, to) spans stamped 400 ms earlier, their PCR not: under
+    // a 100 ms `lead`, 300 ms behind it, so each program's lead row fails on its stream half.
+    std::vector<std::pair<int64_t, int64_t>> behind;
 };
 
 struct Pkt {
@@ -292,8 +295,10 @@ Stream generate(const Gen& g) {
                 const int64_t disp = k == 0 ? 0 : (k - 1) % 3 == 0 ? k + 2 : k - 1;
                 reorder = (disp - k + 1) * e->period;
             }
+            int64_t behind = 0;
+            for (const auto& b : g.behind) behind = t >= b.first && t < b.second ? 400 * MS : behind;
             const int64_t base = (e->pid == PID_B1 ? stc2(t) : stc(t)) - t +   // this slot's timeline
-                                 (e->pid == PID_A2 ? g.a2_ahead : 0);
+                                 (e->pid == PID_A2 ? g.a2_ahead : 0) - behind;
             PesInfo info;
             info.pid = e->pid;
             info.t = t;
@@ -2312,6 +2317,98 @@ void test_live_hold() {
           "every PID of both drops 400-700 ms at the move",
           pair(e));
     CHECK("live hold: the hold 0 at 171 s reaches both programs' clocks alike", pair(l));
+}
+
+// B-270: set_pcr_hold (an ingest's PCR Hold Window and Retry, live) reaches every program's clock, the PAT's
+// later ones too. Every PES of both programs (each on its own clock) 300 ms behind its PCR in 0-40 s and
+// 100-120 s: each degrades (lead) 5 s in, recovers 30 s after the first span and relapses at 105 s: held.
+// The retry 60 s before any program exists or at 150 s (held): both retry 60 s clean (180 s); the window 0
+// at 112 s: both give way and recover 30 s after the span (150 s).
+void test_pcr_hold() {
+    Gen g;
+    g.secs = 200;
+    g.lead = 100 * MS;
+    g.program2 = true;
+    g.behind = {{0, 40 * S}, {100 * S, 120 * S}};
+    const Case c = make_case(g);
+    auto set_at = [](int64_t at, int64_t window, int64_t retry, std::vector<VirtualStc::Stats>* seen) -> Edit {
+        return [=, done = false](RestampCore& rc, int64_t send) mutable {
+            if (done || send < at) return;
+            rc.set_pcr_hold(window, retry);
+            if (seen)
+                for (const RestampCore::ProgramStats& p : rc.stats().programs) seen->push_back(p.clock);
+            done = true;
+        };
+    };
+    const int64_t W = 600 * S, R = 1800 * S;
+    std::vector<VirtualStc::Stats> at0, at150, at112;
+    const Out base = run(c, stc_cfg()), early = run(c, stc_cfg(), set_at(0, W, 60 * S, &at0)),
+              live = run(c, stc_cfg(), set_at(150 * S, W, 60 * S, &at150)),
+              off = run(c, stc_cfg(), set_at(112 * S, 0, R, &at112)), never = run(c, stc_cfg(), set_at(0, 0, R, nullptr));
+    // Per program: degraded and recovered events, the last recovery (rel), and the final clock.
+    struct Prog {
+        int degraded = 0, recovered = 0;
+        int64_t last_rec = -1;
+        VirtualStc::Stats end;
+    };
+    auto prog = [&](const Out& o, int program) {
+        Prog p;
+        for (const Ev& e : o.events) {
+            if (e.program != program) continue;
+            p.degraded += e.kind == Ev::Kind::degraded && !std::strcmp(e.reason, "lead");
+            if (e.kind != Ev::Kind::recovered) continue;
+            p.recovered++;
+            p.last_rec = e.house_ns - c.h0 - 20 * MS;
+        }
+        for (const RestampCore::ProgramStats& s : o.stats.programs)
+            if (s.program == program) p.end = s.clock;
+        return p;
+    };
+    auto line = [&](const char* label, const Out& o) {
+        std::printf("  pcr hold, %s:", label);
+        for (const int program : {PROGRAM, PROGRAM2}) {
+            const Prog p = prog(o, program);
+            std::printf(" program %d degraded %d recovered %d (last %.3f s) end state %d held %d retry %.0f s;",
+                        program, p.degraded, p.recovered, p.last_rec / 1e9, (int)p.end.state, (int)p.end.held,
+                        p.end.hold_retry_ns / 1e9);
+        }
+        std::printf("\n");
+    };
+    line("the defaults", base);
+    line("the retry 60 s before any program exists", early);
+    line("the retry 60 s at 150 s", live);
+    line("the window 0 at 112 s", off);
+    line("the window 0 before any program exists", never);
+    // Both programs: two lead degrades, `rec` recoveries, the last within [lo, hi] s, the end as `held`.
+    auto both = [&](const Out& o, int rec, int64_t lo, int64_t hi, bool held) {
+        bool ok = true;
+        for (const int program : {PROGRAM, PROGRAM2}) {
+            const Prog p = prog(o, program);
+            ok &= p.degraded == 2 && p.recovered == rec && p.last_rec >= lo && p.last_rec <= hi && p.end.held == held &&
+                  (held ? p.end.state == VirtualStc::State::degraded && p.end.hold_retry_ns == R
+                        : p.end.state == VirtualStc::State::locked && p.end.hold_retry_ns == 0);
+        }
+        return ok;
+    };
+    auto read = [](const std::vector<VirtualStc::Stats>& v, bool held, int64_t retry) {
+        bool ok = v.size() == 2;
+        for (const VirtualStc::Stats& s : v)
+            ok &= s.held == held && s.hold_retry_ns == retry && s.state == VirtualStc::State::degraded;
+        return ok;
+    };
+    CHECK("pcr hold: the defaults hold both programs at the relapse, each waiting lead_retry_ns (30 min)",
+          both(base, 1, 70 * S, 71 * S, true));
+    CHECK("pcr hold: a retry of 60 s set before any program exists reaches the PAT's programs: both retry the PCR 60 s "
+          "clean (180 s)",
+          at0.empty() && both(early, 2, 180 * S, 181500 * MS, false));
+    CHECK("pcr hold: set live while held, every program's hold waits the new retry at once (60 s), both retry at 180 s",
+          read(at150, true, 60 * S) && both(live, 2, 180 * S, 181500 * MS, false));
+    CHECK("pcr hold: a window of 0 set live ends every program's hold at once, each degraded on, recovered 30 s after "
+          "the fault (150 s)",
+          read(at112, false, 0) && both(off, 2, 150 * S, 151500 * MS, false));
+    CHECK("pcr hold: a window of 0 set before any program exists reaches the PAT's programs: the relapse never held, "
+          "both recovered 30 s after the fault (150 s)",
+          both(never, 2, 150 * S, 151500 * MS, false));
 }
 
 void test_degraded_ref_pid() {
@@ -4522,6 +4619,7 @@ int main() {
     test_bursty_relay();
     test_bursty_relay_dip();
     test_live_hold();
+    test_pcr_hold();
     test_degraded_ref_pid();
     test_sparse_pcr();
     test_sparse_pcr_stop();

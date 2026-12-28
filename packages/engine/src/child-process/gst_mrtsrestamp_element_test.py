@@ -16,6 +16,9 @@ not a twin; chapter 3 part 4.5 rule 1):
   - pid-trims parsing, the counters and the stats snapshot, a restart, a flush;
   - smoothing-cooldown-ns at the start and set live: the core's bytes, markers and events, and 0
     moving a step-seeded line at a burst's dip as the backlog rule does (b95s);
+  - pcr-hold-window-ns and pcr-hold-retry-ns at the start and set live (B-270): a lead relapse
+    held, its retry, a 0 window ending a hold and never holding, each the core's bytes, markers,
+    events and stats (held, hold-retry-ns), through both runners as well;
   - any chunking: packets split over buffers and over memories leave as the core makes them;
   - Trust (ch. 9 WI-P5-8): a live timing-mode change mid-stream gives qualifying, then converging
     with converging-remaining-ns about the transit + the declared D_e (k), then trust, nothing
@@ -122,6 +125,7 @@ class Harness:
         self.src = Gst.Pad.new("h_src", Gst.PadDirection.SRC)
         self.sink = Gst.Pad.new("h_sink", Gst.PadDirection.SINK)
         self.out, self.lists, self.events, self.msgs, self.warnings = [], 0, [], [], []
+        self.hold_types = set()   # the GTypes of the stats' held and hold-retry-ns (B-270)
         self.sink.set_chain_function_full(self._chain)
         self.sink.set_chain_list_function_full(self._chain_list)
         self.sink.set_event_function_full(self._event)
@@ -149,6 +153,9 @@ class Harness:
         if msg.type == Gst.MessageType.ELEMENT and msg.src == self.el:
             st = msg.get_structure()
             self.msgs.append((st.get_name(), sdict(st)))
+            if st.get_name() == "mrtsrestamp-stats" and st.has_field("hold-retry-ns"):
+                self.hold_types.add((st.get_field_type("held").name,
+                                     st.get_field_type("hold-retry-ns").name))
         elif msg.type == Gst.MessageType.WARNING:
             self.warnings.append(msg.parse_warning()[0].message)
         return Gst.BusSyncReply.DROP
@@ -199,6 +206,10 @@ def drive(h, records):
             h.el.set_property("pid-trims", ";".join(f"{p}={ns}" for p, ns in sorted(r[1].items())))
         elif r[0] == "C":
             h.el.set_property("smoothing-cooldown-ns", r[1])
+        elif r[0] == "P":   # set_pcr_hold (B-270): only the property each value changes
+            for prop, ns in (("pcr-hold-window-ns", r[1]), ("pcr-hold-retry-ns", r[2])):
+                if h.el.get_property(prop) != ns:
+                    h.el.set_property(prop, ns)
         elif r[0] == "R":
             h.el.set_property("trace-location", r[1])
         elif r[0] == "H":
@@ -241,7 +252,7 @@ REC.append(("E",))
 
 print("\n--- gst-inspect-1.0 and the property contract ---")
 PROPS = ["clock-mode", "arrival", "add-base-time", "offset-ns", "pid-trims",
-         "smoothing-cooldown-ns", "stats-interval-ms",
+         "smoothing-cooldown-ns", "pcr-hold-window-ns", "pcr-hold-retry-ns", "stats-interval-ms",
          "trace-location", "timing-mode", "transport-latency-ms", "trust-tolerance-ms",
          "house-clock", "stats", "abi", "desync-bytes", "cc-lost", "pes-oversize",
          "pes-dropped-cc", "header-spans", "psi-unsupported-sections", "pes-no-pts",
@@ -293,6 +304,15 @@ check("offset-ns, pid-trims, smoothing-cooldown-ns, stats-interval-ms, trace-loc
       "the cooldown within 0-3600 s",
       _live and _at_start and _ro and _off.minimum == -10 * S and _off.maximum == 10 * S
       and _cool.minimum == 0 and _cool.maximum == 3600 * S)
+_hold = {p: _el.find_property(p) for p in ("pcr-hold-window-ns", "pcr-hold-retry-ns")}
+_hold_rw = GObject.ParamFlags.READABLE | GObject.ParamFlags.WRITABLE
+check(f"pcr-hold-window-ns and pcr-hold-retry-ns (B-270): the core's 10 and 30 min "
+      f"({[_el.get_property(p) // S for p in _hold]} s), each 0-86400 s, readable, writable and live",
+      [_el.get_property(p) for p in _hold] == [600 * S, 1800 * S]
+      and [q.default_value for q in _hold.values()] == [600 * S, 1800 * S]
+      and all(q.value_type == GObject.TYPE_INT64 and q.minimum == 0 and q.maximum == 86400 * S
+              and q.flags & _hold_rw == _hold_rw and q.flags & Gst.PARAM_MUTABLE_PLAYING
+              for q in _hold.values()))
 _s0 = _el.get_property("stats")
 check("a fresh element's stats: its mode and arrival, no programs, no PIDs, no Trust",
       _s0.get_name() == "mrtsrestamp-stats" and _s0.get_value("mode") == "stc"
@@ -343,8 +363,8 @@ check(f"mrtsrestamp-pid: one per PID per interval, the core's numbers ({len(_pid
       _pids == [q for _, pids in _want_stats for q in pids] and len(_pids) == 2 * len(_stats))
 _fields = {"program", "state", "reason", "ppb", "offset-drift-ns", "residual-min-ns",
            "residual-p50-ns", "residual-p99-ns", "residual-max-ns", "pcr-interval-max-ns",
-           "cadence-warning", "pcr-cadence-ns", "pcr-gap-max-ns", "relocks", "gaps",
-           "gap-ns-total", "dropped-pes", "dropped-ns-total", "cc-lost", "desync-bytes"}
+           "cadence-warning", "pcr-cadence-ns", "pcr-gap-max-ns", "held", "hold-retry-ns", "relocks",
+           "gaps", "gap-ns-total", "dropped-pes", "dropped-ns-total", "cc-lost", "desync-bytes"}
 check("every stats message carries part 10's fields, cadence-warning a bool, the element-wide "
       "counters as running totals",
       all(_fields <= set(s) and isinstance(s["cadence-warning"], bool) for s in _stats)
@@ -777,6 +797,112 @@ for _label, _rec, _props in (("the default 300 s", _cool_rec(), {}),
               and all(550 * MS <= n <= 650 * MS for n in _drop.values()))
     hb.stop()
 
+print("\n--- pcr-hold-window-ns and pcr-hold-retry-ns: a lead relapse held, at the start and live "
+      "(B-270) ---")
+# The audio's PTS 800 ms behind the PCR from 5 s to 12 s and again from 50 s to 57 s, as a vMix
+# sender's PCR runs ahead of its own PTS on a busy picture: the lead row fails on its stream half,
+# the program degrades onto its reference PID (the video, whose PTS keeps its lead over the PCR),
+# recovers 30 s clean and fails again within the window. The video and the PCR never step.
+_HOLD_SHIFTS = [(5 * S, 12 * S), (50 * S, 57 * S)]
+_sh = Stream(100)
+_relapse_end = _sh.h0 + 20 * MS + _HOLD_SHIFTS[1][1]   # the relapse's end, on arrival
+
+
+def shift_pts(data, pid, delta):
+    """`data` with the PTS of each PES header on `pid` (no DTS: the audio) moved by `delta` ns."""
+    out = bytearray(data)
+    for k in range(0, len(out) - PKT + 1, PKT):
+        if fx.pkt_pid(out[k:k + PKT]) != pid or not out[k + 1] & 0x40:
+            continue
+        at = k + 4 + (1 + out[k + 4] if out[k + 3] & 0x20 else 0) + 9
+        f = out[at:at + 5]
+        v = ((f[0] >> 1) & 7) << 30 | f[1] << 22 | (f[2] >> 1) << 15 | f[3] << 7 | f[4] >> 1
+        out[at:at + 5] = fx.put_ts(2, (v + ns90k(delta)) % PTS_WRAP)
+    return bytes(out)
+
+
+def hold_records(at_start=(), live=()):
+    """The shifted stream's records: `at_start` before the first buffer, each (t, record) of `live`
+    after the first buffer from mux time t that posts stats (1 s), where a runner can tell the
+    element took everything before it."""
+    rec, live, stats_at = list(at_start), sorted(live), None
+    for a, d in _sh.datagrams:
+        t = _sh.mux(a)
+        if any(lo <= t < hi for lo, hi in _HOLD_SHIFTS):
+            d = shift_pts(d, PID_A, -800 * MS)
+        rec.append(("B", a, d))
+        stats_at = a if stats_at is None else stats_at
+        posted = a - stats_at >= S
+        stats_at = a if posted else stats_at
+        while posted and live and t >= live[0][0]:
+            rec.append(live.pop(0)[1])
+    return rec + [("E",)]
+
+
+def p_before(records, ref):
+    """Per stats post of `ref`, the number of "P" records before the buffer that made it."""
+    out, n, lines = [], 0, iter(ref)
+    for r in records:
+        if r[0] == "P":
+            n += 1
+        elif r[0] in "BE":
+            out += [n] * len(next(lines).get("stats", {}).get("programs", []))
+    return out
+
+
+# The defaults, then the retry set live while held, then the window set to 0 (each a "P" record
+# after a buffer that posts, so the runners below take it there too).
+HREC = hold_records(live=[(60 * S, ("P", 600 * S, 40 * S)), (70 * S, ("P", 0, 40 * S))])
+HREF = reference(HREC, stats_ms=1000)
+for _label, _rec, _ref, _props in (
+        ("the defaults, then pcr-hold-retry-ns 40 s and pcr-hold-window-ns 0 set live", HREC, HREF, {}),
+        ("pcr-hold-retry-ns 40 s from the start", hold_records(at_start=[("P", 600 * S, 40 * S)]), None,
+         {"pcr_hold_retry_ns": 40 * S}),
+        ("pcr-hold-window-ns 0 from the start", hold_records(at_start=[("P", 0, 1800 * S)]), None,
+         {"pcr_hold_window_ns": 0})):
+    _ref = _ref or reference(_rec, stats_ms=1000)
+    hh = Harness(arrival="buffer-pts", stats_interval_ms=1000, **_props)
+    drive(hh, _rec)   # a "P" record sets only what it changes: nothing where the props set it
+    _evh, _sth = hh.messages("mrtsrestamp-event"), hh.messages("mrtsrestamp-stats")
+    _wh = ref_stats(_ref)
+    check(f"{_label}: bytes, markers, events and stats are the core's ({len(_sth)} stats posts)",
+          hh.items() == expected_items(_rec, _ref) and _evh == ref_events(_ref)
+          and _sth == [p for ps, _ in _wh for p in ps]
+          and hh.messages("mrtsrestamp-pid") == [q for _, qs in _wh for q in qs])
+    # Both episodes lead's, each recovered: the last recovery's distance from the relapse's end
+    # tells a retry (40 s clean) from the ordinary rule (30 s).
+    _eps = [(e["kind"], e["reason"]) for e in _evh if e["kind"] in ("degraded", "recovered")]
+    _rec_at = [e["house-ns"] for e in _evh if e["kind"] == "recovered"]
+    _back = (_rec_at[-1] - _relapse_end) / S if _rec_at else 0
+    _held = [(s.get("held"), s.get("hold-retry-ns", 0) // S) for s in _sth]
+    _seq = [x for i, x in enumerate(_held) if not i or x != _held[i - 1]]
+    _lead = _eps == [("degraded", "lead"), ("recovered", "lead")] * 2
+    if not _props:
+        _n = p_before(_rec, _ref)
+        _next = [next((s for s, k in zip(_sth, _n) if k == i), {}) for i in (1, 2)]
+        check(f"... held, hold-retry-ns s per post {_seq}: the defaults hold the relapse, its retry "
+              f"30 min; the retry set live is the next post's, still held; the 0 window set live ends "
+              f"the hold by the next post, the program still degraded ({_next[1].get('state')}, "
+              f"{_next[1].get('reason')}), and it recovers 30 s clean, the ordinary rule ({_back:.2f} s "
+              f"after the relapse); held a gboolean, hold-retry-ns a gint64 ({sorted(hh.hold_types)})",
+              _lead and _seq == [(False, 0), (True, 1800), (True, 40), (False, 0)]
+              and hh.hold_types == {("gboolean", "gint64")}
+              and all(k == 0 for k, x in zip(_n, _held) if x == (True, 1800))
+              and _next[0].get("held") is True and _next[0].get("hold-retry-ns") == 40 * S
+              and _next[1].get("held") is False and _next[1].get("hold-retry-ns") == 0
+              and (_next[1].get("state"), _next[1].get("reason")) == ("degraded", "lead")
+              and 30 <= _back <= 31.5
+              and all(isinstance(s["held"], bool) and isinstance(s["hold-retry-ns"], int) for s in _sth))
+    elif "pcr_hold_retry_ns" in _props:
+        check(f"... held, hold-retry-ns s per post {_seq}: the relapse held with a 40 s retry, which "
+              f"recovers it (lead) 40 s clean after it ({_back:.2f} s)",
+              _lead and _seq == [(False, 0), (True, 40), (False, 0)] and 40 <= _back <= 41.5)
+    else:
+        check(f"... held, hold-retry-ns s per post {_seq}: never held; the relapse recovers (lead) "
+              f"30 s clean as the first failure did ({_back:.2f} s after it)",
+              _lead and _seq == [(False, 0)] and 30 <= _back <= 31.5)
+    hh.stop()
+
 print("\n--- fixed mode with add-base-time: PES and PCR move by the base, markers on the bus "
       "convention ---")
 hf = Harness(clock_mode="fixed", add_base_time=True, arrival="buffer-pts")
@@ -1111,8 +1237,8 @@ hu.stop()
 
 print("\n--- the ingest modules' restamp terms (WI-P5-11), parsed as both runners parse a launch line ---")
 # srt-input's fragment under a chrony and a PTP house clock; SrtInputModule.test.ts pins its build to these.
-INGEST_RESTAMP_NTP = r'mrtsrestamp name=restamp clock-mode=stc smoothing-cooldown-ns=300000000000 offset-ns=0 timing-mode=trust transport-latency-ms=2000 trust-tolerance-ms=200 house-clock="house-clock, e-ns=(gint64)1760283215123456789, seq=(uint)3, traceable=(boolean)true, disciplined=(boolean)true, source=(string)ntp, error-us=(uint)1200, tai-offset-s=(int)37, ptp-domain=(int)-1, gm=(string)\"\""'
-INGEST_RESTAMP_PTP = r'mrtsrestamp name=restamp clock-mode=stc smoothing-cooldown-ns=300000000000 offset-ns=0 timing-mode=trust transport-latency-ms=2000 trust-tolerance-ms=200 house-clock="house-clock, e-ns=(gint64)1760283215123456789, seq=(uint)3, traceable=(boolean)true, disciplined=(boolean)true, source=(string)ptp, error-us=(uint)1, tai-offset-s=(int)37, ptp-domain=(int)127, gm=(string)\"2C-CF-67-FF-FE-76-E6-69\""'
+INGEST_RESTAMP_NTP = r'mrtsrestamp name=restamp clock-mode=stc smoothing-cooldown-ns=300000000000 pcr-hold-window-ns=600000000000 pcr-hold-retry-ns=1800000000000 offset-ns=0 timing-mode=trust transport-latency-ms=2000 trust-tolerance-ms=200 house-clock="house-clock, e-ns=(gint64)1760283215123456789, seq=(uint)3, traceable=(boolean)true, disciplined=(boolean)true, source=(string)ntp, error-us=(uint)1200, tai-offset-s=(int)37, ptp-domain=(int)-1, gm=(string)\"\""'
+INGEST_RESTAMP_PTP = r'mrtsrestamp name=restamp clock-mode=stc smoothing-cooldown-ns=300000000000 pcr-hold-window-ns=600000000000 pcr-hold-retry-ns=1800000000000 offset-ns=0 timing-mode=trust transport-latency-ms=2000 trust-tolerance-ms=200 house-clock="house-clock, e-ns=(gint64)1760283215123456789, seq=(uint)3, traceable=(boolean)true, disciplined=(boolean)true, source=(string)ptp, error-us=(uint)1, tai-offset-s=(int)37, ptp-domain=(int)127, gm=(string)\"2C-CF-67-FF-FE-76-E6-69\""'
 for _tag, _frag in (("chrony", INGEST_RESTAMP_NTP), ("PTP", INGEST_RESTAMP_PTP)):
     _hc = _frag.split('house-clock="', 1)[1][:-1].replace('\\"', '"')
     _pipe = Gst.parse_launch(f"fakesrc num-buffers=0 ! {_frag} ! fakesink")
@@ -1126,15 +1252,25 @@ for _tag, _frag in (("chrony", INGEST_RESTAMP_NTP), ("PTP", INGEST_RESTAMP_PTP))
           and Gst.Structure.from_string(_hc)[0].get_value("gm") == ("" if _tag == "chrony" else "2C-CF-67-FF-FE-76-E6-69"))
 
 
-def runner_trust_case(argv, tag):
-    """TREC through a runner: house-clock and L set before the data, timing-mode set live (1) at
-    its record once the element posted the stats before it; mrtsrestamp-trust and -event as the
-    engine gets them must be the core's."""
+def ref_channel(ref, chan):
+    """The core's messages on `chan`, in the order the element posts them."""
+    if chan == "mrtsrestamp-event":
+        return ref_events(ref)
+    if chan == "mrtsrestamp-trust":
+        return ref_trust(ref)
+    return [p for ps, _ in ref_stats(ref) for p in ps]
+
+
+def runner_case(argv, label, rec, ref, chans, checks, launch="", before=(), live=lambda r: ()):
+    """`rec` through a runner, its buffers as GDP over TCP into mrtsrestamp (arrival=buffer-pts,
+    stats every 1 s, `launch`): `before` (property, value) set before the data, the properties
+    `live` makes of a record set there once the element posted the stats before it (the record
+    follows a buffer that posts). `checks(got, ok)`: `chans` as the engine got them, and whether
+    every property was taken and the input ran to EOS."""
     from gst_ingest_restamp_test import accept_input, gdp_chunks, plugin_events, wait_for
     from gst_native_plugins_test import Runner, ev_is
     import socket
     import shutil
-    label = f"Trust through the {tag} runner"
     for el in ("gdppay", "gdpdepay", "tcpclientsrc"):
         if Gst.ElementFactory.find(el) is None:
             print(f"SKIP {label} — {el} unavailable")
@@ -1145,21 +1281,17 @@ def runner_trust_case(argv, tag):
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     server.bind(("127.0.0.1", 0))
     server.listen(1)
-    TREC, TREF = RREC, RREF
-    bufs = [r for r in TREC if r[0] == "B"]
-    prelude, chunks = gdp_chunks([(r[1], r[2]) for r in bufs])
-    chunk_of = {id(r): c for r, c in zip(bufs, chunks or [])}
-    at_mode = TREC.index(("M", True))
-    posts_before = sum(len(line["stats"]["trust"]) for line in TREF[:sum(1 for r in TREC[:at_mode] if r[0] == "B")]
-                       if "stats" in line)
-    chans = ("mrtsrestamp-trust", "mrtsrestamp-event")
+    bufs = [x for x in rec if x[0] == "B"]
+    prelude, chunks = gdp_chunks([(x[1], x[2]) for x in bufs])
+    chunk_of = {id(x): c for x, c in zip(bufs, chunks or [])}
+    pace = {"mrtsrestamp-trust": "trust", "mrtsrestamp-stats": "programs"}[chans[0]]   # posts per line
     plugins = os.environ.get("MR_PLUGINS_DIR") or os.path.join(fx.ROOT, "plugins")
     r = Runner(argv, plugins, empty)
     conn = None
     try:
         r.send({"cmd": "start", "pipeline": f"tcpclientsrc host=127.0.0.1 port={server.getsockname()[1]} "
                 "! gdpdepay ! mrtsrestamp name=restamp arrival=buffer-pts stats-interval-ms=1000 "
-                f"transport-latency-ms={L_NS // MS} ! fakesink sync=false",
+                f"{launch} ! fakesink sync=false",
                 "restartOnError": False,
                 "busReports": [{"element": "restamp", "structure": c} for c in chans]})
         conn = accept_input(server)
@@ -1168,32 +1300,32 @@ def runner_trust_case(argv, tag):
               and started.get("event") == "started" and chunks is not None)
         if conn is None or chunks is None:
             return
-        r.send({"cmd": "set_property", "id": "hc", "element": "restamp", "property": "house-clock",
-                "value": house_clock_value(E_RX, 1, True, 100)})
-        ok = r.wait_event(ev_is("property_set", id="hc")) is not None
+        ok, n = True, 0
+
+        def set_props(props):
+            nonlocal ok, n
+            for prop, value in props:
+                n += 1
+                r.send({"cmd": "set_property", "id": f"p{n}", "element": "restamp", "property": prop,
+                        "value": value})
+                ok &= r.wait_event(ev_is("property_set", id=f"p{n}")) is not None
+
+        set_props(before)
         conn.sendall(prelude)
-        for rec in TREC[:at_mode]:
-            if rec[0] == "B":
-                conn.sendall(chunk_of[id(rec)])
-        ok &= wait_for(lambda: len(plugin_events(r, "mrtsrestamp-trust")) >= posts_before, 20.0)
-        r.send({"cmd": "set_property", "id": "tm", "element": "restamp", "property": "timing-mode",
-                "value": 1})
-        ok &= r.wait_event(ev_is("property_set", id="tm")) is not None
-        for rec in TREC[at_mode:]:
-            if rec[0] == "B":
-                conn.sendall(chunk_of[id(rec)])
+        lines, posts = iter(ref), 0
+        for x in rec:
+            props = live(x) if x[0] not in "BE" else ()
+            if x[0] == "B":
+                conn.sendall(chunk_of[id(x)])
+                posts += len(next(lines).get("stats", {}).get(pace, []))
+            elif props:
+                ok &= wait_for(lambda: len(plugin_events(r, chans[0])) >= posts, 20.0)
+                set_props(props)
         conn.close()
         conn = None
         ok &= r.wait_event(ev_is("eos"), timeout=30) is not None
-        want = {"mrtsrestamp-trust": ref_trust(TREF), "mrtsrestamp-event": ref_events(TREF)}
-        wait_for(lambda: all(len(plugin_events(r, c)) >= len(want[c]) for c in chans), 10.0)
-        got = {c: plugin_events(r, c) for c in chans}
-        check(f"{label}: house-clock and timing-mode (1, trust) set live and taken; the input to EOS", ok)
-        check(f"{label}: mrtsrestamp-trust:restamp is the core's ({len(got['mrtsrestamp-trust'])} of "
-              f"{len(want['mrtsrestamp-trust'])})", got["mrtsrestamp-trust"] == want["mrtsrestamp-trust"])
-        check(f"{label}: mrtsrestamp-event:restamp is the core's, the switch into converging among them",
-              got["mrtsrestamp-event"] == want["mrtsrestamp-event"]
-              and any(e["kind"] == "trust-switch" and e["state"] == "converging" for e in got["mrtsrestamp-event"]))
+        wait_for(lambda: all(len(plugin_events(r, c)) >= len(ref_channel(ref, c)) for c in chans), 10.0)
+        checks({c: plugin_events(r, c) for c in chans}, ok)
         errors = [e for e in r.events if e.get("event") == "error"]
         check(f"{label}: no error event ({errors[:1]})", not errors)
     finally:
@@ -1204,14 +1336,57 @@ def runner_trust_case(argv, tag):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-print("\n--- Trust through both runners ---")
+def runner_trust_case(argv, tag):
+    """RREC through a runner: house-clock and L set before the data, timing-mode set live (1) at
+    its record; mrtsrestamp-trust and -event as the engine gets them must be the core's."""
+    label = f"Trust through the {tag} runner"
+
+    def checks(got, ok):
+        want = {c: ref_channel(RREF, c) for c in got}
+        check(f"{label}: house-clock and timing-mode (1, trust) set live and taken; the input to EOS", ok)
+        check(f"{label}: mrtsrestamp-trust:restamp is the core's ({len(got['mrtsrestamp-trust'])} of "
+              f"{len(want['mrtsrestamp-trust'])})", got["mrtsrestamp-trust"] == want["mrtsrestamp-trust"])
+        check(f"{label}: mrtsrestamp-event:restamp is the core's, the switch into converging among them",
+              got["mrtsrestamp-event"] == want["mrtsrestamp-event"]
+              and any(e["kind"] == "trust-switch" and e["state"] == "converging" for e in got["mrtsrestamp-event"]))
+
+    runner_case(argv, label, RREC, RREF, ("mrtsrestamp-trust", "mrtsrestamp-event"), checks,
+                launch=f"transport-latency-ms={L_NS // MS}",
+                before=[("house-clock", house_clock_value(E_RX, 1, True, 100))],
+                live=lambda x: [("timing-mode", 1)] if x == ("M", True) else ())
+
+
+def runner_hold_case(argv, tag):
+    """HREC through a runner (B-270): the retry, then the window, set live at their records;
+    mrtsrestamp-stats and -event as the engine gets them must be the core's, the hold among them."""
+    label = f"the PCR hold through the {tag} runner"
+
+    def checks(got, ok):
+        st, ev = got["mrtsrestamp-stats"], got["mrtsrestamp-event"]
+        want = ref_channel(HREF, "mrtsrestamp-stats")
+        check(f"{label}: pcr-hold-retry-ns 40 s, then pcr-hold-window-ns 0, set live and taken; the "
+              "input to EOS", ok)
+        check(f"{label}: mrtsrestamp-stats:restamp is the core's ({len(st)} of {len(want)}), held with "
+              f"hold-retry-ns 30 min, then 40 s, among them",
+              st == want and [s["hold-retry-ns"] for s in st if s["held"]][:1] == [1800 * S]
+              and any(s["held"] and s["hold-retry-ns"] == 40 * S for s in st))
+        check(f"{label}: mrtsrestamp-event:restamp is the core's, the relapse's degraded and recovered "
+              "among them", ev == ref_events(HREF)
+              and [e["kind"] for e in ev if e["kind"] in ("degraded", "recovered")] == ["degraded", "recovered"] * 2)
+
+    runner_case(argv, label, HREC, HREF, ("mrtsrestamp-stats", "mrtsrestamp-event"), checks,
+                live=lambda x: [("pcr-hold-window-ns", x[1]), ("pcr-hold-retry-ns", x[2])] if x[0] == "P" else ())
+
+
+print("\n--- Trust and the PCR hold through both runners ---")
 RREC = trust_records(75, mode_at=3 * S)
 RREF = reference(RREC, stats_ms=1000)
 from gst_native_plugins_test import NATIVE_RUNNER  # noqa: E402
 check(f"the native runner is built ({NATIVE_RUNNER})", os.access(NATIVE_RUNNER, os.X_OK))
-if os.access(NATIVE_RUNNER, os.X_OK):
-    runner_trust_case([NATIVE_RUNNER], "native")
-runner_trust_case([sys.executable, os.path.join(_HERE, "gst-pipeline-runner.py")], "Python")
+for _argv, _tag in ([([NATIVE_RUNNER], "native")] if os.access(NATIVE_RUNNER, os.X_OK) else []) + [
+        ([sys.executable, os.path.join(_HERE, "gst-pipeline-runner.py")], "Python")]:
+    runner_trust_case(_argv, _tag)
+    runner_hold_case(_argv, _tag)
 
 for _f in os.listdir(_tmp):
     os.remove(os.path.join(_tmp, _f))

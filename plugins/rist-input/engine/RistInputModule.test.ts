@@ -601,6 +601,25 @@ const COOLDOWN_SCHEMA = {
     'x-live': true,
     title: 'Smoothing Cooldown',
 };
+/** The PCR hold as the loader injects it (B-270): minutes, a 10 min window, a 30 min retry, live. */
+const HOLD_WINDOW_SCHEMA = {
+    type: 'number',
+    default: 10,
+    minimum: 0,
+    maximum: 120,
+    'x-unit': 'min',
+    'x-live': true,
+    title: 'PCR Hold Window',
+};
+const HOLD_RETRY_SCHEMA = {
+    type: 'number',
+    default: 30,
+    minimum: 0,
+    maximum: 1440,
+    'x-unit': 'min',
+    'x-live': true,
+    title: 'PCR Hold Retry',
+};
 /** librist's receiver stats for one flow with one peer. */
 const flowStats = (quality: number, missing = 0, received = 1000) => ({
     'receiver-stats': {
@@ -652,25 +671,29 @@ describe('RistInputModule on the restamp (WI-P1-10)', () => {
         ]);
         expect(noTrust(desc.pipeline)).toContain(
             ' ! mrtsrestamp name=restamp clock-mode=stc smoothing-cooldown-ns=300000000000 ' +
+                'pcr-hold-window-ns=600000000000 pcr-hold-retry-ns=1800000000000 ' +
                 'offset-ns=0 ! queue name=ingestq leaky=2 ',
         );
     });
 
-    it('starts the restamp on the configured offset, trims and smoothing cooldown', () => {
+    it('starts the restamp on the configured offset, trims, smoothing cooldown and PCR hold', () => {
         const { module } = makeModule();
         module.config = {
             ingestOffsetMs: 1500,
             pidTrimsMs: { 4097: 2500, 256: 0 },
             smoothingCooldownMin: 2,
+            pcrHoldWindowMin: 5,
+            pcrHoldRetryMin: 2000,
         };
-        // Clamped to ±2 s; a zero trim is no trim.
+        // Clamped to ±2 s; a zero trim is no trim. The hold's retry clamped to 24 h.
         expect(noTrust(module.buildPipeline({})!.pipeline)).toContain(
             'mrtsrestamp name=restamp clock-mode=stc smoothing-cooldown-ns=120000000000 ' +
+                'pcr-hold-window-ns=300000000000 pcr-hold-retry-ns=86400000000000 ' +
                 'offset-ns=1500000000 pid-trims="4097=2000000000" ! queue',
         );
     });
 
-    it('a live edit of O, a trim or the cooldown sets the restamp property, with no restart', async () => {
+    it('a live edit of O, a trim, the cooldown or the PCR hold sets the restamp property, with no restart', async () => {
         const { module } = makeModule();
         const setElementProperty = vi.fn(async () => {});
         module.setElementProperty = setElementProperty;
@@ -679,19 +702,24 @@ describe('RistInputModule on the restamp (WI-P1-10)', () => {
             ingestOffsetMs: -300,
             pidTrimsMs: { 257: 120 },
             smoothingCooldownMin: 30,
+            pcrHoldWindowMin: 30,
+            pcrHoldRetryMin: 0,
         });
         expect(setElementProperty.mock.calls).toEqual([
             ['restamp', 'offset-ns', -300_000_000],
             ['restamp', 'pid-trims', '257=120000000'],
             ['restamp', 'smoothing-cooldown-ns', 1_800_000_000_000],
+            ['restamp', 'pcr-hold-window-ns', 1_800_000_000_000],
+            ['restamp', 'pcr-hold-retry-ns', 0],
         ]);
         expect(instance.getState().pendingRestart).toBe(false);
         expect(module.buildPipeline({})!.pipeline).toContain(
-            'smoothing-cooldown-ns=1800000000000 offset-ns=-300000000 pid-trims="257=120000000"',
+            'smoothing-cooldown-ns=1800000000000 pcr-hold-window-ns=1800000000000 ' +
+                'pcr-hold-retry-ns=0 offset-ns=-300000000 pid-trims="257=120000000"',
         );
     });
 
-    it('declares ingest timing: the loader adds O, the trims and the cooldown, each live here', async () => {
+    it('declares ingest timing: the loader adds O, the trims, the cooldown and the PCR hold, each live here', async () => {
         const dir = mkdtempSync(join(tmpdir(), 'rist-input-manifest-'));
         try {
             mkdirSync(join(dir, 'rist-input'));
@@ -705,9 +733,17 @@ describe('RistInputModule on the restamp (WI-P1-10)', () => {
                 'x-optionsFrom': 'pids',
             });
             expect(props.smoothingCooldownMin).toMatchObject(COOLDOWN_SCHEMA);
+            expect(props.pcrHoldWindowMin).toMatchObject(HOLD_WINDOW_SCHEMA);
+            expect(props.pcrHoldRetryMin).toMatchObject(HOLD_RETRY_SCHEMA);
             const live = Object.keys(props).filter((k) => props[k]['x-live'] === true);
             expect(live).toEqual(
-                expect.arrayContaining(['ingestOffsetMs', 'pidTrimsMs', 'smoothingCooldownMin']),
+                expect.arrayContaining([
+                    'ingestOffsetMs',
+                    'pidTrimsMs',
+                    'smoothingCooldownMin',
+                    'pcrHoldWindowMin',
+                    'pcrHoldRetryMin',
+                ]),
             );
             expect(new RistInputModule().getLiveUpdatableParams()).toEqual(
                 expect.arrayContaining(live),

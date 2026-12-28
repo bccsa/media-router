@@ -243,6 +243,28 @@ describe('PluginLoader', () => {
             description:
                 "While restamping, adds latency only when this input's stream is bursty (packets arriving in bursts, as through some relays). The input then runs at its bursts' height and comes back down no sooner than this long after the last burst, instead of skipping and re-syncing after every burst. A steady stream gets no added latency. Set it longer than the time between bursts; 0 turns smoothing off.",
         };
+        const HOLD_WINDOW = {
+            type: 'number',
+            default: 10,
+            minimum: 0,
+            maximum: 120,
+            'x-unit': 'min',
+            'x-live': true,
+            title: 'PCR Hold Window',
+            description:
+                'If the PCR runs ahead of the PTS again this soon after recovering, the input stays on PTS timing (held). 0 never holds.',
+        };
+        const HOLD_RETRY = {
+            type: 'number',
+            default: 30,
+            minimum: 0,
+            maximum: 1440,
+            'x-unit': 'min',
+            'x-live': true,
+            title: 'PCR Hold Retry',
+            description:
+                'Clean time (outages excluded) before a held input goes back to the PCR; doubles if it fails again. 0 never retries.',
+        };
         const manifest = (id: string, timing?: unknown) => ({
             pluginId: id,
             displayName: id,
@@ -251,7 +273,7 @@ describe('PluginLoader', () => {
             ...(timing ? { timing } : {}),
         });
 
-        it('only the manifests declaring `timing` get them; the trim only with pidTrims, the cooldown only with pcrLock', async () => {
+        it('only the manifests declaring `timing` get them; the trim only with pidTrims, the cooldown and the PCR hold only with pcrLock', async () => {
             const net = { role: 'ingest', pidTrims: true, pcrLock: true };
             createPlugin('net', manifest('net', net));
             createPlugin('cap', manifest('cap', { role: 'ingest', pidTrims: false }));
@@ -274,6 +296,8 @@ describe('PluginLoader', () => {
                         ingestOffsetMs: OFFSET,
                         pidTrimsMs: TRIMS,
                         smoothingCooldownMin: COOLDOWN,
+                        pcrHoldWindowMin: HOLD_WINDOW,
+                        pcrHoldRetryMin: HOLD_RETRY,
                     },
                 },
                 cap: { type: 'object', properties: { port: PORT, ingestOffsetMs: OFFSET } },
@@ -287,6 +311,8 @@ describe('PluginLoader', () => {
                         port: PORT,
                         ingestOffsetMs: OFFSET,
                         smoothingCooldownMin: COOLDOWN,
+                        pcrHoldWindowMin: HOLD_WINDOW,
+                        pcrHoldRetryMin: HOLD_RETRY,
                     },
                 },
                 out: { type: 'object', properties: { port: PORT } },
@@ -312,11 +338,11 @@ describe('PluginLoader', () => {
             await loader.load();
 
             expect(loader.get('net')!.manifest.description).toBe(
-                'port,ingestOffsetMs,pidTrimsMs,smoothingCooldownMin',
+                'port,ingestOffsetMs,pidTrimsMs,smoothingCooldownMin,pcrHoldWindowMin,pcrHoldRetryMin',
             );
         });
 
-        it('the real egress manifests gain none, the real network ingest all three (WI-P5-10)', async () => {
+        it('the real egress manifests gain none, the real network ingest all five (WI-P5-10, B-270)', async () => {
             const repo = path.resolve(__dirname, '../../../../plugins');
             const real = (id: string) =>
                 JSON.parse(fs.readFileSync(path.join(repo, id, 'package.json'), 'utf8'))
@@ -333,9 +359,17 @@ describe('PluginLoader', () => {
                 expect(keys(id)).not.toContain('ingestOffsetMs');
                 expect(keys(id)).not.toContain('pidTrimsMs');
                 expect(keys(id)).not.toContain('smoothingCooldownMin');
+                expect(keys(id)).not.toContain('pcrHoldWindowMin');
+                expect(keys(id)).not.toContain('pcrHoldRetryMin');
             }
             expect(keys('srt-input')).toEqual(
-                expect.arrayContaining(['ingestOffsetMs', 'pidTrimsMs', 'smoothingCooldownMin']),
+                expect.arrayContaining([
+                    'ingestOffsetMs',
+                    'pidTrimsMs',
+                    'smoothingCooldownMin',
+                    'pcrHoldWindowMin',
+                    'pcrHoldRetryMin',
+                ]),
             );
         });
     });

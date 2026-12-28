@@ -2,6 +2,8 @@ import {
     GstPluginBase,
     INGEST_OFFSET_KEY,
     IngestTimingReporter,
+    PCR_HOLD_RETRY_KEY,
+    PCR_HOLD_WINDOW_KEY,
     PID_TRIMS_KEY,
     RESTAMP_ELEMENT,
     SMOOTHING_COOLDOWN_KEY,
@@ -68,12 +70,14 @@ const PEER_FIELDS = [
 ];
 
 export class RistInputModule extends GstPluginBase {
-    /** O, the trims, the smoothing cooldown, Timing Mode and τ are the restamp's live properties
-     *  (§5.5, B-95, WI-P5-11). */
+    /** O, the trims, the smoothing cooldown, the PCR hold, Timing Mode and τ are the restamp's
+     *  live properties (§5.5, B-95, B-270, WI-P5-11). */
     protected liveUpdatableParams = [
         INGEST_OFFSET_KEY,
         PID_TRIMS_KEY,
         SMOOTHING_COOLDOWN_KEY,
+        PCR_HOLD_WINDOW_KEY,
+        PCR_HOLD_RETRY_KEY,
         TIMING_MODE_KEY,
         TRUST_TOLERANCE_KEY,
     ];
@@ -172,6 +176,8 @@ export class RistInputModule extends GstPluginBase {
             offsetMs: this.config[INGEST_OFFSET_KEY],
             pidTrimsMs: this.config[PID_TRIMS_KEY],
             smoothingCooldownMin: this.config[SMOOTHING_COOLDOWN_KEY],
+            pcrHoldWindowMin: this.config[PCR_HOLD_WINDOW_KEY],
+            pcrHoldRetryMin: this.config[PCR_HOLD_RETRY_KEY],
             timingMode: this.config[TIMING_MODE_KEY] ?? 'restamp',
             transportLatencyMs: buffer,
             trustToleranceMs: this.config[TRUST_TOLERANCE_KEY],

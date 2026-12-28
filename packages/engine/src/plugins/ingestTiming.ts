@@ -1,9 +1,16 @@
 // Ingest timing (house-clock plan WI-P1-9; WI-P3-5; WI-P5-11): the `mrtsrestamp` and `mrasrc`
-// fragments, their bus reports and the live edits of O, the trims, the cooldown, Timing Mode and
-// Trust Tolerance. The card is IngestTimingReporter; the settings are injected from shared-types.
+// fragments, their bus reports and the live edits of O, the trims, the cooldown, the PCR hold,
+// Timing Mode and Trust Tolerance. The card is IngestTimingReporter; the settings are injected
+// from shared-types.
 import {
     INGEST_OFFSET_KEY,
     INGEST_OFFSET_MAX_MS,
+    PCR_HOLD_RETRY_DEFAULT_MIN,
+    PCR_HOLD_RETRY_KEY,
+    PCR_HOLD_RETRY_MAX_MIN,
+    PCR_HOLD_WINDOW_DEFAULT_MIN,
+    PCR_HOLD_WINDOW_KEY,
+    PCR_HOLD_WINDOW_MAX_MIN,
     PID_TRIMS_KEY,
     PID_TRIM_MAX_MS,
     SMOOTHING_COOLDOWN_DEFAULT_MIN,
@@ -20,6 +27,8 @@ import type { BusReport } from './PluginModule.js';
 
 export {
     INGEST_OFFSET_KEY,
+    PCR_HOLD_RETRY_KEY,
+    PCR_HOLD_WINDOW_KEY,
     PID_TRIMS_KEY,
     SMOOTHING_COOLDOWN_KEY,
     TIMING_MODE_KEY,
@@ -52,14 +61,22 @@ function ingestOffsetNs(ms: unknown): number {
     return Math.round(clampMs(ms, INGEST_OFFSET_MAX_MS) * NS_PER_MS);
 }
 
-/** The cooldown as `smoothing-cooldown-ns`, clamped to 0-60 min as O is; anything but a finite
- *  number is the default 5 min (B-95's 300 s, the element's own default). */
-function smoothingCooldownNs(min: unknown): number {
-    if (typeof min !== 'number' || !Number.isFinite(min)) {
-        return SMOOTHING_COOLDOWN_DEFAULT_MIN * NS_PER_MIN;
-    }
-    return Math.round(Math.min(SMOOTHING_COOLDOWN_MAX_MIN, Math.max(0, min)) * NS_PER_MIN);
+/** A setting in minutes as ns, clamped to 0..`maxMin` as O is; anything but a finite number is
+ *  `defaultMin`, the element's own default. */
+function minutesNs(min: unknown, defaultMin: number, maxMin: number): number {
+    if (typeof min !== 'number' || !Number.isFinite(min)) return defaultMin * NS_PER_MIN;
+    return Math.round(Math.min(maxMin, Math.max(0, min)) * NS_PER_MIN);
 }
+
+/** The cooldown as `smoothing-cooldown-ns`: 0-60 min, default 5 min (B-95's 300 s). */
+const smoothingCooldownNs = (min: unknown): number =>
+    minutesNs(min, SMOOTHING_COOLDOWN_DEFAULT_MIN, SMOOTHING_COOLDOWN_MAX_MIN);
+/** The PCR hold (B-270) as `pcr-hold-window-ns`, 0-120 min, default 10 min, and
+ *  `pcr-hold-retry-ns`, 0-24 h, default 30 min. 0 never holds, or never retries. */
+const pcrHoldWindowNs = (min: unknown): number =>
+    minutesNs(min, PCR_HOLD_WINDOW_DEFAULT_MIN, PCR_HOLD_WINDOW_MAX_MIN);
+const pcrHoldRetryNs = (min: unknown): number =>
+    minutesNs(min, PCR_HOLD_RETRY_DEFAULT_MIN, PCR_HOLD_RETRY_MAX_MIN);
 
 /** Timing Mode as the element's enum value: 1 `trust`, anything else 0 `restamp` (the default).
  *  A number, which both runners set on an enum (the Python one only takes numbers). */
@@ -106,6 +123,9 @@ export interface RestampOptions {
     pidTrimsMs?: unknown;
     /** `stc` only: the module's `smoothingCooldownMin` as configured. */
     smoothingCooldownMin?: unknown;
+    /** `stc` only: the module's `pcrHoldWindowMin` and `pcrHoldRetryMin` as configured (B-270). */
+    pcrHoldWindowMin?: unknown;
+    pcrHoldRetryMin?: unknown;
     /** A network ingest (WI-P5-11): its `timingMode` as configured. Unset: no Trust properties. */
     timingMode?: unknown;
     /** L in ms (ch. 9 part 4.8): the SRT latency, the RIST buffer, the RTP jitter buffer, UDP 0. */
@@ -119,13 +139,15 @@ export interface RestampOptions {
 
 /** The restamp goes right after the transport element, before any queue: it reads arrival
  *  itself (part 4.1). No trims leaves `pid-trims` at its empty default; a capture (`fixed`) has
- *  no clock lock, so no cooldown, and no Timing Mode. */
+ *  no clock lock, so no cooldown or PCR hold, and no Timing Mode. */
 export function buildRestamp({
     mode,
     addBaseTime = false,
     offsetMs,
     pidTrimsMs,
     smoothingCooldownMin,
+    pcrHoldWindowMin,
+    pcrHoldRetryMin,
     timingMode,
     transportLatencyMs,
     trustToleranceMs: tolerance,
@@ -135,7 +157,11 @@ export function buildRestamp({
     const props = [`name=${name}`, `clock-mode=${mode}`];
     if (addBaseTime) props.push('add-base-time=true');
     if (mode === 'stc') {
-        props.push(`smoothing-cooldown-ns=${smoothingCooldownNs(smoothingCooldownMin)}`);
+        props.push(
+            `smoothing-cooldown-ns=${smoothingCooldownNs(smoothingCooldownMin)}`,
+            `pcr-hold-window-ns=${pcrHoldWindowNs(pcrHoldWindowMin)}`,
+            `pcr-hold-retry-ns=${pcrHoldRetryNs(pcrHoldRetryMin)}`,
+        );
     }
     props.push(`offset-ns=${ingestOffsetNs(offsetMs)}`);
     const trims = pidTrimsProperty(pidTrimsMs);
@@ -221,9 +247,11 @@ export interface RestampControl {
     setElementProperty(element: string, property: string, value: unknown): Promise<void>;
 }
 
-/** Live edits of O, the trims, the cooldown, Timing Mode and τ, from `onLiveConfigUpdate`; other
- *  keys are ignored. The restamp applies O and the trims from each PID's next PES: a gap, or a
- *  dropped overlap (§5.5); the cooldown from each clock's next 1 s close; the mode and τ at its next buffer. */
+/** Live edits of O, the trims, the cooldown, the PCR hold, Timing Mode and τ, from
+ *  `onLiveConfigUpdate`; other keys are ignored. The restamp applies O and the trims from each
+ *  PID's next PES: a gap, or a dropped overlap (§5.5); the cooldown from each clock's next 1 s
+ *  close; the PCR hold's window at each program's next degraded entry and its retry at once to a
+ *  hold in force, a window of 0 ending one (B-270); the mode and τ at its next buffer. */
 export async function applyIngestTimingLiveUpdate(
     module: RestampControl,
     changes: Record<string, unknown>,
@@ -248,6 +276,21 @@ export async function applyIngestTimingLiveUpdate(
             name,
             'smoothing-cooldown-ns',
             smoothingCooldownNs(changes[SMOOTHING_COOLDOWN_KEY]),
+        );
+    }
+    // Each its own property: the element hands both to the core together at its next buffer.
+    if (PCR_HOLD_WINDOW_KEY in changes) {
+        await module.setElementProperty(
+            name,
+            'pcr-hold-window-ns',
+            pcrHoldWindowNs(changes[PCR_HOLD_WINDOW_KEY]),
+        );
+    }
+    if (PCR_HOLD_RETRY_KEY in changes) {
+        await module.setElementProperty(
+            name,
+            'pcr-hold-retry-ns',
+            pcrHoldRetryNs(changes[PCR_HOLD_RETRY_KEY]),
         );
     }
     if (TIMING_MODE_KEY in changes) {

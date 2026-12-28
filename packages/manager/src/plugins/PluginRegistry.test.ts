@@ -270,6 +270,28 @@ describe('PluginRegistry', () => {
             description:
                 "While restamping, adds latency only when this input's stream is bursty (packets arriving in bursts, as through some relays). The input then runs at its bursts' height and comes back down no sooner than this long after the last burst, instead of skipping and re-syncing after every burst. A steady stream gets no added latency. Set it longer than the time between bursts; 0 turns smoothing off.",
         };
+        const HOLD_WINDOW = {
+            type: 'number',
+            default: 10,
+            minimum: 0,
+            maximum: 120,
+            'x-unit': 'min',
+            'x-live': true,
+            title: 'PCR Hold Window',
+            description:
+                'If the PCR runs ahead of the PTS again this soon after recovering, the input stays on PTS timing (held). 0 never holds.',
+        };
+        const HOLD_RETRY = {
+            type: 'number',
+            default: 30,
+            minimum: 0,
+            maximum: 1440,
+            'x-unit': 'min',
+            'x-live': true,
+            title: 'PCR Hold Retry',
+            description:
+                'Clean time (outages excluded) before a held input goes back to the PCR; doubles if it fails again. 0 never retries.',
+        };
         const manifest = (id: string, timing?: unknown) => ({
             pluginId: id,
             displayName: id,
@@ -279,7 +301,7 @@ describe('PluginRegistry', () => {
             ...(timing ? { timing } : {}),
         });
 
-        it('only the manifests declaring `timing` get them; the trim only with pidTrims, the cooldown only with pcrLock', () => {
+        it('only the manifests declaring `timing` get them; the trim only with pidTrims, the cooldown and the PCR hold only with pcrLock', () => {
             createPlugin('net', manifest('net', { role: 'ingest', pidTrims: true, pcrLock: true }));
             createPlugin('cap', manifest('cap', { role: 'ingest', pidTrims: false }));
             createPlugin('trim', manifest('trim', { role: 'ingest', pidTrims: true }));
@@ -302,6 +324,8 @@ describe('PluginRegistry', () => {
                         ingestOffsetMs: OFFSET,
                         pidTrimsMs: TRIMS,
                         smoothingCooldownMin: COOLDOWN,
+                        pcrHoldWindowMin: HOLD_WINDOW,
+                        pcrHoldRetryMin: HOLD_RETRY,
                     },
                 },
                 cap: { type: 'object', properties: { port: PORT, ingestOffsetMs: OFFSET } },
@@ -315,6 +339,8 @@ describe('PluginRegistry', () => {
                         port: PORT,
                         ingestOffsetMs: OFFSET,
                         smoothingCooldownMin: COOLDOWN,
+                        pcrHoldWindowMin: HOLD_WINDOW,
+                        pcrHoldRetryMin: HOLD_RETRY,
                     },
                 },
                 out: { type: 'object', properties: { port: PORT } },
@@ -329,37 +355,42 @@ describe('PluginRegistry', () => {
                 expect(props).not.toHaveProperty('ingestOffsetMs');
                 expect(props).not.toHaveProperty('pidTrimsMs');
                 expect(props).not.toHaveProperty('smoothingCooldownMin');
+                expect(props).not.toHaveProperty('pcrHoldWindowMin');
+                expect(props).not.toHaveProperty('pcrHoldRetryMin');
             }
             const srtIn = (all.find((p) => p.pluginId === 'srt-input')!.configSchema as any)
                 .properties;
             expect(srtIn).toHaveProperty('ingestOffsetMs');
             expect(srtIn).toHaveProperty('pidTrimsMs');
             expect(srtIn).toHaveProperty('smoothingCooldownMin');
+            expect(srtIn).toHaveProperty('pcrHoldWindowMin');
+            expect(srtIn).toHaveProperty('pcrHoldRetryMin');
         });
 
-        it('on the real manifests: Smoothing Cooldown on the three network ingests, not the four captures', () => {
+        it('on the real manifests: Smoothing Cooldown and the PCR hold on the three network ingests, not the four captures', () => {
             const schemas = new PluginRegistry(path.resolve(__dirname, '../../../../plugins'))
                 .getAll()
                 .filter((p) => (p.configSchema as any)?.properties?.ingestOffsetMs);
-            const withCooldown = (want: boolean) =>
-                schemas
-                    .filter(
-                        (p) =>
-                            'smoothingCooldownMin' in (p.configSchema as any).properties === want,
-                    )
-                    .map((p) => p.pluginId)
-                    .sort();
-            expect(withCooldown(true)).toEqual(['mpegts-ip-input', 'rist-input', 'srt-input']);
-            expect(withCooldown(false)).toEqual([
-                'aes67-input',
-                'audio-encoder',
-                'audio-input-302m',
-                'video-encoder',
-            ]);
-            for (const p of schemas.filter(
-                (x) => 'smoothingCooldownMin' in (x.configSchema as any).properties,
-            )) {
-                expect((p.configSchema as any).properties.smoothingCooldownMin).toEqual(COOLDOWN);
+            for (const [key, fragment] of [
+                ['smoothingCooldownMin', COOLDOWN],
+                ['pcrHoldWindowMin', HOLD_WINDOW],
+                ['pcrHoldRetryMin', HOLD_RETRY],
+            ] as const) {
+                const withKey = (want: boolean) =>
+                    schemas
+                        .filter((p) => key in (p.configSchema as any).properties === want)
+                        .map((p) => p.pluginId)
+                        .sort();
+                expect(withKey(true)).toEqual(['mpegts-ip-input', 'rist-input', 'srt-input']);
+                expect(withKey(false)).toEqual([
+                    'aes67-input',
+                    'audio-encoder',
+                    'audio-input-302m',
+                    'video-encoder',
+                ]);
+                for (const p of schemas.filter((x) => key in (x.configSchema as any).properties)) {
+                    expect((p.configSchema as any).properties[key]).toEqual(fragment);
+                }
             }
         });
 
@@ -406,7 +437,7 @@ describe('PluginRegistry', () => {
             const registry = new PluginRegistry(tmpDir);
             await registry.init();
             expect(registry.find('net')!.description).toBe(
-                'port,ingestOffsetMs,pidTrimsMs,smoothingCooldownMin',
+                'port,ingestOffsetMs,pidTrimsMs,smoothingCooldownMin,pcrHoldWindowMin,pcrHoldRetryMin',
             );
 
             const mod: Record<string, unknown> = { pluginId: 'net' };

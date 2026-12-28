@@ -1349,6 +1349,55 @@ rows B-1 to B-48) holds the same records with their work items.
   single frozen pairs no longer hold a program degraded for good; a new PCR
   epoch then opens with a `recovered` event, one timeline with the reference's
   (B-96), and the windowed counts (late crossings, leaps) start afresh (B-86).
+  B-270 (the owner's decisions of 2026-12-11; the rule in full, with its
+  engineering choices, in plan chapter 15.4): a degraded entry at which the
+  lead row's stream half has failed (the PTS against the PCR, whichever row
+  failed first; `PcrValidator::stream_failed()`) within `lead_relapse_ns`
+  (10 min, the ingest's PCR Hold Window; 0 never) of the recovery that armed
+  it holds the program degraded (stats `held`) if its reference PID is live: a
+  PES in the last 5 s of the program seen, the time its packets kept coming
+  (gaps under 500 ms, so an outage adds none). The recovery of an episode the
+  stream half failed in arms that window, each one re-arming it; the arrival
+  half (`lead_max_ns`, which a fall in path delay can trip) and the other rows
+  neither hold nor arm it on their own, and the recoveries of episodes the
+  stream half did not fail in leave it as it was (lead, freeze, lead within
+  the window of the lead recovery holds). A hold retries the PCR, an ordinary
+  recovery (B-96), once seen clean for its wait: `lead_retry_ns` (30 min, PCR
+  Hold Retry), twice the last hold's wait after a retry, capped at 24 h
+  (`LEAD_RETRY_MAX_NS`; stats `hold-retry-ns`); a retry of 0 never retries. A
+  stream-half failure past the window starts over: it recovers after 30 s, and
+  a hold after it waits `lead_retry_ns` again. A hold gives way, the episode
+  then recovering after the ordinary 30 s clean and arming the window as an
+  episode never held, when its reference PID sends nothing for 10 s of the
+  program seen while the PCR goes on (an outage stops both), when the window
+  is set to 0, and when the source restarts: the reference PID's timeline more
+  than `leap_ns` past its arrival against the floor, more than `leap_ns` back
+  against the PES before it, or the reference PID changed. The floor is the
+  PES furthest ahead of its arrival since the last restart, each PES's place
+  against it carried from the one before at the reference lock's rate of the
+  moment (carried over the whole span, the step in that rate a relock's first
+  fit can make read as a restart one way and hid one the other). A path's
+  delay building faster than that lock follows (its rate is clamped at 1 ms a
+  second), a stall or a queue building, only puts PES behind the floor, so the
+  loss or flush that ends one is no restart; one building slowly enough to
+  pass for the source's rate (800 ms over 1000 s) is the lock's rate, and its
+  flush reads as a restart. Not held, a restart changes nothing, and how far
+  the stream runs behind its floor (a lasting rise in the path's delay, one
+  reference PES early) hides a forward restart up to that plus `leap_ns`. A
+  fault that moves the reference's PTS by more than `leap_ns`,
+  rather than its PCR, reads as a restart, so such a hold gives way at the
+  fault's end (vMix's PCR runs ahead of a steady PTS, the other way). A PCR
+  PID change starts afresh, held or not: no hold, no window,
+  and what the stream half did before forgotten (the first build gave a new
+  PCR PID one strike). Both settings are live: the window from the next degraded entry,
+  the retry at once. vMix over SRT stamps its PCR from a constant-rate mux
+  model and sends unpaced, so on a busy picture its PCR runs up to 0.75 s
+  ahead of its own PTS: the program failed the lead row on every busy picture
+  and recovered on every calm one, and each switch moved the timeline by that
+  lead (a gap at the entry, an overlap drop at the recovery), every few
+  minutes. The first build held until a restart, so a source that fixed its
+  PCR stayed off it; the retry and its doubling bound how often one that does
+  not still switches.
 - **The per-PID lead clamp** (plan part 4.3; B-8, built 2026-10-16, B-45).
   Degraded, a PID other than the reference whose lead under the reference
   mapping passes `lead_clamp_ns` (4 s, under the 5 s bus ingress queue)
@@ -1359,7 +1408,10 @@ rows B-1 to B-48) holds the same records with their work items.
   `lead-clamp` (`pid`, `value-ns` its lead) is posted at once and every
   30 s while the clamp holds, so the card's 60 s "Source lead above 4 s on
   PID 0x… — clamped" warning lasts as long as it; the clamp holds until the
-  program recovers.
+  program recovers or, held (B-270), until the PID has mapped within
+  `lead_clamp_ns` under the reference line for `recover_ns` (30 s): a hold
+  keeps the program degraded for its wait, and one PES far ahead would have
+  put its PID off the reference's timing for all of it.
 
 ### The constants, tuned by replay (WI-P1-6, 2026-10-16)
 
@@ -1781,8 +1833,9 @@ lost the jump's length and the input's bus stamps ran as far ahead as long.
 
 - **One TypeScript home**, `packages/engine/src/plugins/ingestTiming.ts`:
   `buildRestamp`, `buildAsrc`, the bus reports, and
-  `applyIngestTimingLiveUpdate`, which sets `offset-ns`, `pid-trims` or
-  `smoothing-cooldown-ns` on the element named `restamp` with no restart.
+  `applyIngestTimingLiveUpdate`, which sets `offset-ns`, `pid-trims`,
+  `smoothing-cooldown-ns`, `pcr-hold-window-ns` or `pcr-hold-retry-ns` on the
+  element named `restamp` with no restart.
   `IngestTimingReporter` turns the element messages into the card,
   throttled to changes of 1 ms or a state flip; each module binds it to its
   own health, badge and sections
@@ -1794,8 +1847,10 @@ lost the jump's length and the input's bus stamps ran as far ahead as long.
   with `pidTrims` Per-PID Trim (`pidTrimsMs`, ±2,000 ms per PID, live, the
   `pidTrim` widget) and with `pcrLock` Smoothing Cooldown
   (`smoothingCooldownMin`, 0–60 min, default 5, live; B-95, the owner's of
-  2026-10-23) from `withIngestTimingSettings`, in both the engine's loader
-  and the manager's registry: the three network ingests have all three, the
+  2026-10-23) and PCR Hold Window and PCR Hold Retry (`pcrHoldWindowMin`,
+  0–120 min, default 10; `pcrHoldRetryMin`, 0–1,440 min, default 30; both
+  live; B-270) from `withIngestTimingSettings`, in both the engine's loader
+  and the manager's registry: the three network ingests have them all, the
   four captures O only (they keep PES − 1 h, no clock lock to smooth).
 - **The box writes on change only** (Enter, blur or a spinner step), never
   per keystroke, because every live write is a gap or a drop on the stream

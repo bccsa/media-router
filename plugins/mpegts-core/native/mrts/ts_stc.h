@@ -192,6 +192,15 @@ struct PcrValidatorConfig {
     int64_t lead_median_window_ns = 1000000000;   // the median that must stay out ...
     int64_t lead_hold_ns = 5000000000LL;          // ... this long
     int64_t recover_ns = 30000000000LL;           // no row failing this long before leaving degraded
+    // The lead row's stream half failing again this soon after the recovery of an episode it failed
+    // in holds the program degraded (B-270): the source's PCR and PTS disagree by the stream, not by
+    // a fault that passes. <= 0: never held.
+    int64_t lead_relapse_ns = 600000000000LL;
+    // A hold retries the PCR once seen clean this long (an outage is no clean time); a relapse after
+    // a retry waits twice the last hold's wait (the owner, 2026-12-11). <= 0: no retry, held until it
+    // gives way (its reference silent, the source restarted, the window set to 0), the PCR PID changes
+    // or the module restarts.
+    int64_t lead_retry_ns = 1800000000000LL;
     // Degraded: a PID further ahead of arrival under the reference mapping gets its own
     // envelope (lead 0), under the 5 s bus ingress queue (part 4.3, B-8).
     int64_t lead_clamp_ns = 4000000000LL;
@@ -220,15 +229,28 @@ class PcrValidator {
     void feed_lead(int pid, int64_t arrival_ns, int64_t stream_ns);
     Reason reason() const { return reason_; }   // the first failing row; sticky
     bool failed() const { return reason_ != Reason::none; }
+    // The lead row failed on its stream half (PTS against the PCR, lead_min_ns), not on arrival
+    // (lead_max_ns, which a fall in path delay can trip): the half the reason names (B-270).
+    bool lead_stream() const { return lead_stream_; }
+    // The stream half met its fail condition since the last recovery, whichever row failed first:
+    // only that half holds, and an episode it failed in arms the relapse window (B-270).
+    bool stream_failed() const { return stream_failed_; }
+    void forget_stream_failure() { stream_failed_ = false; }   // a fresh start (B-270)
     bool cadence_warning() const { return warn_; }          // a late crossing in the fail window
     int64_t pcr_cadence_ns() const { return cadence_ns_; }  // the PCR's own cadence; 0 while unknown
     int64_t pcr_gap_max_ns() const { return gap_max_; }     // the longest late interval in the window
     int64_t late_ns() const;                                // the late threshold in force
     int64_t clean_ns(int64_t now_ns) const;      // since a row last failed (bad())
+    // The time the program was seen: its packets' gaps under pcr_interval_fail_ns (an outage adds
+    // nothing); and how much of it since a row last failed, a hold's clean time (B-270).
+    int64_t seen_ns() const { return seen_; }
+    int64_t seen_clean_ns() const { return any_bad_ ? seen_ - seen_bad_ : seen_; }
     // Recovery: the windowed counts start afresh, else a crossing or leap younger than its
     // window fails the row again at the next packet (B-86).
     void clear_failure() {
         reason_ = Reason::none;
+        lead_stream_ = false;
+        stream_failed_ = false;
         longs_.clear();
         leaps_.clear();
         gap_max_ = 0;
@@ -255,10 +277,13 @@ class PcrValidator {
     void on_packet(int64_t h);
     void bad(int64_t h);
     bool fail(Reason r);
-    void judge(Window& l, int64_t lead_ns, int64_t lo, int64_t hi);
+    void judge(Window& l, int64_t lead_ns, int64_t lo, int64_t hi, bool stream);
 
     PcrValidatorConfig cfg_;
     Reason reason_ = Reason::none;
+    bool lead_stream_ = false;
+    bool stream_failed_ = false;
+    int64_t seen_ = 0, seen_bad_ = 0;   // seen_ns(); seen_ at the last bad()
     int64_t now_ = 0;
     bool have_pcr_ = false;
     int64_t last_pcr_ = 0, last_pcr_h_ = 0, first_pcr_h_ = 0;
@@ -325,6 +350,8 @@ class VirtualStc {
         bool rate_warning = false;
         int64_t pcr_cadence_ns = 0;         // the PCR's own cadence (B-86); 0 while unknown
         int64_t pcr_gap_max_ns = 0;         // the longest late PCR interval of the last minute
+        bool held = false;                  // degraded on a lead-row relapse (B-270)
+        int64_t hold_retry_ns = 0;          // held: the clean time before it retries the PCR; 0: none
     };
     struct LeadStats {
         int64_t min_ns = 0, median_ns = 0, max_ns = 0;
@@ -342,6 +369,8 @@ class VirtualStc {
     static constexpr int64_t LEAD_WINDOW_NS = 10000000000LL;   // per-PID lead telemetry
     // A clamp in force tells it again this often, so part 10's 60 s alarm holds with it.
     static constexpr int64_t LEAD_CLAMP_REPEAT_NS = 30000000000LL;
+    // B-270: a hold's retry wait doubles at each relapse up to this (or lead_retry_ns, if longer).
+    static constexpr int64_t LEAD_RETRY_MAX_NS = 86400000000000LL;
 
     explicit VirtualStc(const ClockLockConfig& clock = ClockLockConfig(),
                         const PcrValidatorConfig& pcr = PcrValidatorConfig());
@@ -360,6 +389,9 @@ class VirtualStc {
     void relock();   // external trigger (the PMT's PCR PID changed): the next PCR opens an epoch
     // Live: the window rule's hold on the PCR lock, the reference lock and every clamp lock.
     void set_step_fall_hold(int64_t ns);
+    // Live (B-270): lead_relapse_ns from the next degraded entry, lead_retry_ns for a hold in force
+    // too; a window <= 0 ends a hold in force.
+    void set_pcr_hold(int64_t window_ns, int64_t retry_ns);
     State state() const;
     Stats stats();
     LeadStats lead(int pid) const;
@@ -387,7 +419,8 @@ class VirtualStc {
         bool has_before = false;
         int64_t before = 0;                         // median at the last epoch switch
     };
-    // Degraded: a PID past lead_clamp_ns on its own lower envelope, until the program recovers.
+    // Degraded: a PID past lead_clamp_ns on its own lower envelope, until the program recovers or,
+    // held, the PID has been back within lead_clamp_ns for recover_ns (B-270).
     struct Clamp {
         explicit Clamp(const ClockLockConfig& c) : lock(c) {}
         ClockLock lock;
@@ -396,12 +429,15 @@ class VirtualStc {
         int64_t sigma = 0, h = 0;  // its last PES, for the leap check
         int64_t lead_ns = 0;      // its lead under the reference mapping when clamped
         int64_t told_h = 0;       // the last lead_clamp event
+        bool back = false;        // held: within lead_clamp_ns under the reference line ...
+        int64_t back_h = 0;       // ... since this arrival (B-270)
     };
     static constexpr int PCR_KEY = -1;   // map_pcr's lead history: no PID is negative
     const ClockLock& lock_of(Src s) const { return s == Src::pcr ? pcr_ : ref_; }
     Mapping map_sigma(int pid, int64_t sigma, int64_t h, bool lead_row);
     bool stale(const ClockLock& lock, int64_t house, int64_t h) const;
     void clamp(int pid, int64_t sigma, int64_t h, Mapping& m);
+    bool clamp_over(int pid, int64_t sigma, int64_t h);
     int64_t house_in(const Epoch& e, int64_t sigma) const;
     void freeze_current();
     void open_epoch(Src src, int64_t sigma, int64_t h, bool continuous = false);
@@ -409,12 +445,32 @@ class VirtualStc {
     void check_failure(int64_t h);
     void enter_degraded(int64_t h);
     void try_recover(int64_t sigma, int64_t h);
+    bool ref_live() const;
+    bool hold_over();
+    void give_way();
+    void fresh_start();
+    int64_t hold_wait_ns() const;
     void emit(StcEvent::Kind k, const char* why, int64_t h, int64_t value, int pid = -1);
 
     ClockLock pcr_, ref_;
     PcrValidator val_;
     bool degraded_ = false;
     PcrValidator::Reason degraded_reason_ = PcrValidator::Reason::none;
+    // B-270: an episode the lead row's stream half failed in arms the window at its recovery; a
+    // stream-half failure inside the window, its reference PID live, holds the program degraded until
+    // it has been seen clean for its wait (a retry) or it gives way: its reference PID silent, the
+    // source restarted, or the window set to 0. A new PCR PID is a fresh start. A relapse after a
+    // retry doubles the wait.
+    int64_t hold_window_ns_, hold_retry_ns_;   // lead_relapse_ns, lead_retry_ns; set_pcr_hold
+    bool held_ = false;               // this episode is held (to a retry, or until it gives way)
+    bool lead_recovered_ = false;     // the window armed ...
+    int64_t lead_recovered_h_ = 0;    // ... at this recovery ...
+    bool recovered_held_ = false;     // ... of a held episode: the next hold doubles the wait
+    int hold_doublings_ = 0;          // the hold's wait: hold_retry_ns_ doubled this often
+    int64_t ref_seen_ = 0;            // val_.seen_ns() at the reference PID's last PES
+    // The restart test's floor, the reference PES furthest ahead of its arrival since the last restart:
+    // how far the last reference PES lies behind it (<= 0), carried PES to PES at the reference lock's rate.
+    int64_t behind_ = 0;
     bool have_pcr_ = false;
     int64_t pcr_unwrapped_ = 0;      // 27 MHz
     bool pcr_pending_ = false;       // relocked: the next PCR opens an epoch

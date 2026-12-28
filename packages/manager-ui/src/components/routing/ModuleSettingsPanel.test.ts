@@ -148,6 +148,24 @@ const SRT_INPUT_SCHEMA = {
             title: 'Smoothing Cooldown',
             description: COOLDOWN_HELP,
         },
+        pcrHoldWindowMin: {
+            type: 'number',
+            default: 10,
+            minimum: 0,
+            maximum: 120,
+            'x-unit': 'min',
+            'x-live': true,
+            title: 'PCR Hold Window',
+        },
+        pcrHoldRetryMin: {
+            type: 'number',
+            default: 30,
+            minimum: 0,
+            maximum: 1440,
+            'x-unit': 'min',
+            'x-live': true,
+            title: 'PCR Hold Retry',
+        },
     },
 };
 
@@ -592,14 +610,14 @@ describe('ModuleSettingsPanel — srt-input ingest timing settings', () => {
         ]);
     });
 
-    it('shows the unit beside Ingest Offset and Smoothing Cooldown, not beside a plain number field', () => {
+    it('shows the unit beside the ingest timing fields, not beside a plain number field', () => {
         seedSrtInput();
         const wrapper = mountPanel('srt-input-1');
 
         expect(settingBlock(wrapper, 'Ingest Offset').get('[data-test="unit"]').text()).toBe('ms');
-        expect(settingBlock(wrapper, 'Smoothing Cooldown').get('[data-test="unit"]').text()).toBe(
-            'min',
-        );
+        for (const title of ['Smoothing Cooldown', 'PCR Hold Window', 'PCR Hold Retry']) {
+            expect(settingBlock(wrapper, title).get('[data-test="unit"]').text()).toBe('min');
+        }
         // Output Delay declares x-unit ms as well and keeps the bare MrInput.
         const delay = settingBlock(wrapper, 'Output Delay');
         expect(delay.find('[data-test="unit"]').exists()).toBe(false);
@@ -717,6 +735,8 @@ function seedTrustInput(timingMode: string) {
             'ingestOffsetMs',
             'pidTrimsMs',
             'smoothingCooldownMin',
+            'pcrHoldWindowMin',
+            'pcrHoldRetryMin',
         ],
         settings: { timingMode, ingestOffsetMs: -40, pidTrimsMs: { '257': 120, '300': 15 } },
     });
@@ -759,6 +779,11 @@ describe('ModuleSettingsPanel — Ingest Offset and Per-PID Trim disabled with a
         expect(shown(tolerance)).toBe(true);
         expect((tolerance.get('input').element as HTMLInputElement).disabled).toBe(false);
         expect(reasonsIn(settingBlock(wrapper, 'Smoothing Cooldown'))).toEqual([]);
+        // So do the PCR hold's two (B-270).
+        for (const title of ['PCR Hold Window', 'PCR Hold Retry']) {
+            expect((boxIn(wrapper, title).element as HTMLInputElement).disabled).toBe(false);
+            expect(reasonsIn(settingBlock(wrapper, title))).toEqual([]);
+        }
     });
 
     it('an edit of either in Trust writes nothing', async () => {
@@ -818,6 +843,57 @@ describe('ModuleSettingsPanel — Ingest Offset and Per-PID Trim disabled with a
         expect((offsetBox(wrapper).element as HTMLInputElement).disabled).toBe(false);
         expect((trimBox(wrapper, '256').element as HTMLInputElement).disabled).toBe(false);
         expect(wrapper.findAll('[data-test="disabled-reason"]')).toHaveLength(0);
+    });
+});
+
+describe('ModuleSettingsPanel — the PCR hold as srt-input gets it injected (B-270)', () => {
+    beforeEach(() => {
+        setActivePinia(createPinia());
+        mockModuleSetting.mockReset();
+        mockModuleSettings.mockReset();
+    });
+
+    it('renders the window and the retry as live number boxes from their defaults, the help the injected text', () => {
+        seedTrustInput('restamp');
+        const wrapper = mountPanel('srt-input-1');
+
+        for (const [title, key, value, max] of [
+            ['PCR Hold Window', 'pcrHoldWindowMin', '10', '120'],
+            ['PCR Hold Retry', 'pcrHoldRetryMin', '30', '1440'],
+        ]) {
+            const block = settingBlock(wrapper, title);
+            const input = block.get('input[type="number"]').element as HTMLInputElement;
+            // Not saved yet: the schema default hydrates it.
+            expect(input.value).toBe(value);
+            expect(input.min).toBe('0');
+            expect(input.max).toBe(max);
+            const tips = block
+                .findAllComponents(MrHelpTip)
+                .map((t: { props(name: string): unknown }) => t.props('text'));
+            expect(tips).toEqual([
+                'Live update — changes apply instantly without restarting the module',
+                (SRT_TRUST_SCHEMA.properties as Record<string, { description: string }>)[key]
+                    .description,
+            ]);
+        }
+    });
+
+    it('refuses a value past its bound with the reason in min, and writes 0 (never) live', async () => {
+        seedTrustInput('restamp');
+        const wrapper = mountPanel('srt-input-1');
+
+        await boxIn(wrapper, 'PCR Hold Window').setValue('121');
+        expect(reasonIn(wrapper, 'PCR Hold Window')).toBe('Must be between 0 and 120 min');
+        await boxIn(wrapper, 'PCR Hold Retry').setValue('1441');
+        expect(reasonIn(wrapper, 'PCR Hold Retry')).toBe('Must be between 0 and 1440 min');
+        expect(mockModuleSetting).not.toHaveBeenCalled();
+
+        await boxIn(wrapper, 'PCR Hold Window').setValue('0');
+        await boxIn(wrapper, 'PCR Hold Retry').setValue('0');
+        expect(mockModuleSetting.mock.calls).toEqual([
+            ['eng-1', 'srt-input-1', 'pcrHoldWindowMin', 0],
+            ['eng-1', 'srt-input-1', 'pcrHoldRetryMin', 0],
+        ]);
     });
 });
 

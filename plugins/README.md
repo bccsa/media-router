@@ -2456,7 +2456,7 @@ Phase 1):
 
 | Module | Restamp | ASRC | Settings injected |
 |---|---|---|---|
-| srt-input, rist-input, mpegts-ip-input | `clock-mode=stc`, directly after the transport element (`srtsrc`, `mrristsrc`, `udpsrc`, or `rtpjitterbuffer ! rtpmp2tdepay` for RTP) and before the module's queue | — | Ingest Offset, Per-PID Trim, Smoothing Cooldown |
+| srt-input, rist-input, mpegts-ip-input | `clock-mode=stc`, directly after the transport element (`srtsrc`, `mrristsrc`, `udpsrc`, or `rtpjitterbuffer ! rtpmp2tdepay` for RTP) and before the module's queue | — | Ingest Offset, Per-PID Trim, Smoothing Cooldown, PCR Hold Window, PCR Hold Retry |
 | audio-input-302m, aes67-input | `clock-mode=fixed`, after the 302M encode branch's `mpegtsmux` | `mrasrc` in place of `audioresample` in that branch | Ingest Offset |
 | audio-encoder | `clock-mode=fixed`, after its `mpegtsmux` | `mrasrc out-rate=<sampleRate>` after the `pipewiresrc` capture | Ingest Offset |
 | video-encoder | `clock-mode=fixed add-base-time=true`, after its `mpegtsmux` (the `liveCaptureClock` base time added back) | — | Ingest Offset |
@@ -2473,14 +2473,22 @@ exported from `@media-router/engine`; srt-input is the reference):
    per PID, live, the `pidTrim` widget fed from the `pids` field options) and
    with `pcrLock` `smoothingCooldownMin` (Smoothing Cooldown, 0–60 min,
    default 5, live: how long a clock line a burst raised holds before it may
-   come down, plan chapter 15.4 B-95; 0 off) through
+   come down, plan chapter 15.4 B-95; 0 off), `pcrHoldWindowMin` (PCR Hold
+   Window, 0–120 min, default 10, live: the lead row failing again on its
+   stream half, the PTS against the PCR, this soon after recovering holds
+   the input degraded on its reference PID's timing, plan chapter 15.4
+   B-270; 0 never holds) and `pcrHoldRetryMin` (PCR Hold Retry, 0–1,440 min,
+   default 30, live: how long a held input runs clean, an outage not
+   counting, before it retries its PCR, doubled at each relapse after a
+   retry up to 24 h; 0 never retries) through
    `withIngestTimingSettings` (shared-types). Do not declare them in your
    `configSchema`.
 2. **Pipeline.** `buildRestamp({ mode, addBaseTime, offsetMs, pidTrimsMs,
-   smoothingCooldownMin })` returns `mrtsrestamp name=restamp clock-mode=…
-   [smoothing-cooldown-ns=…] offset-ns=… [pid-trims="…"]` (the cooldown in
-   `stc` mode only, clamped to 0–60 min, the default 5 min for anything but
-   a number).
+   smoothingCooldownMin, pcrHoldWindowMin, pcrHoldRetryMin })` returns
+   `mrtsrestamp name=restamp clock-mode=… [smoothing-cooldown-ns=…
+   pcr-hold-window-ns=… pcr-hold-retry-ns=…] offset-ns=… [pid-trims="…"]`
+   (the cooldown and the PCR hold in `stc` mode only, each clamped to its
+   setting's range, its default for anything but a number).
    A network ingest places it right after the transport element, before any
    queue, because it reads arrival itself (the clock at chain entry, after
    the transport's recovery buffer; `srtsrc`'s own buffer PTS is the
@@ -2509,21 +2517,27 @@ exported from `@media-router/engine`; srt-input is the reference):
    min / median / max, trim, shift O + trim, PES dropped in 10 min); for a
    capture, a Clock section with the ASRC ratio, phase error and re-locks
    where there is an ASRC, and the ingest offset. Its warnings: degraded
-   clock, a lead clamp (a PID past 4 s ahead under the degraded mapping,
-   held while the element keeps posting `lead-clamp`), more than 3 re-locks
-   in 10 min, a source rate past 100 ppm or an ASRC ratio past 200 ppm for a
-   minute, a PCR that comes irregularly (a steady sparse one locks, its State
-   row saying "PCR every 2.0 s"), transport errors.
+   clock (held after a lead relapse, B-270: "…lead out of range again after
+   recovering, held until 30 min clean — …", "held until a restart" with PCR
+   Hold Retry 0), a lead clamp (a PID past 4 s ahead under the degraded
+   mapping, held while the element keeps posting `lead-clamp`), more than 3
+   re-locks in 10 min, a source rate past 100 ppm or an ASRC ratio past 200
+   ppm for a minute, a PCR that comes irregularly (a steady sparse one locks,
+   its State row saying "PCR every 2.0 s"), transport errors.
 5. **Live edits.** List `ingestOffsetMs` (and `pidTrimsMs`,
-   `smoothingCooldownMin`) in `liveUpdatableParams` and call
+   `smoothingCooldownMin`, `pcrHoldWindowMin`, `pcrHoldRetryMin`) in
+   `liveUpdatableParams` and call
    `applyIngestTimingLiveUpdate({ setElementProperty: (e, p, v) =>
    this.setElementProperty(e, p, v) }, changes)` from `onLiveConfigUpdate`;
-   it sets `offset-ns`, `pid-trims` or `smoothing-cooldown-ns` on the element
-   named `restamp`, clamped, with no restart. Each PID takes the new shift
-   at its next PES: a positive change leaves a gap (a marker), a negative
-   change drops the overlap (§5.5); each clock takes the cooldown at its next
-   1 s close. The settings form writes all three on Enter, blur or a spinner
-   step only, never per keystroke.
+   it sets `offset-ns`, `pid-trims`, `smoothing-cooldown-ns`,
+   `pcr-hold-window-ns` or `pcr-hold-retry-ns` on the element named
+   `restamp`, clamped, with no restart. Each PID takes the new shift at its
+   next PES: a positive change leaves a gap (a marker), a negative change
+   drops the overlap (§5.5); each clock takes the cooldown at its next 1 s
+   close; each program takes the PCR hold at the next buffer, the window
+   from its next degraded entry and the retry at once, a hold in force
+   included (a window of 0 ends one). The settings form writes each of them
+   on Enter, blur or a spinner step only, never per keystroke.
 
 What the consumers see: a network ingest's content lands where its source
 scheduled it (arrival plus the source's PTS − PCR lead, "source-natural"),
@@ -2587,7 +2601,10 @@ program per interval (`program`, `state` acquiring / locked / degraded /
 lost, `reason`, `ppb`, `offset-drift-ns`, `residual-min/p50/p99/max-ns`,
 `residual-count`, `pcr-interval-max-ns`, `cadence-warning`, `rate-warning`,
 `pcr-cadence-ns` (the PCR's own cadence, 0 while unknown), `pcr-gap-max-ns`
-(the longest late PCR interval of the last minute), `relocks`, `epoch`, `gaps`,
+(the longest late PCR interval of the last minute), `held` (degraded and
+held there after a lead relapse, B-270) and `hold-retry-ns` (while held, the
+clean time it waits before it retries the PCR, doubled at each relapse after
+a retry; 0 otherwise or with the retry off), `relocks`, `epoch`, `gaps`,
 `gap-ns-total`, `dropped-pes`, `dropped-ns-total`, and the element-wide
 `cc-lost` and `desync-bytes`);
 `mrtsrestamp-pid` per PID per interval (`program`, `pid`, `stream-type`,

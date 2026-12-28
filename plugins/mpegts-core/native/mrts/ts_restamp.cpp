@@ -137,6 +137,12 @@ void RestampCore::set_step_fall_hold(int64_t ns) {
     for (auto& g : progs_) g->stc.set_step_fall_hold(ns);
 }
 
+void RestampCore::set_pcr_hold(int64_t window_ns, int64_t retry_ns) {
+    cfg_.pcr.lead_relapse_ns = window_ns;
+    cfg_.pcr.lead_retry_ns = retry_ns;
+    for (auto& g : progs_) g->stc.set_pcr_hold(window_ns, retry_ns);
+}
+
 void RestampCore::set_timing_mode(TimingMode m, int64_t now_ns) {
     cfg_.timing_mode = m;
     for (auto& g : progs_) {

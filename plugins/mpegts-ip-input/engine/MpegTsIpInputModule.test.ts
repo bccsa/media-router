@@ -383,6 +383,25 @@ const COOLDOWN_SCHEMA = {
     'x-live': true,
     title: 'Smoothing Cooldown',
 };
+/** The PCR hold as the loader injects it (B-270): minutes, a 10 min window, a 30 min retry, live. */
+const HOLD_WINDOW_SCHEMA = {
+    type: 'number',
+    default: 10,
+    minimum: 0,
+    maximum: 120,
+    'x-unit': 'min',
+    'x-live': true,
+    title: 'PCR Hold Window',
+};
+const HOLD_RETRY_SCHEMA = {
+    type: 'number',
+    default: 30,
+    minimum: 0,
+    maximum: 1440,
+    'x-unit': 'min',
+    'x-live': true,
+    title: 'PCR Hold Retry',
+};
 const BUS = ['queue', 'capssetter', 'capsfilter', 'mrlateness', 'tee'];
 const TAP = ' busout_41000. ! queue leaky=downstream max-size-buffers=64 ! appsink name=tsprobe';
 
@@ -431,7 +450,8 @@ describe('MpegTsIpInputModule on the restamp (WI-P1-10)', () => {
         ]);
         expect(noTrust(rtp.pipeline)).toContain(
             'rtpmp2tdepay ! mrtsrestamp name=restamp clock-mode=stc ' +
-                'smoothing-cooldown-ns=300000000000 offset-ns=0 ! queue leaky=0',
+                'smoothing-cooldown-ns=300000000000 pcr-hold-window-ns=600000000000 ' +
+                'pcr-hold-retry-ns=1800000000000 offset-ns=0 ! queue leaky=0',
         );
         for (const desc of [raw, rtp]) {
             expect(desc.busReports).toEqual([
@@ -444,20 +464,23 @@ describe('MpegTsIpInputModule on the restamp (WI-P1-10)', () => {
         }
     });
 
-    it('starts the restamp on the configured offset, trims and smoothing cooldown', () => {
+    it('starts the restamp on the configured offset, trims, smoothing cooldown and PCR hold', () => {
         const { module } = makeModule();
         const desc = module.buildPipeline({
             ingestOffsetMs: 12.4,
             pidTrimsMs: { 256: 7, x: 9 },
             smoothingCooldownMin: 0,
+            pcrHoldWindowMin: 0,
+            pcrHoldRetryMin: 45,
         });
         expect(noTrust(desc.pipeline)).toContain(
-            'mrtsrestamp name=restamp clock-mode=stc smoothing-cooldown-ns=0 offset-ns=12400000 ' +
+            'mrtsrestamp name=restamp clock-mode=stc smoothing-cooldown-ns=0 ' +
+                'pcr-hold-window-ns=0 pcr-hold-retry-ns=2700000000000 offset-ns=12400000 ' +
                 'pid-trims="256=7000000" ! ',
         );
     });
 
-    it('a live edit of O, a trim or the cooldown sets the restamp property, with no restart', async () => {
+    it('a live edit of O, a trim, the cooldown or the PCR hold sets the restamp property, with no restart', async () => {
         const { module } = makeModule();
         const setElementProperty = vi.fn(async () => {});
         module.setElementProperty = setElementProperty;
@@ -465,18 +488,23 @@ describe('MpegTsIpInputModule on the restamp (WI-P1-10)', () => {
         await instance.applyConfigUpdate({ pidTrimsMs: {} });
         await instance.applyConfigUpdate({ ingestOffsetMs: 40 });
         await instance.applyConfigUpdate({ smoothingCooldownMin: 60 });
+        await instance.applyConfigUpdate({ pcrHoldRetryMin: 90 });
+        await instance.applyConfigUpdate({ pcrHoldWindowMin: 15 });
         expect(setElementProperty.mock.calls).toEqual([
             ['restamp', 'pid-trims', ''],
             ['restamp', 'offset-ns', 40_000_000],
             ['restamp', 'smoothing-cooldown-ns', 3_600_000_000_000],
+            ['restamp', 'pcr-hold-retry-ns', 5_400_000_000_000],
+            ['restamp', 'pcr-hold-window-ns', 900_000_000_000],
         ]);
         expect(instance.getState().pendingRestart).toBe(false);
         expect(noTrust(module.buildPipeline(module.config).pipeline)).toContain(
-            'smoothing-cooldown-ns=3600000000000 offset-ns=40000000 ! ',
+            'smoothing-cooldown-ns=3600000000000 pcr-hold-window-ns=900000000000 ' +
+                'pcr-hold-retry-ns=5400000000000 offset-ns=40000000 ! ',
         );
     });
 
-    it('declares ingest timing: the loader adds O, the trims and the cooldown, each live here', async () => {
+    it('declares ingest timing: the loader adds O, the trims, the cooldown and the PCR hold, each live here', async () => {
         const dir = mkdtempSync(join(tmpdir(), 'mpegts-ip-input-manifest-'));
         try {
             mkdirSync(join(dir, 'mpegts-ip-input'));
@@ -493,9 +521,17 @@ describe('MpegTsIpInputModule on the restamp (WI-P1-10)', () => {
                 'x-optionsFrom': 'pids',
             });
             expect(props.smoothingCooldownMin).toMatchObject(COOLDOWN_SCHEMA);
+            expect(props.pcrHoldWindowMin).toMatchObject(HOLD_WINDOW_SCHEMA);
+            expect(props.pcrHoldRetryMin).toMatchObject(HOLD_RETRY_SCHEMA);
             const live = Object.keys(props).filter((k) => props[k]['x-live'] === true);
             expect(live).toEqual(
-                expect.arrayContaining(['ingestOffsetMs', 'pidTrimsMs', 'smoothingCooldownMin']),
+                expect.arrayContaining([
+                    'ingestOffsetMs',
+                    'pidTrimsMs',
+                    'smoothingCooldownMin',
+                    'pcrHoldWindowMin',
+                    'pcrHoldRetryMin',
+                ]),
             );
             expect(new MpegTsIpInputModule().getLiveUpdatableParams()).toEqual(
                 expect.arrayContaining(live),

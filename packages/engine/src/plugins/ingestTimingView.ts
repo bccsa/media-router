@@ -123,6 +123,13 @@ function ago(ms: number): string {
     if (min < 1) return 'just now';
     return min < 60 ? `${min} min ago` : `${Math.floor(min / 60)} h ago`;
 }
+/** A PCR hold's wait (B-270), to the minute: minutes below 2 h, hours and minutes from there. */
+function waitText(ms: number): string {
+    const min = Math.max(1, Math.round(ms / 60_000));
+    if (min < 120) return `${min} min`;
+    const h = Math.floor(min / 60);
+    return min % 60 ? `${h} h ${min % 60} min` : `${h} h`;
+}
 const ppmOff = (ppb: number): number => Math.round(Math.abs(ppb) / 1000);
 const held = (since: number | undefined, now: number): boolean =>
     since !== undefined && now - since >= OFF_HOLD_MS;
@@ -164,7 +171,8 @@ function networkView(v: View, c: IngestClock, now: number, staleMs: number): voi
         const fresh = now - (p.at ?? 0) <= staleMs && !p.down;
         const state: ClockState = fresh ? p.state : 'lost';
         if (!worst || CLOCK_STATES[state].rank > CLOCK_STATES[worst].rank) worst = state;
-        const why = p.reason ? ` (${reasonText(p.reason)})` : '';
+        const kept = p.held ? ', held' : '';
+        const why = p.reason ? ` (${reasonText(p.reason)}${kept})` : '';
         // A steady PCR sparser than the spec locks (B-86): the State row says how sparse.
         const sparse =
             (state === 'locked' || state === 'acquiring') &&
@@ -198,7 +206,13 @@ function networkView(v: View, c: IngestClock, now: number, staleMs: number): voi
         const from = p.refPid === undefined ? "the reference PID's" : `PID ${pidHex(p.refPid)}`;
         if (state === 'degraded') {
             const cause = p.reason ? reasonText(p.reason) : 'PCR unusable';
-            v.warnings.push(`Degraded clock: ${cause} — timing from ${from} PTS against arrival`);
+            // B-270: a relapse soon after recovering holds it until its PCR has run clean for the
+            // hold's wait; with the retry off, or from an element without one, until a restart.
+            const wait = p.holdRetryMs ? `${waitText(p.holdRetryMs)} clean` : 'a restart';
+            const until = p.held ? ` again after recovering, held until ${wait}` : '';
+            v.warnings.push(
+                `Degraded clock: ${cause}${until} — timing from ${from} PTS against arrival`,
+            );
         }
         // Degraded, the rate and the re-locks are the reference lock's, not the PCR's (B-90).
         const subject = state === 'degraded' ? `Timing from ${from} PTS` : 'Source clock';
