@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <initializer_list>
 #include <map>
 #include <vector>
@@ -1637,6 +1638,53 @@ void test_validator() {
         CHECK("recovery clock: a stream lead out of range 4 s leaves it running; past the 5 s hold it restarts",
               a.first == 30 * S && !a.second && b.second && b.first == 30 * S - 17480 * MS);
     }
+    {
+        // B-270: lead_stream() names the half of the lead row that failed, sticky with the reason: only the
+        // stream half (a PTS behind its PCR) holds a program; the arrival half (lead_max_ns) does not.
+        // PID 0x100 fails one half from 0 s (at 5 s), PID 0x101 the other from 6 s (at 11 s).
+        auto lead_run = [&](bool stream_first) {
+            PcrValidator v(def);
+            for (int64_t t = 0; t <= 15 * S; t += 20 * MS) {
+                v.feed_activity(t);
+                if (t % (100 * MS) == 0) v.feed_pcr(ns_to_pcr27(t), false, t);
+                const bool a = !stream_first, b = t >= 6 * S;   // 0x100: the arrival half; 0x101 from 6 s: the other
+                v.feed_lead(0x100, a ? 4500 * MS : 100 * MS, a ? 100 * MS : -300 * MS);
+                v.feed_lead(0x101, b && !a ? 4500 * MS : 100 * MS, b && a ? -300 * MS : 100 * MS);
+            }
+            return v;
+        };
+        PcrValidator st = lead_run(true);
+        PcrValidator ar = lead_run(false);
+        const bool st_failed = st.reason() == R::lead && st.lead_stream() && st.stream_failed();
+        st.clear_failure();
+        CHECK("validator lead row: lead_stream() names the half that failed first, sticky with the reason: the stream "
+              "half (a PTS 300 ms behind its PCR) true, the arrival half (4.5 s ahead of arrival) false, the other "
+              "half failing after it changes neither; clear_failure() clears it (B-270)",
+              st_failed && ar.reason() == R::lead && !ar.lead_stream() && !st.failed() && !st.lead_stream());
+        // stream_failed(): the stream half failed at all since the last recovery, after the arrival half too.
+        const bool ar_stream = ar.stream_failed();
+        ar.forget_stream_failure();
+        CHECK("validator lead row: stream_failed() is set by the stream half failing after the arrival half failed "
+              "first; clear_failure() and forget_stream_failure() clear it (review 2)",
+              ar_stream && !ar.stream_failed() && ar.reason() == R::lead && !st.stream_failed());
+    }
+    {
+        // The program seen (B-270 review 2): packets every 20 ms 0-10 s and 20-30 s, nothing between (an
+        // outage); the stream half failing 0-6 s (5 s on: bad until its 1 s median is back, ~6.5 s).
+        PcrValidator v(def);
+        int64_t seen10 = -1, clean10 = -1;
+        for (int64_t t = 0; t <= 30 * S; t += 20 * MS) {
+            if (t > 10 * S && t < 20 * S) continue;
+            v.feed_activity(t);
+            if (t % (100 * MS) == 0) v.feed_pcr(ns_to_pcr27(t), false, t);
+            v.feed_lead(0x100, PcrValidator::NO_LEAD, t < 6 * S ? -300 * MS : 100 * MS);
+            if (t == 10 * S) seen10 = v.seen_ns(), clean10 = v.seen_clean_ns();
+        }
+        CHECK("validator seen: the program seen counts the gaps between packets, an outage none: 10 s at 10 s, "
+              "20 s at 30 s (not 30 s); clean since the last bad: ~3.5 s at 10 s, ~13.5 s at 30 s",
+              seen10 == 10 * S && v.seen_ns() == 20 * S && within(clean10, 3400 * MS, 3600 * MS) &&
+                  within(v.seen_clean_ns(), 13400 * MS, 13600 * MS) && v.stream_failed());
+    }
 }
 
 // B-101: a freeze pair (>= 30 ms of arrival) is frozen when the PCR did not advance over it. Packets every
@@ -1860,10 +1908,10 @@ std::vector<Pkt> program(int64_t secs, int64_t eps_ppb, uint64_t seed, F shape, 
 
 auto plain = [](int, int64_t) { return Shape(); };
 
-// Feeds a program as the restamp would: the reference PID (audio) into
+// Feeds a program as the restamp would: the reference PID (audio; `is_ref` picks another) into
 // feed_ref_pes, every PES through map(). Folds mappings and events into `f`.
-template <class F>
-void drive(VirtualStc& v, const std::vector<Pkt>& pk, Fnv& f, F on_pes) {
+template <class F, class R>
+void drive(VirtualStc& v, const std::vector<Pkt>& pk, Fnv& f, F on_pes, R is_ref) {
     int64_t next_stats = 0;
     for (const Pkt& p : pk) {
         if (p.pid == TICK) {
@@ -1873,7 +1921,7 @@ void drive(VirtualStc& v, const std::vector<Pkt>& pk, Fnv& f, F on_pes) {
         if (p.pid == PCR_PID) {
             v.feed_pcr(p.v, p.di, p.h);
         } else {
-            if (p.pid == PID_A) v.feed_ref_pes(p.pid, p.v, p.h);
+            if (is_ref(p)) v.feed_ref_pes(p.pid, p.v, p.h);
             const VirtualStc::Mapping m = v.map(p.pid, p.v, p.h);
             f.add(m.house_ns);
             f.add(m.epoch);
@@ -1888,6 +1936,11 @@ void drive(VirtualStc& v, const std::vector<Pkt>& pk, Fnv& f, F on_pes) {
             next_stats = p.h + 2 * S;
         }
     }
+}
+
+template <class F>
+void drive(VirtualStc& v, const std::vector<Pkt>& pk, Fnv& f, F on_pes) {
+    drive(v, pk, f, on_pes, [](const Pkt& p) { return p.pid == PID_A; });
 }
 
 std::vector<StcEvent> fold_events(VirtualStc& v, Fnv& f) {
@@ -2553,39 +2606,157 @@ void test_vstc_recovery() {
               r.end == VirtualStc::State::locked);
 }
 
-// B-270: the lead row failing again within lead_relapse_ns of its recovery holds the program degraded
-// (vMix over SRT: a PCR from a constant-rate mux model, sent unpaced, leads its own PTS by up to 0.5 s
-// in bursts, and each switch moved the timeline by that lead). A later relapse recovers as before, and
-// a new PCR PID (the external relock) clears the hold.
+// B-270: the lead row's stream half failing again within lead_relapse_ns of the recovery of an episode
+// it failed in holds the program degraded (vMix over SRT: a PCR from a constant-rate mux model, sent
+// unpaced, leads its own PTS by up to 0.75 s in bursts, and each switch moved the timeline by that
+// lead), until it has been seen clean for the hold's wait (lead_retry_ns, doubled at each relapse after
+// a retry) or it gives way: its reference PID silent, or the source restarted. A new PCR PID is a fresh
+// start.
+
+// Each spell of stats().held as the PES saw it: rel() of its first sample and of the first one not
+// held (-1: held at the end), and each hold_retry_ns it read, in order (set_pcr_hold changes it live).
+struct Spell {
+    int64_t from = -1, to = -1;
+    std::vector<int64_t> retry;
+};
+
 struct RelapseRun {
     std::vector<StcEvent> ev;
     VirtualStc::Stats end;
     bool held_before_relock = false;
+    std::vector<Spell> holds;
     int64_t at(StcEvent::Kind k, int nth) const {   // rel() of the nth such event, -1: none
         for (const StcEvent& e : ev)
             if (e.kind == k && nth-- == 0) return rel(e.house_ns);
         return -1;
     }
+    int count(StcEvent::Kind k, const char* why = nullptr) const {
+        int n = 0;
+        for (const StcEvent& e : ev) n += e.kind == k && (!why || !std::strcmp(e.reason, why));
+        return n;
+    }
+    bool every(StcEvent::Kind k, const char* why) const {   // each such event names `why`
+        for (const StcEvent& e : ev)
+            if (e.kind == k && std::strcmp(e.reason, why)) return false;
+        return true;
+    }
+    // The nth hold: from within [lo, hi] (rel), its waits exactly `waits`, ended within [end_lo, end_hi]
+    // (end_lo -1: held at the end).
+    bool hold(size_t nth, int64_t lo, int64_t hi, std::initializer_list<int64_t> waits, int64_t end_lo = -1,
+              int64_t end_hi = -1) const {
+        if (nth >= holds.size()) return false;
+        const Spell& h = holds[nth];
+        const bool ended = end_lo < 0 ? h.to < 0 : h.to >= end_lo && h.to <= end_hi;
+        return h.from >= lo && h.from <= hi && ended && h.retry == std::vector<int64_t>(waits);
+    }
 };
+
+auto is_audio = [](const Pkt& p) { return p.pid == PID_A; };
+
+// `hook(v, p)` runs after each PES is mapped (a PCR PID change, a live set_pcr_hold); the hold read
+// after it, so a change shows at once.
+template <class H, class R>
+RelapseRun relapse_drive(const char* label, const std::vector<Pkt>& pk, const PcrValidatorConfig& pcr, H hook,
+                         R is_ref) {
+    VirtualStc v(ClockLockConfig(), pcr);
+    Fnv f;
+    RelapseRun r;
+    drive(v, pk, f, [&](const Pkt& p, const VirtualStc::Mapping&) {
+        hook(v, p);
+        const VirtualStc::Stats s = v.stats();
+        const bool open = !r.holds.empty() && r.holds.back().to < 0;
+        if (s.held && !open) r.holds.push_back(Spell{rel(p.h), -1, {}});
+        if (s.held && (r.holds.back().retry.empty() || r.holds.back().retry.back() != s.hold_retry_ns))
+            r.holds.back().retry.push_back(s.hold_retry_ns);
+        if (!s.held && open) r.holds.back().to = rel(p.h);
+    }, is_ref);
+    r.ev = fold_events(v, f);
+    r.end = v.stats();
+    print_events(label, r.ev);
+    std::printf("  %s: end %s, held %s", label, state_name(r.end.state), r.end.held ? "yes" : "no");
+    for (const Spell& h : r.holds) {
+        std::printf("; held %.3f-", h.from / 1e9);
+        if (h.to < 0) std::printf("end, waits");
+        else std::printf("%.3f s, waits", h.to / 1e9);
+        for (const int64_t w : h.retry) std::printf(" %.0f s", w / 1e9);
+    }
+    std::printf("\n");
+    g_all.add((int64_t)f.h);
+    return r;
+}
 
 template <class F>
 RelapseRun relapse_run(const char* label, F shape, int64_t secs, uint64_t seed, const PcrValidatorConfig& pcr,
                        int64_t relock_at = -1) {
-    VirtualStc v(ClockLockConfig(), pcr);
-    Fnv f;
-    RelapseRun r;
-    drive(v, program(secs, 50000, seed, shape), f, [&](const Pkt& p, const VirtualStc::Mapping&) {
+    bool held = false;
+    RelapseRun r = relapse_drive(label, program(secs, 50000, seed, shape), pcr, [&](VirtualStc& v, const Pkt& p) {
         if (relock_at < 0 || p.t < relock_at) return;
-        r.held_before_relock = v.stats().held;
+        held = v.stats().held;
         v.relock();   // the PMT's PCR PID changed
         relock_at = -1;
-    });
-    r.ev = fold_events(v, f);
-    r.end = v.stats();
-    print_events(label, r.ev);
-    std::printf("  %s: end %s, held %s\n", label, state_name(r.end.state), r.end.held ? "yes" : "no");
-    g_all.add((int64_t)f.h);
+    }, is_audio);
+    r.held_before_relock = held;
     return r;
+}
+
+// Calls at send times, each once, at the first PES sent at or after it (a PCR PID change, set_pcr_hold).
+struct Calls {
+    std::vector<std::pair<int64_t, std::function<void(VirtualStc&)>>> at;
+    size_t next = 0;
+    void operator()(VirtualStc& v, const Pkt& p) {
+        while (next < at.size() && p.t >= at[next].first) at[next++].second(v);
+    }
+};
+
+using Spans = std::vector<std::pair<int64_t, int64_t>>;   // [from, to) in s
+
+// A B-270 source by send time: every PES 100 ms ahead of its PCR (lead100) and, in each span of
+// `behind`, 300 ms behind it: the stream half fails 5.5 s into the span (5 s at 0) and has been clean
+// 30 s about 30.5 s after it. The rest each bend it for one rule.
+struct Src {
+    Spans behind;
+    Spans ahead;                         // video 1.5 s further ahead: the arrival half (lead_max_ns 1 s)
+    Spans frozen;                        // the PCR stuck at its value at the span's start (freeze)
+    int64_t ref_quiet = -1;              // the reference PID (audio) sends nothing from here (s)
+    Spans quiet;                         // ... nor in these
+    Spans dropped;                       // nothing sent (an outage), the source running on
+    int64_t jump_at = -1, jump_ns = 0;   // every PID's timeline moved by jump_ns from here (s)
+    int64_t stall_at = -1;               // what is sent 1.1 s from here (s) leaves in its last 100 ms
+    // A 3 s path stall from here (s) behind a tail-drop queue: what was sent in its first 1 s leaves
+    // when it ends, the rest is lost.
+    int64_t tail_at = -1;
+    static bool in(const Spans& v, int64_t t) {
+        for (const auto& x : v)
+            if (t >= x.first * S && t < x.second * S) return true;
+        return false;
+    }
+    Shape operator()(int pid, int64_t t) const {
+        Shape s = lead100(pid);
+        if (pid != PCR_PID && in(behind, t)) s.pts_ns -= 400 * MS;
+        if (pid == PID_V && in(ahead, t)) s.pts_ns += 1500 * MS;
+        for (const auto& x : frozen)
+            if (pid == PCR_PID && t >= x.first * S && t < x.second * S) s.pcr_ns = x.first * S - t;
+        s.drop = (pid == PID_A && ((ref_quiet >= 0 && t >= ref_quiet * S) || in(quiet, t))) || in(dropped, t);
+        if (jump_at >= 0 && t >= jump_at * S) (pid == PCR_PID ? s.pcr_ns : s.pts_ns) += jump_ns;
+        if (stall_at >= 0) {   // stamped when sent: the timeline continuous, its arrival late
+            const Shape q = queued_at(pid, t, stall_at * S, 1 * S, 100 * MS);
+            s.mux_ns = q.mux_ns;
+            s.pcr_ns += q.pcr_ns;
+        }
+        if (tail_at >= 0 && t >= tail_at * S && t < (tail_at + 3) * S) {
+            if (t >= (tail_at + 1) * S) s.drop = true;
+            s.mux_ns = (tail_at + 3) * S - t;
+            if (pid == PCR_PID) s.pcr_ns -= s.mux_ns;   // stamped when sent
+        }
+        return s;
+    }
+};
+
+// A tick every 500 ms of send time in [from, to) (s), as the element ticks the core through an outage.
+std::vector<Pkt> with_ticks(std::vector<Pkt> pk, int64_t from, int64_t to) {
+    for (int64_t t = from * S; t < to * S; t += 500 * MS) pk.push_back(Pkt{H0 + 20 * MS + t, TICK, 0, false, t});
+    std::stable_sort(pk.begin(), pk.end(), [](const Pkt& a, const Pkt& b) { return a.h < b.h; });
+    return pk;
 }
 
 void test_vstc_relapse() {
@@ -2597,7 +2768,6 @@ void test_vstc_relapse() {
         if (behind && pid != PCR_PID) s.pts_ns -= 400 * MS;
         return s;
     };
-    auto within = [](int64_t v, int64_t lo, int64_t hi) { return v >= lo && v <= hi; };
     const PcrValidatorConfig dflt;
     const RelapseRun a = relapse_run("PTS behind its PCR 0-40, 100-120 and 300-320 s", episodes, 400, 81, dflt);
     CHECK("vstc relapse: degraded (lead), recovered 30 s after the first episode, degraded again 35 s later ...",
@@ -2617,13 +2787,1039 @@ void test_vstc_relapse() {
               within(b.at(K::recovered, 2), 350 * S, 351 * S) && b.end.state == VirtualStc::State::locked &&
               !b.end.held);
 
-    const RelapseRun c = relapse_run("... the PCR PID changed at 200 s", episodes, 400, 81, dflt, 200 * S);
-    CHECK("vstc relapse: a new PCR PID clears the hold: recovered once the new PCR locks, held again at the "
-          "next relapse",
+    // R5: a new PCR PID is judged afresh. Held from 105 s, the PID changes at 200 s: the hold ends and the
+    // episode recovers once the new PCR locks, arming nothing; so the lead failure at 305 s is a first
+    // failure (the PR held it: one strike carried over), and only the one at 405 s, within the window of
+    // that recovery, holds.
+    Src four;
+    four.behind = {{0, 40}, {100, 120}, {300, 320}, {400, 420}};
+    const RelapseRun c = relapse_run("... and 400-420 s, the PCR PID changed at 200 s", four, 450, 81, dflt, 200 * S);
+    CHECK("vstc relapse: a new PCR PID is a fresh start (R5): held when it changes, recovered once the new PCR "
+          "locks; the next lead failure recovers 30 s after it (no strike carried over), and only a relapse within "
+          "the window of that recovery holds, waiting lead_retry_ns",
           c.held_before_relock &&
-              kinds_are(c.ev, {K::degraded, K::recovered, K::degraded, K::recovered, K::degraded}) &&
+              kinds_are(c.ev, {K::degraded, K::recovered, K::degraded, K::recovered, K::degraded, K::recovered,
+                               K::degraded}) &&
               within(c.at(K::recovered, 1), 200 * S, 210 * S) && within(c.at(K::degraded, 2), 305 * S, 305600 * MS) &&
+              within(c.at(K::recovered, 2), 350 * S, 351 * S) && within(c.at(K::degraded, 3), 405 * S, 405600 * MS) &&
+              c.holds.size() == 2 && c.hold(1, 405 * S, 405600 * MS, {dflt.lead_retry_ns}) &&
               c.end.state == VirtualStc::State::degraded && c.end.held);
+    // A PCR PID change inside a lead episode: what the stream half did before it is forgotten; failing on
+    // after it, it is the new PID's first failure.
+    Src two;
+    two.behind = {{0, 40}, {100, 120}};
+    const RelapseRun e = relapse_run("PTS behind its PCR 0-40 and 100-120 s, the PCR PID changed at 50 s", two, 200,
+                                     81, dflt, 50 * S);
+    CHECK("vstc relapse: a PCR PID change inside a lead episode, after its fault, stops its recovery arming the window "
+          "(R5): the lead failure 35 s after it recovers 30 s on, never held",
+          !e.held_before_relock && kinds_are(e.ev, {K::degraded, K::recovered, K::degraded, K::recovered}) &&
+              within(e.at(K::recovered, 0), 70 * S, 71 * S) && within(e.at(K::degraded, 1), 105 * S, 105600 * MS) &&
+              within(e.at(K::recovered, 1), 150 * S, 151 * S) && e.holds.empty() &&
+              e.end.state == VirtualStc::State::locked);
+    const RelapseRun d = relapse_run("... the PCR PID changed at 20 s, the fault on to 40 s", two, 200, 81, dflt,
+                                     20 * S);
+    CHECK("vstc relapse: ... changed while the stream half still fails, that is the new PID's first failure: its "
+          "recovery arms the window, the relapse 35 s on holds, waiting lead_retry_ns",
+          !d.held_before_relock && kinds_are(d.ev, {K::degraded, K::recovered, K::degraded}) &&
+              within(d.at(K::recovered, 0), 70 * S, 71 * S) && d.holds.size() == 1 &&
+              d.hold(0, 105 * S, 105600 * MS, {dflt.lead_retry_ns}) && d.end.held);
+}
+
+// R3: a hold retries the PCR once clean for its wait, lead_retry_ns, twice the previous hold's after a
+// held episode's recovery; a lead failure outside the window starts over.
+void test_vstc_hold_retry() {
+    using K = StcEvent::Kind;
+    const PcrValidatorConfig dflt;
+    PcrValidatorConfig r60;
+    r60.lead_retry_ns = 60 * S;
+    Src rep;
+    rep.behind = {{0, 40}, {100, 120}, {250, 260}, {450, 460}};
+    const RelapseRun a = relapse_run("PTS behind 0-40, 100-120, 250-260 and 450-460 s, lead_retry_ns 60 s", rep, 750,
+                                     81, r60);
+    CHECK("vstc hold retry: a relapse holds, its wait lead_retry_ns (60 s); clean that long it retries the PCR: "
+          "recovered (lead) 60 s after the episode, not 30 s",
+          a.count(K::degraded, "lead") == 4 && a.count(K::recovered) == 4 && a.every(K::recovered, "lead") &&
+              a.hold(0, 105 * S, 105600 * MS, {60 * S}, 180 * S, 181 * S) &&
+              within(a.at(K::recovered, 1), 180 * S, 181 * S));
+    CHECK("vstc hold retry: the retry's recovery re-arms the window: the relapse 75 s after it holds, waiting twice "
+          "as long (120 s), recovered 120 s clean; the next relapse 240 s; locked at the end, hold_retry_ns 0",
+          kinds_are(a.ev, {K::degraded, K::recovered, K::degraded, K::recovered, K::degraded, K::recovered,
+                           K::degraded, K::recovered}) &&
+              a.holds.size() == 3 && a.hold(1, 255 * S, 255600 * MS, {120 * S}, 380 * S, 381 * S) &&
+              a.hold(2, 455 * S, 455600 * MS, {240 * S}, 700 * S, 701 * S) &&
+              within(a.at(K::recovered, 3), 700 * S, 701 * S) && a.end.state == VirtualStc::State::locked &&
+              !a.end.held && a.end.hold_retry_ns == 0);
+    // A freeze between the retry (180 s) and the relapse: its recovery (231 s) arms nothing and resets nothing.
+    Src fz;
+    fz.behind = {{0, 40}, {100, 120}, {260, 270}};
+    fz.frozen = {{200, 201}};
+    const RelapseRun f = relapse_run("... the PCR stuck 200-201 s, PTS behind 260-270 s", fz, 420, 81, r60);
+    CHECK("vstc hold retry: a freeze episode between a retry and the relapse changes nothing: the relapse 85 s after "
+          "the retry holds, its wait doubled (120 s)",
+          f.count(K::degraded, "freeze") == 1 && f.count(K::recovered, "freeze") == 1 && f.holds.size() == 2 &&
+              f.hold(0, 105 * S, 105600 * MS, {60 * S}, 180 * S, 181 * S) &&
+              f.hold(1, 265 * S, 265600 * MS, {120 * S}, 390 * S, 391 * S) && f.end.state == VirtualStc::State::locked);
+
+    // The fault gone: the default wait (30 min), and none.
+    Src two;
+    two.behind = {{0, 40}, {100, 120}};
+    const std::vector<Pkt> pk = program(2000, 50000, 81, two);
+    auto none = [](VirtualStc&, const Pkt&) {};
+    const RelapseRun b = relapse_drive("PTS behind 0-40 and 100-120 s, then clean to 2000 s", pk, dflt, none, is_audio);
+    CHECK("vstc hold retry: the fault gone, a hold retries after exactly lead_retry_ns (30 min) clean: recovered "
+          "1800 s after the episode, then locked to the end, no event after",
+          kinds_are(b.ev, {K::degraded, K::recovered, K::degraded, K::recovered}) &&
+              b.hold(0, 105 * S, 105600 * MS, {1800 * S}, 1920 * S, 1921 * S) &&
+              within(b.at(K::recovered, 1), 1920 * S, 1921 * S) && b.end.state == VirtualStc::State::locked &&
+              !b.end.held && b.end.hold_retry_ns == 0);
+    PcrValidatorConfig r0;
+    r0.lead_retry_ns = 0;
+    const RelapseRun c = relapse_drive("... lead_retry_ns 0", pk, r0, none, is_audio);
+    CHECK("vstc hold retry: lead_retry_ns 0 never retries: held from the relapse to the end (1880 s clean), "
+          "hold_retry_ns 0",
+          kinds_are(c.ev, {K::degraded, K::recovered, K::degraded}) && c.holds.size() == 1 &&
+              c.hold(0, 105 * S, 105600 * MS, {0}) && c.end.state == VirtualStc::State::degraded && c.end.held &&
+              c.end.hold_retry_ns == 0);
+    PcrValidatorConfig rneg;
+    rneg.lead_retry_ns = -1;
+    const RelapseRun n = relapse_drive("... lead_retry_ns -1 ns", pk, rneg, none, is_audio);
+    CHECK("vstc hold retry: a negative lead_retry_ns is no retry too: held to the end, hold_retry_ns 0",
+          kinds_are(n.ev, {K::degraded, K::recovered, K::degraded}) && n.holds.size() == 1 &&
+              n.hold(0, 105 * S, 105600 * MS, {0}) && n.end.held && n.end.hold_retry_ns == 0);
+
+    // Starting over: a 120 s window, lead_retry_ns 60 s. Held at 105 s, retried at 180 s; the failure at
+    // 325 s lies outside that recovery's window: a first failure, recovered 30 s on; the relapse after it
+    // waits 60 s again, not 120 s.
+    PcrValidatorConfig w120 = r60;
+    w120.lead_relapse_ns = 120 * S;
+    Src over;
+    over.behind = {{0, 40}, {100, 120}, {320, 340}, {420, 440}};
+    const RelapseRun d = relapse_run("PTS behind 0-40, 100-120, 320-340 and 420-440 s, a 120 s window, retry 60 s",
+                                     over, 550, 81, w120);
+    CHECK("vstc hold retry: after a retry, a lead failure outside the window is a first failure: recovered 30 s "
+          "after it, never held",
+          d.hold(0, 105 * S, 105600 * MS, {60 * S}, 180 * S, 181 * S) &&
+              within(d.at(K::degraded, 2), 325 * S, 325600 * MS) && within(d.at(K::recovered, 2), 370 * S, 371 * S));
+    CHECK("vstc hold retry: ... and the hold after it waits lead_retry_ns again (60 s), not the doubled 120 s",
+          kinds_are(d.ev, {K::degraded, K::recovered, K::degraded, K::recovered, K::degraded, K::recovered,
+                           K::degraded, K::recovered}) &&
+              d.holds.size() == 2 && d.hold(1, 425 * S, 425600 * MS, {60 * S}, 500 * S, 501 * S) &&
+              d.end.state == VirtualStc::State::locked);
+    // ... from a doubled wait too: held at 105 s (60 s), retried, held at 205 s (120 s), retried at 331 s; the
+    // failure at 465 s is outside that window: a first failure; the hold after it waits 60 s, not 240 s.
+    Src over2;
+    over2.behind = {{0, 40}, {100, 120}, {200, 210}, {460, 480}, {560, 570}};
+    const RelapseRun e = relapse_run("PTS behind 0-40, 100-120, 200-210, 460-480 and 560-570 s, a 120 s window, retry "
+                                     "60 s",
+                                     over2, 650, 81, w120);
+    CHECK("vstc hold retry: a first failure after a doubled hold starts over: the hold after it waits lead_retry_ns "
+          "(60 s), not 120 s or 240 s",
+          e.holds.size() == 3 && e.hold(0, 105 * S, 105600 * MS, {60 * S}, 180 * S, 181 * S) &&
+              e.hold(1, 205 * S, 205600 * MS, {120 * S}, 330 * S, 331500 * MS) &&
+              within(e.at(K::degraded, 3), 465 * S, 465600 * MS) && within(e.at(K::recovered, 3), 510 * S, 511 * S) &&
+              e.hold(2, 565 * S, 565600 * MS, {60 * S}, 630 * S, 631500 * MS) &&
+              e.end.state == VirtualStc::State::locked);
+    // The wait doubles at each relapse after a retry, past twice: 40, 80, 160, 320 and 640 s.
+    PcrValidatorConfig r40;
+    r40.lead_retry_ns = 40 * S;
+    Src five;
+    five.behind = {{0, 40}, {100, 120}, {200, 210}, {330, 340}, {540, 550}, {900, 910}};
+    const RelapseRun f5 = relapse_run("PTS behind 0-40, 100-120, 200-210, 330-340, 540-550 and 900-910 s, retry 40 s",
+                                      five, 950, 81, r40);
+    CHECK("vstc hold retry: the wait doubles at each relapse after a retry: 40, 80, 160, 320, 640 s, each retried "
+          "that long clean",
+          f5.holds.size() == 5 && f5.hold(0, 105 * S, 105600 * MS, {40 * S}, 160 * S, 161500 * MS) &&
+              f5.hold(1, 205 * S, 205600 * MS, {80 * S}, 290 * S, 291500 * MS) &&
+              f5.hold(2, 335 * S, 335600 * MS, {160 * S}, 500 * S, 501500 * MS) &&
+              f5.hold(3, 545 * S, 545600 * MS, {320 * S}, 870 * S, 871500 * MS) &&
+              f5.hold(4, 905 * S, 905600 * MS, {640 * S}) && f5.end.held);
+}
+
+// R6: set_pcr_hold, live. The retry applies at once to the hold in force (doubled by its count, capped);
+// a window of 0 ends it (R4c); a window applies at the next degraded entry.
+void test_vstc_hold_live() {
+    using K = StcEvent::Kind;
+    const int64_t HOUR = 3600 * S, WIN = 600 * S;
+    PcrValidatorConfig r60;
+    r60.lead_retry_ns = 60 * S;
+    Src s;
+    s.behind = {{0, 40}, {100, 120}, {260, 270}};
+    int64_t after90 = -1, after13h = -1, after30h = -1, after60 = -1;
+    Calls retry;
+    retry.at = {{110 * S, [&](VirtualStc& v) { v.set_pcr_hold(WIN, 90 * S), after90 = v.stats().hold_retry_ns; }},
+                {275 * S, [&](VirtualStc& v) { v.set_pcr_hold(WIN, 13 * HOUR), after13h = v.stats().hold_retry_ns; }},
+                {280 * S, [&](VirtualStc& v) { v.set_pcr_hold(WIN, 30 * HOUR), after30h = v.stats().hold_retry_ns; }},
+                {285 * S, [&](VirtualStc& v) { v.set_pcr_hold(WIN, 60 * S), after60 = v.stats().hold_retry_ns; }}};
+    const RelapseRun a = relapse_drive("lead_retry_ns 60 s; held at 105 s, the retry 90 s at 110 s; held again at "
+                                       "265 s, the retry 13 h at 275 s, 30 h at 280 s, 60 s at 285 s",
+                                       program(420, 50000, 81, s), r60, retry, is_audio);
+    CHECK("vstc hold live: a retry set while held is the hold's wait at once (60 s, then 90 s); it retries the PCR "
+          "90 s clean",
+          after90 == 90 * S && a.hold(0, 105 * S, 105600 * MS, {60 * S, 90 * S}, 210 * S, 211 * S) &&
+              within(a.at(K::recovered, 1), 210 * S, 211 * S));
+    CHECK("vstc hold live: the next hold (a relapse after a retry) doubles the retry in force (180 s); a retry of "
+          "13 h doubled caps at LEAD_RETRY_MAX_NS (24 h), one past it is its own cap (30 h, not 60 h); back to 60 s "
+          "it waits 120 s and retries 120 s clean",
+          after13h == VirtualStc::LEAD_RETRY_MAX_NS && VirtualStc::LEAD_RETRY_MAX_NS == 24 * HOUR &&
+              after30h == 30 * HOUR && after60 == 120 * S &&
+              a.hold(1, 265 * S, 265600 * MS, {180 * S, 24 * HOUR, 30 * HOUR, 120 * S}, 390 * S, 391 * S) &&
+              kinds_are(a.ev, {K::degraded, K::recovered, K::degraded, K::recovered, K::degraded, K::recovered}) &&
+              a.end.state == VirtualStc::State::locked);
+
+    // A window of 0 set while held gives way (R4c); set back, it applies at the next entry.
+    const PcrValidatorConfig dflt;
+    Src z;
+    z.behind = {{0, 40}, {100, 130}, {200, 220}, {300, 320}};
+    bool held_after0 = true;
+    Calls off;
+    off.at = {{112 * S, [&](VirtualStc& v) { v.set_pcr_hold(0, dflt.lead_retry_ns), held_after0 = v.stats().held; }},
+              {260 * S, [&](VirtualStc& v) { v.set_pcr_hold(dflt.lead_relapse_ns, dflt.lead_retry_ns); }}};
+    const RelapseRun b = relapse_drive("PTS behind 0-40, 100-130, 200-220, 300-320 s; the window 0 at 112 s, 10 min "
+                                       "at 260 s",
+                                       program(350, 50000, 81, z), dflt, off, is_audio);
+    CHECK("vstc hold live: a window of 0 set while held ends the hold at once (R4c), the episode degraded on: "
+          "recovered 30 s after the fault, as a first failure",
+          !held_after0 && b.hold(0, 105 * S, 105600 * MS, {1800 * S}, 112 * S, 112100 * MS) &&
+              within(b.at(K::recovered, 1), 160 * S, 161 * S));
+    CHECK("vstc hold live: ... with the window 0 a relapse is never held; set back to 10 min it applies at the next "
+          "entry: the relapse after it holds",
+          kinds_are(b.ev, {K::degraded, K::recovered, K::degraded, K::recovered, K::degraded, K::recovered,
+                           K::degraded}) &&
+              within(b.at(K::recovered, 2), 250 * S, 251 * S) && b.holds.size() == 2 &&
+              b.hold(1, 305 * S, 305600 * MS, {1800 * S}) && b.end.held);
+    bool held_after_neg = true;
+    Calls neg;
+    neg.at = {{112 * S, [&](VirtualStc& v) {
+                   v.set_pcr_hold(-1, dflt.lead_retry_ns), held_after_neg = v.stats().held;
+               }}};
+    const RelapseRun bn = relapse_drive("PTS behind 0-40, 100-130 s; the window -1 ns at 112 s",
+                                        program(170, 50000, 81, z), dflt, neg, is_audio);
+    CHECK("vstc hold live: a negative window set while held ends the hold too (a window <= 0 never holds)",
+          !held_after_neg && bn.hold(0, 105 * S, 105600 * MS, {1800 * S}, 112 * S, 112100 * MS) &&
+              within(bn.at(K::recovered, 1), 160 * S, 161 * S) && !bn.end.held);
+
+    // A window changed live applies at the next entry, not to the episode or the hold in force.
+    Src w;
+    w.behind = {{0, 40}, {100, 120}, {200, 220}};
+    Calls win;
+    win.at = {{80 * S, [&](VirtualStc& v) { v.set_pcr_hold(20 * S, dflt.lead_retry_ns); }},
+              {110 * S, [&](VirtualStc& v) { v.set_pcr_hold(WIN, dflt.lead_retry_ns); }},
+              {230 * S, [&](VirtualStc& v) { v.set_pcr_hold(20 * S, dflt.lead_retry_ns); }}};
+    const RelapseRun c = relapse_drive("PTS behind 0-40, 100-120, 200-220 s; the window 20 s at 80 s, 10 min at 110 s, "
+                                       "20 s at 230 s",
+                                       program(300, 50000, 81, w), dflt, win, is_audio);
+    CHECK("vstc hold live: a window set live applies at the next entry: 20 s set after a recovery, the failure 35 s "
+          "on recovers; 10 min set inside that episode leaves it unheld (recovered 30 s after it)",
+          within(c.at(K::degraded, 1), 105 * S, 105600 * MS) && within(c.at(K::recovered, 1), 150 * S, 151 * S));
+    CHECK("vstc hold live: ... the relapse after holds; 20 s set while held leaves the hold in force",
+          kinds_are(c.ev, {K::degraded, K::recovered, K::degraded, K::recovered, K::degraded}) &&
+              c.holds.size() == 1 && c.hold(0, 205 * S, 205600 * MS, {1800 * S}) && c.end.held);
+}
+
+// R4: a hold in force gives way, the episode degraded on, recovering as any does (recover_ns clean) and
+// arming the window as an episode never held: (a) its reference PID silent while the PCR goes on; (b)
+// the source restarted (a reference leap no delivery stall, queue or loss makes, a reference PID change;
+// the owner, 2026-12-11). Not held, a restart changes nothing. A new PCR PID is a fresh start (R5).
+void test_vstc_hold_give_way() {
+    using K = StcEvent::Kind;
+    const PcrValidatorConfig dflt;
+    auto none = [](VirtualStc&, const Pkt&) {};
+    // (a) Held from 105 s, the fault on to 170 s; the reference (audio) silent from 150 s, the PCR and video on.
+    Src q;
+    q.behind = {{0, 40}, {100, 170}};
+    q.ref_quiet = 150;
+    const RelapseRun a = relapse_drive("held, the reference PID silent from 150 s, the fault on to 170 s",
+                                       program(260, 50000, 81, q), dflt, none, is_audio);
+    CHECK("vstc hold give-way: held, its reference PID silent while the PCR goes on: the hold gives way once it has "
+          "sent nothing for 2 lost_ns of the program seen (10 s after its last PES)",
+          a.holds.size() == 1 && a.hold(0, 105 * S, 105600 * MS, {1800 * S}, 159900 * MS, 160300 * MS));
+    CHECK("vstc hold give-way: ... the episode recovers 30 s after the fault, back on the PCR, locked at the end",
+          kinds_are(a.ev, {K::degraded, K::recovered, K::degraded, K::recovered}) &&
+              within(a.at(K::recovered, 1), 200 * S, 201 * S) && a.end.state == VirtualStc::State::locked &&
+              !a.end.held);
+    // The same with every PES silent from 150 s, the PCR alone going on, never ticked: the PCR is the program
+    // seen, so the silence is measured without the reference lock reading lost (review 2).
+    Src p;
+    p.behind = {{0, 40}, {100, 120}};
+    const std::vector<Pkt> pcr_only = program(260, 50000, 81, [&](int pid, int64_t t) {
+        Shape s = p(pid, t);
+        s.drop |= pid != PCR_PID && t >= 150 * S;
+        return s;
+    });
+    VirtualStc pv(ClockLockConfig(), dflt);
+    Fnv pf;
+    drive(pv, pcr_only, pf, [&](const Pkt&, const VirtualStc::Mapping&) {}, is_audio);
+    const VirtualStc::Stats ps = pv.stats();
+    const std::vector<StcEvent> pe = fold_events(pv, pf);
+    g_all.add((int64_t)pf.h);
+    print_events("held, every PES silent from 150 s, the PCR on, never ticked", pe);
+    CHECK("vstc hold give-way: ... every PES silent, the PCR alone on and nothing ticked: the hold gives way 10 s on "
+          "and the episode recovers at once (40 s after the fault), locked at the end",
+          kinds_are(pe, {K::degraded, K::recovered, K::degraded, K::recovered}) && within(rel(pe[3].house_ns), 160 * S,
+                                                                                         160300 * MS) &&
+              ps.state == VirtualStc::State::locked && !ps.held);
+    // Contrast: every PID silent 150-170 s, ticked; the first PCR after it finds the reference lock lost, but
+    // the outage adds nothing to the program seen.
+    Src o;
+    o.behind = {{0, 40}, {100, 120}};
+    o.dropped = {{150, 170}};
+    bool lost_at_resume = false, seen = false;
+    const RelapseRun b = relapse_drive("held, every PID silent 150-170 s (ticked)",
+                                       with_ticks(program(260, 50000, 81, o), 150, 170), dflt,
+                                       [&](VirtualStc& v, const Pkt& p) {
+                                           if (seen || p.t < 170 * S) return;
+                                           seen = true;
+                                           lost_at_resume = v.ref_lock().phase() == ClockLock::Phase::lost;
+                                       },
+                                       is_audio);
+    CHECK("vstc hold give-way: a total outage keeps the hold (20 s, every PID; the reference PES back within a "
+          "frame of the first PCR, which found its lock lost): held to the end, no event after the relapse",
+          lost_at_resume && kinds_are(b.ev, {K::degraded, K::recovered, K::degraded}) && b.holds.size() == 1 &&
+              b.hold(0, 105 * S, 105600 * MS, {1800 * S}) && b.end.held);
+    // Two 8 s silences of the reference 1 s apart: each PES restarts the count, so neither gives way.
+    Src two8 = o;
+    two8.dropped.clear();
+    two8.quiet = {{150, 158}, {159, 167}};
+    const RelapseRun t8 = relapse_drive("held, the reference PID silent 150-158 and 159-167 s",
+                                        program(260, 50000, 81, two8), dflt, none, is_audio);
+    CHECK("vstc hold give-way: two 8 s silences of the reference 1 s apart keep the hold: held to the end",
+          kinds_are(t8.ev, {K::degraded, K::recovered, K::degraded}) && t8.holds.size() == 1 &&
+              t8.hold(0, 105 * S, 105600 * MS, {1800 * S}) && t8.end.held);
+    // A give-way's recovery arms the window as an episode never held's: the reference silent 150-180 s
+    // gives the hold way at 160 s; the episode recovers 30 s after the fault (200 s); the relapse at 255 s,
+    // the reference live again, holds waiting lead_retry_ns, not twice it.
+    Src gw;
+    gw.behind = {{0, 40}, {100, 170}, {250, 270}};
+    gw.quiet = {{150, 180}};
+    const RelapseRun g2 = relapse_drive("held, the reference PID silent 150-180 s, the fault on to 170 s, again "
+                                        "250-270 s",
+                                        program(330, 50000, 81, gw), dflt, none, is_audio);
+    CHECK("vstc hold give-way: a give-way's recovery arms the window but doubles nothing: the relapse after it holds, "
+          "waiting lead_retry_ns",
+          kinds_are(g2.ev, {K::degraded, K::recovered, K::degraded, K::recovered, K::degraded}) &&
+              g2.holds.size() == 2 && g2.hold(0, 105 * S, 105600 * MS, {1800 * S}, 159900 * MS, 160300 * MS) &&
+              within(g2.at(K::recovered, 1), 200 * S, 201 * S) &&
+              g2.hold(1, 255 * S, 255600 * MS, {dflt.lead_retry_ns}) && g2.end.held);
+    // No hold without a live reference: silent from 80 s for good, the relapse at 105 s recovers 30 s after it.
+    Src dead;
+    dead.behind = {{0, 40}, {100, 120}};
+    dead.ref_quiet = 80;
+    const RelapseRun nd = relapse_drive("the reference PID silent from 80 s, PTS behind 100-120 s",
+                                        program(200, 50000, 81, dead), dflt, none, is_audio);
+    CHECK("vstc hold give-way: a relapse with the reference PID silent (no PES for lost_ns) is not held: it "
+          "recovers 30 s after the fault",
+          kinds_are(nd.ev, {K::degraded, K::recovered, K::degraded, K::recovered}) &&
+              within(nd.at(K::recovered, 1), 150 * S, 151 * S) && nd.holds.empty() &&
+              nd.end.state == VirtualStc::State::locked);
+
+    // (b) The source restarts at 200 s: every PID's timeline +10 s.
+    Src j;
+    j.behind = {{0, 40}, {100, 120}, {300, 320}};
+    j.jump_at = 200;
+    j.jump_ns = 10 * S;
+    const RelapseRun c = relapse_drive("held, every PID +10 s at 200 s, PTS behind again 300-320 s",
+                                       program(360, 50000, 81, j), dflt, none, is_audio);
+    CHECK("vstc hold give-way: held, the source restarts (+10 s on every PID): the reference's leap past its "
+          "arrival ends the hold; recovered once the PCR lock relocks",
+          c.hold(0, 105 * S, 105600 * MS, {1800 * S}, 200 * S, 200100 * MS) && c.count(K::relock, "leap") == 1 &&
+              within(c.at(K::recovered, 1), 200 * S, 210 * S));
+    // The first video PES on the new timeline maps under the old reference line before the reference's
+    // first PES, 10.4 s ahead: a lead clamp, told every 30 s while degraded; the recovery ends it.
+    CHECK("vstc hold give-way: ... the lead clamp the restart drew ends at that recovery: told once, not every 30 s "
+          "of a hold that never ends",
+          c.count(K::lead_clamp) == 1 && within(c.at(K::lead_clamp, 0), 200 * S, 200100 * MS) &&
+              c.at(K::recovered, 1) > c.at(K::lead_clamp, 0));
+    CHECK("vstc hold give-way: ... a restart gives way, no fresh start: that recovery arms the window as an episode "
+          "never held's, so the lead failure at 305 s holds, waiting lead_retry_ns, not twice it",
+          c.count(K::degraded) == 3 && c.count(K::recovered) == 2 && c.holds.size() == 2 &&
+              c.hold(1, 305 * S, 305600 * MS, {1800 * S}) && c.end.held);
+    // A restart while locked, after the recovery that armed the window: nothing held to give way, the window
+    // stays armed.
+    Src jl;
+    jl.behind = {{0, 40}, {100, 120}};
+    jl.jump_at = 80;
+    jl.jump_ns = 10 * S;
+    const RelapseRun cl = relapse_drive("every PID +10 s at 80 s (locked), PTS behind 0-40 and 100-120 s",
+                                        program(200, 50000, 81, jl), dflt, none, is_audio);
+    CHECK("vstc hold give-way: a source restart while locked keeps the window armed: the lead failure 35 s after the "
+          "recovery holds, waiting lead_retry_ns",
+          cl.count(K::degraded) == 2 && cl.count(K::recovered) == 1 && cl.holds.size() == 1 &&
+              cl.hold(0, 105 * S, 105600 * MS, {1800 * S}) && cl.end.held);
+    // The reference PES alone 250 ms back from 200 s: no restart (a leap is 500 ms), the hold stays.
+    Src sb;
+    sb.behind = {{0, 40}, {100, 120}};
+    const RelapseRun bk = relapse_drive("held, the reference PES 250 ms back from 200 s",
+                                        program(260, 50000, 81, [&](int pid, int64_t t) {
+                                            Shape s = sb(pid, t);
+                                            if (pid == PID_A && t >= 200 * S) s.pts_ns -= 250 * MS;
+                                            return s;
+                                        }),
+                                        dflt, none, is_audio);
+    CHECK("vstc hold give-way: the reference stepping back 250 ms is no restart: held to the end, no relock",
+          kinds_are(bk.ev, {K::degraded, K::recovered, K::degraded}) && bk.holds.size() == 1 &&
+              bk.hold(0, 105 * S, 105600 * MS, {1800 * S}) && bk.end.held);
+    Src back = j;
+    back.behind = {{0, 40}, {100, 120}};
+    back.jump_ns = -10 * S;
+    const RelapseRun e = relapse_drive("held, every PID -10 s at 200 s", program(260, 50000, 81, back), dflt, none,
+                                       is_audio);
+    CHECK("vstc hold give-way: a source timeline gone back 10 s ends the hold too: recovered, locked at the end",
+          e.hold(0, 105 * S, 105600 * MS, {1800 * S}, 200 * S, 200100 * MS) && e.count(K::recovered) == 2 &&
+              e.end.state == VirtualStc::State::locked && !e.end.held);
+    // Contrast: a 1 s delivery stall at 200 s, the timeline continuous: the reference lock relocks (a leap
+    // its arrival made: Δσ 24 ms over 1 s), the hold stays.
+    Src st;
+    st.behind = {{0, 40}, {100, 120}};
+    st.stall_at = 200;
+    const RelapseRun f = relapse_drive("held, a 1 s delivery stall at 200 s", program(260, 50000, 81, st), dflt, none,
+                                       is_audio);
+    CHECK("vstc hold give-way: a 1 s delivery stall relocks the reference lock as before (leap) but keeps the hold: "
+          "held to the end",
+          f.count(K::relock, "leap") == 1 && within(f.at(K::relock, 0), 200 * S, 202 * S) &&
+              f.count(K::recovered) == 1 && f.holds.size() == 1 && f.hold(0, 105 * S, 105600 * MS, {1800 * S}) &&
+              f.end.held);
+    // A 3 s stall behind a tail-drop queue at 200 s: its first 1 s arrives late when it ends, the rest lost,
+    // so the next PES is 2 s past the last one: a leap past its arrival against that late run, but on time
+    // against the last PES on time (review 2).
+    Src td;
+    td.behind = {{0, 40}, {100, 120}};
+    td.tail_at = 200;
+    const RelapseRun tl = relapse_drive("held, a 3 s stall at 200 s, its first 1 s late, the rest lost",
+                                        program(260, 50000, 81, td), dflt, none, is_audio);
+    CHECK("vstc hold give-way: a stall with loss behind it relocks the reference lock (leap) but keeps the hold: "
+          "held to the end",
+          tl.count(K::relock, "leap") >= 1 && tl.count(K::recovered) == 1 && tl.holds.size() == 1 &&
+              tl.hold(0, 105 * S, 105600 * MS, {1800 * S}) && tl.end.held);
+    // A reference PID change (the PMT moved the reference to video at 200 s).
+    const RelapseRun g = relapse_drive("held, the reference PID video from 200 s", program(260, 50000, 81, o), dflt,
+                                       none, [](const Pkt& p) { return p.pid == (p.t < 200 * S ? PID_A : PID_V); });
+    CHECK("vstc hold give-way: a reference PID change ends the hold (ref-change): recovered, locked at the end",
+          g.count(K::relock, "ref-change") == 1 && g.hold(0, 105 * S, 105600 * MS, {1800 * S}, 200 * S, 200100 * MS) &&
+              g.count(K::recovered) == 2 && g.end.state == VirtualStc::State::locked && !g.end.held);
+    // ... and while locked leaves the window armed: moved at 80 s, after the recovery that armed it.
+    const RelapseRun gl = relapse_drive("the reference PID video from 80 s (locked), PTS behind 0-40 and 100-120 s",
+                                        program(200, 50000, 81, sb), dflt, none,
+                                        [](const Pkt& p) { return p.pid == (p.t < 80 * S ? PID_A : PID_V); });
+    CHECK("vstc hold give-way: a reference PID change while locked keeps the window armed: the lead failure 35 s "
+          "after the recovery holds, waiting lead_retry_ns",
+          gl.count(K::degraded) == 2 && gl.count(K::recovered) == 1 && gl.holds.size() == 1 &&
+              gl.hold(0, 105 * S, 105600 * MS, {1800 * S}) && gl.end.held);
+}
+
+// R3 (review 2): a hold's clean time is the program seen: an outage, every PID silent, is none. Retry 60 s,
+// held at 105 s, the fault gone at 120 s; every PID silent 130-200 s (ticked, as the element ticks).
+void test_vstc_hold_seen() {
+    using K = StcEvent::Kind;
+    PcrValidatorConfig r60;
+    r60.lead_retry_ns = 60 * S;
+    auto none = [](VirtualStc&, const Pkt&) {};
+    Src o;
+    o.behind = {{0, 40}, {100, 120}};
+    o.dropped = {{130, 200}};
+    const RelapseRun a = relapse_drive("retry 60 s, held at 105 s, every PID silent 130-200 s (ticked)",
+                                       with_ticks(program(300, 50000, 81, o), 0, 300), r60, none, is_audio);
+    CHECK("vstc hold seen: a 70 s outage is no clean time: the hold retries 60 s seen clean, 70 s later than the "
+          "clock says (about 250 s, not 180 s)",
+          kinds_are(a.ev, {K::degraded, K::recovered, K::degraded, K::recovered}) &&
+              a.hold(0, 105 * S, 105600 * MS, {60 * S}, 250 * S, 252 * S) &&
+              a.end.state == VirtualStc::State::locked);
+    // The fault back at once after an outage past the wait: no retry in between, so no relapse and no doubling.
+    Src d;
+    d.behind = {{0, 40}, {100, 120}, {200, 240}};
+    d.dropped = {{130, 200}};
+    const RelapseRun b = relapse_drive("retry 60 s, held at 105 s, every PID silent 130-200 s, PTS behind 200-240 s",
+                                       with_ticks(program(300, 50000, 81, d), 0, 300), r60, none, is_audio);
+    CHECK("vstc hold seen: the fault back at once after an outage past the wait: held on, waiting lead_retry_ns, "
+          "neither retried nor doubled",
+          kinds_are(b.ev, {K::degraded, K::recovered, K::degraded}) && b.holds.size() == 1 &&
+              b.hold(0, 105 * S, 105600 * MS, {60 * S}) && b.end.held);
+}
+
+// R1: the arrival half (a PES's lead against arrival under the PCR line, past lead_max_ns; here 1 s, video
+// 1.6 s ahead in `ahead`) never starts a hold, nor arms the window at its recovery.
+void test_vstc_hold_arrival() {
+    using K = StcEvent::Kind;
+    PcrValidatorConfig c1;
+    c1.lead_max_ns = 1 * S;
+    Src a3;
+    a3.ahead = {{50, 70}, {130, 150}, {230, 250}};
+    const RelapseRun a = relapse_run("video 1.6 s ahead of arrival 50-70, 130-150 and 230-250 s, lead_max_ns 1 s",
+                                     a3, 300, 81, c1);
+    CHECK("vstc hold arrival: arrival-half episodes cycle as before B-270, never held (R1): degraded (lead) 5.5 s "
+          "into each, recovered 30 s after each",
+          kinds_are(a.ev, {K::degraded, K::recovered, K::degraded, K::recovered, K::degraded, K::recovered}) &&
+              a.every(K::degraded, "lead") && within(a.at(K::degraded, 1), 135 * S, 135600 * MS) &&
+              within(a.at(K::recovered, 1), 180 * S, 181 * S) && within(a.at(K::degraded, 2), 235 * S, 235600 * MS) &&
+              within(a.at(K::recovered, 2), 280 * S, 281 * S) && a.holds.empty() &&
+              a.end.state == VirtualStc::State::locked);
+    Src sa;
+    sa.behind = {{0, 40}};
+    sa.ahead = {{100, 120}};
+    const RelapseRun b = relapse_run("PTS behind 0-40 s, video 1.6 s ahead of arrival 100-120 s", sa, 200, 81, c1);
+    CHECK("vstc hold arrival: a stream-half recovery, then an arrival-half failure 35 s on: not held, recovered 30 s "
+          "after it",
+          kinds_are(b.ev, {K::degraded, K::recovered, K::degraded, K::recovered}) &&
+              within(b.at(K::degraded, 1), 105 * S, 105600 * MS) && within(b.at(K::recovered, 1), 150 * S, 151 * S) &&
+              b.holds.empty() && b.end.state == VirtualStc::State::locked);
+    Src as;
+    as.ahead = {{50, 70}};
+    as.behind = {{130, 150}};
+    const RelapseRun c = relapse_run("video 1.6 s ahead of arrival 50-70 s, PTS behind 130-150 s", as, 220, 81, c1);
+    CHECK("vstc hold arrival: an arrival-half recovery arms nothing: a stream-half failure 35 s after it recovers 30 s "
+          "on, not held",
+          c.count(K::degraded) == 2 && c.count(K::recovered) == 2 &&
+              within(c.at(K::recovered, 0), 100 * S, 101 * S) && within(c.at(K::degraded, 1), 135 * S, 135600 * MS) &&
+              within(c.at(K::recovered, 1), 180 * S, 181 * S) && c.holds.empty() &&
+              c.end.state == VirtualStc::State::locked);
+    // An episode entered on the arrival half that the stream half fails in (60-80 s) arms the window at its
+    // recovery as a stream-half episode does: the stream failure 35 s after it holds (review 2).
+    Src in;
+    in.ahead = {{50, 90}};
+    in.behind = {{60, 80}, {150, 170}};
+    const RelapseRun d = relapse_run("video 1.6 s ahead of arrival 50-90 s, PTS behind 60-80 and 150-170 s", in, 220,
+                                     81, c1);
+    CHECK("vstc hold arrival: an arrival-half episode the stream half fails in arms the window: the stream failure 35 s "
+          "after its recovery holds, waiting lead_retry_ns",
+          d.count(K::degraded) == 2 && d.count(K::recovered) == 1 && d.every(K::degraded, "lead") &&
+              within(d.at(K::degraded, 0), 55 * S, 55600 * MS) && within(d.at(K::recovered, 0), 120 * S, 121 * S) &&
+              d.holds.size() == 1 && d.hold(0, 155 * S, 155600 * MS, {c1.lead_retry_ns}) && d.end.held);
+}
+
+// R2 and R5 (review finding 6): what arms the window (a stream-half recovery, each one), what does not
+// (another row's recovery), from when it runs (the lead recovery), and that a relock while locked disarms it.
+void test_vstc_hold_window() {
+    using K = StcEvent::Kind;
+    const PcrValidatorConfig dflt;
+    Src two;
+    two.behind = {{0, 40}, {100, 120}};
+    const RelapseRun a = relapse_run("PTS behind 0-40 and 100-120 s, the PCR PID changed at 80 s (locked)", two, 200,
+                                     81, dflt, 80 * S);
+    CHECK("vstc hold window: a PCR PID change while locked disarms the window (R5): the lead failure 35 s after the "
+          "recovery before it recovers 30 s on, never held",
+          kinds_are(a.ev, {K::degraded, K::recovered, K::relock, K::degraded, K::recovered}) &&
+              !std::strcmp(a.ev[2].reason, "external") && within(a.at(K::recovered, 1), 150 * S, 151 * S) &&
+              a.holds.empty() && a.end.state == VirtualStc::State::locked);
+    Src lf;
+    lf.behind = {{0, 40}};
+    lf.frozen = {{100, 101}};
+    const RelapseRun b = relapse_run("PTS behind 0-40 s, the PCR stuck 100-101 s", lf, 200, 81, dflt);
+    CHECK("vstc hold window: a freeze 30 s after a lead recovery is no relapse (only the stream half holds): "
+          "degraded (freeze), recovered 30 s after it",
+          b.count(K::degraded) == 2 && b.count(K::recovered) == 2 && !std::strcmp(b.ev.back().reason, "freeze") &&
+              b.ev.back().kind == K::recovered && within(b.at(K::recovered, 1), 130 * S, 132 * S) &&
+              b.holds.empty() && b.end.state == VirtualStc::State::locked);
+    Src fl;
+    fl.frozen = {{60, 61}};
+    fl.behind = {{150, 170}};
+    const RelapseRun c = relapse_run("the PCR stuck 60-61 s, PTS behind 150-170 s", fl, 230, 81, dflt);
+    CHECK("vstc hold window: a freeze's recovery arms nothing: a lead failure 65 s after it is a first failure, "
+          "recovered 30 s on",
+          c.count(K::degraded, "freeze") == 1 && c.count(K::degraded, "lead") == 1 &&
+              within(c.at(K::recovered, 1), 200 * S, 201 * S) && c.holds.empty() &&
+              c.end.state == VirtualStc::State::locked);
+    // Lead, freeze, lead under a 60 s window: it runs from the lead recovery (70 s), the freeze's (111 s)
+    // neither moves nor disarms it.
+    PcrValidatorConfig w60;
+    w60.lead_relapse_ns = 60 * S;
+    Src lfl;
+    lfl.behind = {{0, 40}, {130, 150}};
+    lfl.frozen = {{80, 81}};
+    const RelapseRun d = relapse_run("PTS behind 0-40 and 130-150 s, the PCR stuck 80-81 s, a 60 s window", lfl, 220,
+                                     81, w60);
+    CHECK("vstc hold window: lead, freeze, lead: the window runs from the lead recovery: a lead failure 65 s after it "
+          "(a 60 s window) is a first failure, though 25 s after the freeze's recovery",
+          d.count(K::degraded) == 3 && d.count(K::recovered) == 3 &&
+              within(d.at(K::degraded, 2), 135 * S, 135600 * MS) && within(d.at(K::recovered, 2), 180 * S, 181 * S) &&
+              d.holds.empty() && d.end.state == VirtualStc::State::locked);
+    lfl.behind = {{0, 40}, {115, 135}};
+    const RelapseRun e = relapse_run("... PTS behind 115-135 s", lfl, 220, 81, w60);
+    CHECK("vstc hold window: ... and one 50 s after it holds: the freeze between neither arms nor disarms it",
+          e.count(K::degraded) == 3 && e.count(K::recovered) == 2 && e.holds.size() == 1 &&
+              e.hold(0, 120 * S, 120600 * MS, {1800 * S}) && e.end.held);
+    // Every stream-half recovery re-arms the window: a first failure outside it recovers and arms it anew.
+    Src three;
+    three.behind = {{0, 40}, {140, 160}, {220, 240}};
+    const RelapseRun f = relapse_run("PTS behind 0-40, 140-160 and 220-240 s, a 60 s window", three, 280, 81, w60);
+    CHECK("vstc hold window: each stream-half recovery re-arms the window: a failure 75 s after the first recovery (a "
+          "60 s window) recovers; the one 35 s after that recovery holds, waiting lead_retry_ns",
+          kinds_are(f.ev, {K::degraded, K::recovered, K::degraded, K::recovered, K::degraded}) &&
+              within(f.at(K::recovered, 1), 190 * S, 191 * S) && f.holds.size() == 1 &&
+              f.hold(0, 225 * S, 225600 * MS, {1800 * S}) && f.end.held);
+}
+
+// The path's delay rising to `rise` over [from, to) s (smoothly, or in `step` steps), held there, and the
+// queue flushed at `flush` s: what was sent in the `rise` after it lost.
+template <class B>
+auto queued(B base, int64_t from, int64_t to, int64_t rise, int64_t step, int64_t flush) {
+    return [=](int pid, int64_t t) {
+        Shape s = base(pid, t);
+        if (t >= from * S && t < flush * S) {
+            int64_t d = t >= to * S ? rise : (t - from * S) * (rise / MS) / ((to - from) * 1000);
+            if (step > 0) d = d / step * step;
+            s.net_ns = d;
+        }
+        if (t >= flush * S && t < flush * S + rise) s.drop = true;
+        return s;
+    };
+}
+
+// A path stall of `len` ms from `at` ms behind a tail-drop queue: what was sent in its first `kept` ms
+// leaves when it ends, the rest is lost (Src::tail_at with its lengths free).
+template <class B>
+auto tail_drop(B base, int64_t at, int64_t len, int64_t kept) {
+    return [=](int pid, int64_t t) {
+        Shape x = base(pid, t);
+        if (t >= at * MS && t < (at + len) * MS) {
+            if (t >= (at + kept) * MS) x.drop = true;
+            x.mux_ns = (at + len) * MS - t;
+            if (pid == PCR_PID) x.pcr_ns -= x.mux_ns;   // stamped when sent
+        }
+        return x;
+    };
+}
+
+// Review 3: the restart test's floor (a path's delay building and flushed, a tail-drop stall's late tail,
+// a lasting rise in the delay), a clamp a hold no longer keeps for its whole wait, and what the review's
+// surviving mutants left unpinned. Held from 105 s unless stated (PTS behind 0-40 and 100-120 s).
+void test_vstc_hold_review3() {
+    using K = StcEvent::Kind;
+    const PcrValidatorConfig dflt;
+    auto none = [](VirtualStc&, const Pkt&) {};
+    Src b;
+    b.behind = {{0, 40}, {100, 120}};
+    Src b3 = b;
+    b3.behind.push_back({300, 320});
+
+    // (1) A queue building and flushed: every PES late against the floor until the flush, which brings them
+    // on time again. Before (the last PES on time as the floor), the anchor walked up with the delay and the
+    // flush read as a restart: the hold ended at 232 s.
+    const RelapseRun q1 = relapse_drive("held, the delay building to 2 s over 200-220 s, flushed at 230 s (2 s "
+                                        "lost), PTS behind again 300-320 s",
+                                        program(360, 50000, 81, queued(b3, 200, 220, 2 * S, 0, 230)), dflt, none,
+                                        is_audio);
+    CHECK("vstc hold review 3: a delay building to 2 s over 20 s and flushed (2 s lost) is no restart: held to "
+          "the end, through the relapse at 300 s",
+          q1.holds.size() == 1 && q1.hold(0, 105 * S, 105600 * MS, {1800 * S}) && q1.end.held &&
+              q1.count(K::recovered) == 1);
+    const RelapseRun q2 = relapse_drive("held, the delay building to 2 s in 400 ms steps over 200-220 s, flushed at "
+                                        "230 s",
+                                        program(260, 50000, 81, queued(b, 200, 220, 2 * S, 400 * MS, 230)), dflt,
+                                        none, is_audio);
+    const RelapseRun q3 = relapse_drive("held, the delay building to 700 ms over 200-207 s, flushed at 210 s",
+                                        program(260, 50000, 81, queued(b, 200, 207, 700 * MS, 0, 210)), dflt, none,
+                                        is_audio);
+    CHECK("vstc hold review 3: ... nor in 400 ms steps (each within leap_ns of the last), nor a 700 ms one: held "
+          "to the end",
+          q2.holds.size() == 1 && q2.hold(0, 105 * S, 105600 * MS, {1800 * S}) && q2.end.held &&
+              q3.holds.size() == 1 && q3.hold(0, 105 * S, 105600 * MS, {1800 * S}) && q3.end.held);
+
+    // (2) A tail-drop stall whose kept part ends just under leap_ns late: the last kept PES was on time
+    // against the last on-time PES, and the next read 500.6 ms past its arrival (2 of 144 runs). Against
+    // the floor the late tail is only late.
+    bool tails = true;
+    for (int64_t len : {3000, 3010, 3020, 3022})
+        for (uint64_t seed : {1, 81}) {
+            const RelapseRun t = relapse_drive("held, a tail-drop stall at 200 s, the last 470 ms of it lost",
+                                               program(240, 50000, seed, tail_drop(b, 200000, len, len - 470)),
+                                               dflt, none, is_audio);
+            tails = tails && t.holds.size() == 1 && t.hold(0, 105 * S, 105600 * MS, {1800 * S}) && t.end.held;
+        }
+    const RelapseRun t2 = relapse_drive("held, a 3 s stall at 200 s, its first 2.3 s late, the rest lost",
+                                        program(260, 50000, 81, tail_drop(b, 200000, 3000, 2300)), dflt, none,
+                                        is_audio);
+    CHECK("vstc hold review 3: a tail-drop stall of 3.000-3.022 s losing its last 470 ms (two seeds), or 3 s losing "
+          "its last 700 ms, keeps the hold",
+          tails && t2.holds.size() == 1 && t2.end.held);
+
+    // (3) The path's delay 1 s higher for good from 150 s, then the source restarts at 200 s. Back 10 s: a
+    // restart against the PES before, whatever the delay (before: against the anchor the rise had left
+    // behind, it was missed and the hold kept).
+    auto rose = [&](int64_t jump) {
+        Src j = b;
+        j.jump_at = 200;
+        j.jump_ns = jump;
+        return [=](int pid, int64_t t) {
+            Shape s = j(pid, t);
+            if (t >= 150 * S) s.net_ns = 1 * S;
+            return s;
+        };
+    };
+    const RelapseRun r1 = relapse_drive("held, the delay 1 s higher from 150 s, every PID -10 s at 200 s",
+                                        program(300, 50000, 81, rose(-10 * S)), dflt, none, is_audio);
+    CHECK("vstc hold review 3: after a lasting 1 s rise in the delay, the source back 10 s is a restart: the hold "
+          "gives way and the episode recovers",
+          r1.holds.size() == 1 && r1.hold(0, 105 * S, 105600 * MS, {1800 * S}, 201 * S, 201100 * MS) &&
+              r1.count(K::recovered) == 2 && !r1.end.held);
+    // Forward, the rise hides a restart up to itself plus leap_ns: +1.2 s reads as 0.2 s past the floor.
+    const RelapseRun r2 = relapse_drive("held, the delay 1 s higher from 150 s, every PID +1.2 s at 200 s",
+                                        program(300, 50000, 81, rose(1200 * MS)), dflt, none, is_audio);
+    const RelapseRun r3 = relapse_drive("held, the delay 1 s higher from 150 s, every PID +2 s at 200 s",
+                                        program(300, 50000, 81, rose(2 * S)), dflt, none, is_audio);
+    CHECK("vstc hold review 3: ... forward, a lasting 1 s rise hides a restart up to 1.5 s: +1.2 s keeps the hold, "
+          "+2 s ends it",
+          r2.holds.size() == 1 && r2.end.held && r3.holds.size() == 1 &&
+              r3.hold(0, 105 * S, 105600 * MS, {1800 * S}, 201 * S, 201100 * MS) && !r3.end.held);
+    // The thresholds are leap_ns either way: the reference alone 750 ms back, or 750 ms on, at 200 s.
+    bool steps = true;
+    for (int64_t jump : {-750 * MS, 750 * MS}) {
+        const RelapseRun r = relapse_drive("held, the reference PES 750 ms off from 200 s",
+                                           program(260, 50000, 81, [&](int pid, int64_t t) {
+                                               Shape x = b(pid, t);
+                                               if (pid == PID_A && t >= 200 * S) x.pts_ns += jump;
+                                               return x;
+                                           }),
+                                           dflt, none, is_audio);
+        // Back, the audio is then 650 ms behind its PCR: a stream-half failure of its own, held (the window
+        // stays armed); on, it recovers at once.
+        steps = steps && r.hold(0, 105 * S, 105600 * MS, {1800 * S}, 200 * S, 200100 * MS) &&
+                (jump < 0 ? r.holds.size() == 2 && r.hold(1, 205 * S, 205600 * MS, {1800 * S})
+                          : r.holds.size() == 1 && !r.end.held);
+    }
+    CHECK("vstc hold review 3: the reference alone 750 ms back, or 750 ms on, at 200 s is a restart: the hold gives "
+          "way there (back, the audio then behind its PCR holds again 5.5 s on)",
+          steps);
+    // The floor starts again at a restart: the source back 10 s at 200 s gives way, the relapse at 305 s holds
+    // (the window kept), and the source on 5 s at 350 s is a restart against the new timeline's floor. A
+    // floor left on the old timeline, 10 s ahead, would read the +5 s as 5 s late and hold on.
+    Src bf = b;
+    bf.behind.push_back({300, 320});
+    bf.jump_at = 200;
+    bf.jump_ns = -10 * S;
+    const RelapseRun r4 = relapse_drive("held, every PID -10 s at 200 s, PTS behind again 300-320 s, every PID +5 s "
+                                        "at 350 s",
+                                        program(400, 50000, 81, [&](int pid, int64_t t) {
+                                            Shape x = bf(pid, t);
+                                            if (t >= 350 * S) (pid == PCR_PID ? x.pcr_ns : x.pts_ns) += 5 * S;
+                                            return x;
+                                        }),
+                                        dflt, none, is_audio);
+    CHECK("vstc hold review 3: the floor starts again at a restart: the source back 10 s gives way (200 s), the "
+          "relapse at 305 s holds, and the source on 5 s at 350 s gives way too",
+          r4.holds.size() == 2 && r4.hold(0, 105 * S, 105600 * MS, {1800 * S}, 200 * S, 200100 * MS) &&
+              r4.hold(1, 305 * S, 305600 * MS, {1800 * S}, 350 * S, 350100 * MS) && !r4.end.held);
+
+    // (4) Held, one video PES 6 s on at 150 s, past lead_clamp_ns: its PID clamps (lead 0 at arrival), and
+    // maps under the reference line again once back within lead_clamp_ns for recover_ns, about 180 s; before,
+    // the clamp lasted the hold, the video 700 ms early against the audio for its whole wait.
+    auto clamped = [&](bool good, const char* label, int64_t& av_before, int64_t& av_clamped, int64_t& av_after) {
+        VirtualStc v(ClockLockConfig(), dflt);
+        Fnv f;
+        int64_t sum[3][2] = {}, n[3][2] = {};
+        const int64_t win[3][2] = {{140, 150}, {160, 170}, {240, 250}};
+        drive(v, program(260, 50000, 81, [&](int pid, int64_t t) {
+                  Shape s = b(pid, t);
+                  if (pid == PID_V && t >= 150 * S && (good || t < 150 * S + 40 * MS)) s.pts_ns += 6 * S;
+                  return s;
+              }),
+              f, [&](const Pkt& p, const VirtualStc::Mapping& m) {
+                  if (!m.valid) return;
+                  for (int i = 0; i < 3; i++)
+                      if (p.t >= win[i][0] * S && p.t < win[i][1] * S) {
+                          sum[i][p.pid == PID_V] += m.house_ns - p.h;
+                          n[i][p.pid == PID_V]++;
+                      }
+              }, is_audio);
+        RelapseRun r;
+        r.ev = fold_events(v, f);
+        r.end = v.stats();
+        print_events(label, r.ev);
+        g_all.add((int64_t)f.h);
+        int64_t* out[3] = {&av_before, &av_clamped, &av_after};
+        for (int i = 0; i < 3; i++)
+            *out[i] = n[i][0] && n[i][1] ? sum[i][1] / n[i][1] - sum[i][0] / n[i][0] : INT64_MIN;
+        return r;
+    };
+    int64_t before = 0, during = 0, after = 0;
+    const RelapseRun c1 = clamped(false, "held, one video PES 6 s on at 150 s", before, during, after);
+    std::printf("  video lead less the audio's: %.1f ms before, %.1f ms clamped, %.1f ms at 240-250 s\n", before / 1e6,
+                during / 1e6, after / 1e6);
+    CHECK("vstc hold review 3: held, one video PES 6 s on clamps its PID (150 s) until it has been back within "
+          "lead_clamp_ns for recover_ns: told at most twice, none after 181 s; the video's lead over the audio's "
+          "the source's again (within 5 ms), held to the end",
+          c1.count(K::lead_clamp) >= 1 && c1.count(K::lead_clamp) <= 2 &&
+              within(c1.at(K::lead_clamp, 0), 150 * S, 150100 * MS) &&
+              c1.at(K::lead_clamp, c1.count(K::lead_clamp) - 1) < 181 * S && during < before - 300 * MS &&
+              after >= before - 5 * MS && after <= before + 5 * MS && c1.end.held);
+    const RelapseRun c2 = clamped(true, "held, the video PES 6 s on from 150 s for good", before, during, after);
+    CHECK("vstc hold review 3: ... a PID that stays past lead_clamp_ns stays clamped: told every 30 s to the end",
+          c2.count(K::lead_clamp) == 4 && c2.end.held && after < before - 300 * MS);
+    // Not held (the window 0), a clamp lasts to the recovery as before B-270, however long the fault keeps the
+    // program degraded: one video PES 6 s on at 110 s, the PTS behind 100-200 s.
+    PcrValidatorConfig w0cfg;
+    w0cfg.lead_relapse_ns = 0;
+    Src lf;
+    lf.behind = {{0, 40}, {100, 200}};
+    const RelapseRun c3 = relapse_drive("never held, one video PES 6 s on at 110 s, PTS behind 100-200 s",
+                                        program(260, 50000, 81, [&](int pid, int64_t t) {
+                                            Shape s = lf(pid, t);
+                                            if (pid == PID_V && t >= 110 * S && t < 110 * S + 40 * MS) s.pts_ns += 6 * S;
+                                            return s;
+                                        }),
+                                        w0cfg, none, is_audio);
+    CHECK("vstc hold review 3: never held, a clamp lasts to the recovery as before: told every 30 s from 110 s, the "
+          "recovery (about 230 s) after the last",
+          c3.holds.empty() && c3.count(K::lead_clamp) == 5 && within(c3.at(K::lead_clamp, 0), 110 * S, 110100 * MS) &&
+              within(c3.at(K::recovered, 1), 230 * S, 231 * S) && c3.at(K::recovered, 1) > c3.at(K::lead_clamp, 4));
+
+    // (5) What the review's surviving mutants left unpinned (its T3-T9, T11, T12).
+    Src gw = b;
+    gw.behind.push_back({200, 220});
+    gw.quiet = {{150, 165}};
+    const RelapseRun g3 = relapse_drive("held, the reference silent 150-165 s, PTS behind again 200-220 s",
+                                        program(280, 50000, 81, gw), dflt, none, is_audio);
+    CHECK("vstc hold review 3: a give-way after the fault (the reference silent 150-165 s) recovers at once (160 s) "
+          "and its recovery arms: the relapse at 205 s holds, waiting lead_retry_ns",
+          g3.holds.size() == 2 && g3.hold(0, 105 * S, 105600 * MS, {1800 * S}, 159900 * MS, 160300 * MS) &&
+              within(g3.at(K::recovered, 1), 160 * S, 160400 * MS) && g3.hold(1, 205 * S, 205600 * MS, {1800 * S}) &&
+              g3.end.held);
+    Src w0 = b;
+    w0.behind.push_back({200, 220});
+    Calls c4;
+    c4.at.push_back({130 * S, [](VirtualStc& v) { v.set_pcr_hold(0, 1800 * S); }});
+    c4.at.push_back({170 * S, [](VirtualStc& v) { v.set_pcr_hold(600 * S, 1800 * S); }});
+    const RelapseRun g4 = relapse_drive("held, the window 0 at 130 s and 10 min again at 170 s, PTS behind again "
+                                        "200-220 s",
+                                        program(280, 50000, 81, w0), dflt, c4, is_audio);
+    CHECK("vstc hold review 3: the window 0 at 130 s ends the hold and its recovery (150 s) arms; the window back at "
+          "170 s, the relapse at 205 s holds, waiting lead_retry_ns",
+          g4.holds.size() == 2 && within(g4.at(K::recovered, 1), 150 * S, 151 * S) &&
+              g4.hold(1, 205 * S, 205600 * MS, {1800 * S}) && g4.end.held);
+    Src rs = b;
+    rs.behind = {{0, 40}, {100, 140}, {200, 220}};
+    rs.jump_at = 110;
+    rs.jump_ns = 10 * S;
+    const RelapseRun g5 = relapse_drive("held, every PID +10 s at 110 s, the fault on to 140 s, again 200-220 s",
+                                        program(280, 50000, 81, rs), dflt, none, is_audio);
+    CHECK("vstc hold review 3: a restart in a held episode, the fault on to 140 s: recovered at 170 s, armed as never "
+          "held: the relapse at 205 s holds, waiting lead_retry_ns, not twice it",
+          g5.holds.size() == 2 && within(g5.at(K::recovered, 1), 170 * S, 171 * S) &&
+              g5.hold(1, 205 * S, 205600 * MS, {1800 * S}) && g5.end.held);
+    Calls c6;
+    c6.at.push_back({130 * S, [](VirtualStc& v) { v.set_pcr_hold(600 * S, 0); }});
+    const RelapseRun g6 = relapse_drive("held, the retry 0 at 130 s", program(260, 50000, 81, b), dflt, c6, is_audio);
+    CHECK("vstc hold review 3: a retry of 0 set live keeps the hold: held to the end, its wait 1800 s then 0",
+          g6.holds.size() == 1 && g6.hold(0, 105 * S, 105600 * MS, {1800 * S, 0}) && g6.end.held &&
+              g6.end.hold_retry_ns == 0);
+    Src rq = b;
+    rq.ref_quiet = 150;
+    const RelapseRun g7 = relapse_drive("held, the reference silent from 150 s, a PCR every 600 ms, video on",
+                                        program(260, 50000, 81, [&](int pid, int64_t t) {
+                                            Shape s = rq(pid, t);
+                                            if (pid == PCR_PID && t >= 150 * S && t % (600 * MS) != 0) s.drop = true;
+                                            return s;
+                                        }),
+                                        dflt, none, is_audio);
+    CHECK("vstc hold review 3: the reference silent, a PCR every 600 ms and video on: the PES are the program seen, "
+          "the hold gives way 10 s on",
+          g7.holds.size() == 1 && g7.hold(0, 105 * S, 105600 * MS, {1800 * S}, 159900 * MS, 160900 * MS));
+    bool seen = true;
+    for (int64_t every : {400 * MS, 600 * MS}) {
+        VirtualStc v(ClockLockConfig(), dflt);
+        Fnv f;
+        drive(v, program(260, 50000, 81, [&](int pid, int64_t t) {
+                  Shape s = b(pid, t);
+                  if (t >= 150 * S && (pid != PCR_PID || t % every != 0)) s.drop = true;
+                  return s;
+              }),
+              f, [&](const Pkt&, const VirtualStc::Mapping&) {}, is_audio);
+        const VirtualStc::Stats s = v.stats();
+        const std::vector<StcEvent> ev = fold_events(v, f);
+        g_all.add((int64_t)f.h);
+        if (every == 400 * MS) seen = seen && !s.held && ev.size() == 4 && within(rel(ev[3].house_ns), 160 * S, 161 * S);
+        else seen = seen && s.held && ev.size() == 3;
+    }
+    CHECK("vstc hold review 3: every PES silent from 150 s: a PCR every 400 ms is the program seen (the hold gives way "
+          "10 s on), one every 600 ms is not, as an outage (held on)",
+          seen);
+    bool live = true;
+    for (int64_t from : {98000 * MS, 102500 * MS}) {
+        const RelapseRun r = relapse_drive("the reference silent before the relapse",
+                                           program(200, 50000, 81, [&](int pid, int64_t t) {
+                                               Shape s = b(pid, t);
+                                               if (pid == PID_A && t >= from) s.drop = true;
+                                               return s;
+                                           }),
+                                           dflt, none, is_audio);
+        if (from == 98000 * MS) live = live && r.holds.empty();
+        else live = live && r.holds.size() == 1 && r.hold(0, 105 * S, 105600 * MS, {1800 * S}, 112400 * MS, 112800 * MS);
+    }
+    CHECK("vstc hold review 3: the reference silent 7.5 s before the relapse is not live (not held); 3 s before it "
+          "is (held, given way 10 s after its last PES)",
+          live);
+    PcrValidatorConfig r1s;
+    r1s.lead_retry_ns = 1 * S;
+    Src sev;
+    sev.behind = {{0, 40}, {100, 110}, {170, 180}, {240, 250}, {310, 320}, {380, 390}, {450, 460}, {520, 530}};
+    const RelapseRun g11 = relapse_run("retry 1 s, PTS behind every 70 s from 100 s", sev, 560, 81, r1s);
+    bool doubled = g11.holds.size() == 7;
+    for (size_t i = 0; doubled && i < 7; i++) doubled = g11.holds[i].retry == std::vector<int64_t>{(int64_t)(1LL << i) * S};
+    CHECK("vstc hold review 3: retry 1 s, a relapse every 70 s: the wait doubles at each of seven holds: 1, 2, 4, 8, "
+          "16, 32, 64 s",
+          doubled);
+    PcrValidatorConfig r60;
+    r60.lead_retry_ns = 60 * S;
+    std::vector<Pkt> pk = program(260, 50000, 81, b);
+    for (size_t i = 7; i < pk.size(); i += 7) pk[i].h = pk[i - 1].h - 3 * MS;
+    const RelapseRun g12 = relapse_drive("retry 60 s, every 7th arrival 3 ms before the one before it", pk, r60, none,
+                                         is_audio);
+    CHECK("vstc hold review 3: every 7th arrival 3 ms before the one before it: the hold still retries 60 s clean "
+          "(180 s)",
+          g12.holds.size() == 1 && g12.hold(0, 105 * S, 105600 * MS, {60 * S}, 180 * S, 181 * S));
+}
+
+// Bell-shaped jitter, 0-12 ms (three uniform 0-4 ms terms, a hash of the PID and the send time): a PES as
+// early as the floor's is rare, so the floor grows old by itself.
+int64_t bell(int pid, int64_t t) {
+    uint64_t x = (uint64_t)t * 0x9E3779B97F4A7C15ULL ^ ((uint64_t)pid * 0xC2B2AE3D27D4EB4FULL);
+    int64_t d = 0;
+    for (int i = 0; i < 3; i++) {
+        x ^= x >> 33;
+        x *= 0xFF51AFD7ED558CCDULL;
+        x ^= x >> 29;
+        d += (int64_t)(x % 4000000);
+    }
+    return d;
+}
+
+// Review 4: the restart test's floor carried PES to PES at the reference lock's rate of the moment. A
+// relock's first fit can step that rate by up to rate_max_ppm, and the span back to an old floor rescaled
+// by the step read as a restart one way and hid one the other. Then the floor's known limits, the held
+// clamp's release, and the floor's rate term. Held from 105 s unless stated (PTS behind 0-40 and 100-120 s).
+void test_vstc_hold_review4() {
+    const PcrValidatorConfig dflt;
+    auto none = [](VirtualStc&, const Pkt&) {};
+    Src b;
+    b.behind = {{0, 40}, {100, 120}};
+
+    // (1) A 1 s delivery stall at `at` s (stamped when sent) relocks the reference lock, and the path's delay
+    // then moving `ramp` us a second for 60 s is the rate of its first fit, about 30 s on. `rise`: the delay
+    // that much higher from 150 s for good, the floor left behind it; `jitter`: bell() on top; every PID
+    // `jump` on from `jump_at` (ns, -1: none).
+    auto stall_ramp = [&](int64_t rise, int64_t at, int64_t ramp, bool jitter, int64_t jump_at, int64_t jump) {
+        return [=](int pid, int64_t t) {
+            Shape s = b(pid, t);
+            if (t >= 150 * S) s.net_ns = rise;
+            if (jitter) s.net_ns += bell(pid, t);
+            const Shape q = queued_at(pid, t, at * S, 1 * S, 100 * MS);
+            s.mux_ns = q.mux_ns;
+            s.pcr_ns += q.pcr_ns;
+            if (t >= at * S) s.net_ns += std::min(t - at * S, 60 * S) / MS * ramp;
+            if (jump_at >= 0 && t >= jump_at) (pid == PCR_PID ? s.pcr_ns : s.pts_ns) += jump;
+            return s;
+        };
+    };
+    const RelapseRun f2 = relapse_drive("held, the delay +100 ms from 150 s, a 1 s stall at 1000 s, then rising 1 ms "
+                                        "a second for 60 s",
+                                        program(1260, 50000, 81, stall_ramp(100 * MS, 1000, 1000, false, -1, 0)),
+                                        dflt, none, is_audio);
+    const RelapseRun f3 = relapse_drive("held, bell-shaped jitter, a 1 s stall at 1200 s, then the delay rising 1 ms "
+                                        "a second for 60 s",
+                                        program(1460, 50000, 81, stall_ramp(0, 1200, 1000, true, -1, 0)), dflt, none,
+                                        is_audio);
+    CHECK("vstc hold review 4: a stall relocking the reference lock, then the delay rising 1 ms a second, is no "
+          "restart, whether the floor is old from a lasting rise or by itself (bell-shaped jitter): held to the end "
+          "(before, the first fit's rate over the span back to the floor gave way at 1031 s and 1231 s)",
+          f2.holds.size() == 1 && f2.hold(0, 105 * S, 105600 * MS, {1800 * S}) && f2.end.held &&
+              f3.holds.size() == 1 && f3.hold(0, 105 * S, 105600 * MS, {1800 * S}) && f3.end.held);
+    const RelapseRun d1 = relapse_drive("held, the delay +100 ms from 150 s, a 1 s stall at 1000 s, then falling 1 ms "
+                                        "a second, every PID +1.2 s at 1045 s",
+                                        program(1160, 50000, 81,
+                                                stall_ramp(100 * MS, 1000, -1000, false, 1045 * S, 1200 * MS)),
+                                        dflt, none, is_audio);
+    const RelapseRun d0 = relapse_drive("held, the delay +100 ms from 150 s, a 1 s stall at 1000 s, then falling 1 ms "
+                                        "a second",
+                                        program(1160, 50000, 81, stall_ramp(100 * MS, 1000, -1000, false, -1, 0)),
+                                        dflt, none, is_audio);
+    CHECK("vstc hold review 4: ... the delay falling instead, a restart after the fit is seen at once: every PID "
+          "+1.2 s at 1045 s gives way there (before, missed: held to the end); with no restart, held to the end",
+          d1.holds.size() == 1 && d1.hold(0, 105 * S, 105600 * MS, {1800 * S}, 1045 * S, 1045200 * MS) &&
+              !d1.end.held && d0.holds.size() == 1 && d0.hold(0, 105 * S, 105600 * MS, {1800 * S}) && d0.end.held);
+
+    // (2) Known limits, pinned. How far the stream runs behind its floor hides a forward restart up to that
+    // plus leap_ns: one reference PES 400 ms early at 150 s is the floor from then on.
+    auto early = [&](int64_t jump) {
+        Src j = b;
+        j.jump_at = 200;
+        j.jump_ns = jump;
+        return [=](int pid, int64_t t) {
+            Shape s = j(pid, t);
+            if (pid == PID_A && t == 150 * S) s.pts_ns += 400 * MS;
+            return s;
+        };
+    };
+    const RelapseRun e1 = relapse_drive("held, one reference PES 400 ms early at 150 s, every PID +800 ms at 200 s",
+                                        program(300, 50000, 81, early(800 * MS)), dflt, none, is_audio);
+    const RelapseRun e2 = relapse_drive("held, one reference PES 400 ms early at 150 s, every PID +1 s at 200 s",
+                                        program(300, 50000, 81, early(1 * S)), dflt, none, is_audio);
+    CHECK("vstc hold review 4: a known limit: one reference PES 400 ms early hides a forward restart up to 900 ms "
+          "after it: every PID +800 ms at 200 s keeps the hold, +1 s ends it there",
+          e1.holds.size() == 1 && e1.end.held && e2.holds.size() == 1 &&
+              e2.hold(0, 105 * S, 105600 * MS, {1800 * S}, 200 * S, 200100 * MS) && !e2.end.held);
+    // A delay building slowly enough for the reference lock to take it as the source's rate (that rate is
+    // clamped at rate_max_ppm, 1 ms a second) is no PES behind the floor, so its flush reads as a restart.
+    const RelapseRun s1 = relapse_drive("held, the delay building to 800 ms over 200-1200 s, flushed at 1300 s",
+                                        program(1340, 50000, 81, queued(b, 200, 1200, 800 * MS, 0, 1300)), dflt,
+                                        none, is_audio);
+    const RelapseRun s2 = relapse_drive("held, the delay building to 2 s over 200-1200 s, flushed at 1300 s",
+                                        program(1340, 50000, 81, queued(b, 200, 1200, 2 * S, 0, 1300)), dflt, none,
+                                        is_audio);
+    CHECK("vstc hold review 4: a known limit: a delay building 800 ms over 1000 s and flushed reads as a restart (the "
+          "hold gives way at the flush); built 2 ms a second, faster than the lock follows, held to the end",
+          s1.holds.size() == 1 && s1.hold(0, 105 * S, 105600 * MS, {1800 * S}, 1300 * S, 1301 * S) && !s1.end.held &&
+              s2.holds.size() == 1 && s2.hold(0, 105 * S, 105600 * MS, {1800 * S}) && s2.end.held);
+
+    // (3) The held clamp's release: the PID maps under the reference line again once it has been within
+    // lead_clamp_ns of that line for recover_ns since it last was not. One video PES 6 s on at each of `at`
+    // (s), the video `extra` further ahead from 150 s for good. Returns the send time of the first video PES
+    // after the last of them that maps over 200 ms ahead of its arrival (-1: none), and its lead.
+    auto back = [&](const char* label, std::initializer_list<int64_t> at, int64_t extra, int64_t& lead) {
+        VirtualStc v(ClockLockConfig(), dflt);
+        Fnv f;
+        const std::vector<int64_t> glitch(at);
+        int64_t when = -1;
+        drive(v, program(330, 50000, 81, [&](int pid, int64_t t) {
+                  Shape s = b(pid, t);
+                  if (pid != PID_V) return s;
+                  for (const int64_t g : glitch)
+                      if (t >= g * S && t < g * S + 40 * MS) s.pts_ns += 6 * S;
+                  if (t >= 150 * S) s.pts_ns += extra;
+                  return s;
+              }),
+              f, [&](const Pkt& p, const VirtualStc::Mapping& m) {
+                  if (when < 0 && p.pid == PID_V && m.valid && p.t >= glitch.back() * S + 40 * MS &&
+                      m.house_ns - p.h > 200 * MS) {
+                      when = p.t;
+                      lead = m.house_ns - p.h;
+                  }
+              }, is_audio);
+        print_events(label, fold_events(v, f));
+        g_all.add((int64_t)f.h);
+        std::printf("  %s: under the reference line again at %.3f s, lead %.1f ms\n", label, when / 1e9, lead / 1e6);
+        return when;
+    };
+    int64_t l1 = 0, l2 = 0, l3 = 0;
+    const int64_t w1 = back("held, one video PES 6 s on at 150 s and at 170 s", {150, 170}, 0, l1);
+    const int64_t w2 = back("held, one video PES 6 s on at 150 s, the video 3.3 s further ahead from 150 s", {150},
+                            3300 * MS, l2);
+    const int64_t w3 = back("held, one video PES 6 s on at 150 s, the video 3.7 s further ahead from 150 s", {150},
+                            3700 * MS, l3);
+    CHECK("vstc hold review 4: a clamped PID maps under the reference line recover_ns after it was last past "
+          "lead_clamp_ns: glitches at 150 and 170 s, at 200 s; one at 150 s and the video 3.3 s further ahead (about "
+          "3.7 s ahead of its arrival, within lead_clamp_ns), at 180 s; 3.7 s further (past it), never",
+          within(w1, 200 * S, 200100 * MS) && within(w2, 180 * S, 180100 * MS) && l2 > 3600 * MS && l2 < 3800 * MS &&
+              w3 < 0);
+
+    // (4) The floor carried at the lock's rate: a source clock 500 ppm slow. Without the rate term the stream
+    // would sink 0.5 ms a second under its floor and hide a forward restart up to that plus leap_ns (by
+    // 1000 s, about 1 s).
+    Src sl = b;
+    sl.jump_at = 1000;
+    sl.jump_ns = 700 * MS;
+    const RelapseRun k1 = relapse_drive("held, the source 500 ppm slow, every PID +700 ms at 1000 s",
+                                        program(1060, 500000, 81, sl), dflt, none, is_audio);
+    CHECK("vstc hold review 4: the floor is carried at the reference lock's rate: the source 500 ppm slow, every PID "
+          "+700 ms at 1000 s gives way there",
+          k1.holds.size() == 1 && k1.hold(0, 105 * S, 105600 * MS, {1800 * S}, 1000 * S, 1001 * S) && !k1.end.held);
 }
 
 // B-86: program()'s PCR on every 20th slot only, a steady 2 s PCR (vMix's), and none in
@@ -3573,6 +4769,14 @@ int main(int argc, char** argv) {
     test_vstc_stream_lead();
     test_vstc_recovery();
     test_vstc_relapse();
+    test_vstc_hold_retry();
+    test_vstc_hold_live();
+    test_vstc_hold_give_way();
+    test_vstc_hold_seen();
+    test_vstc_hold_arrival();
+    test_vstc_hold_window();
+    test_vstc_hold_review3();
+    test_vstc_hold_review4();
     test_vstc_sparse();
     test_vstc_straddle();
     test_vstc_map_pcr();

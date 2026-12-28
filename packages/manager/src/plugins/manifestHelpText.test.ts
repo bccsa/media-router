@@ -105,7 +105,7 @@ describe('plugin manifest help text', () => {
         ]);
     });
 
-    it('pins Timing Mode and Trust Tolerance, one wording on the three network ingests, and the amended Smoothing Cooldown (WI-P5-11)', () => {
+    it('pins Timing Mode and Trust Tolerance, one wording on the three network ingests, the amended Smoothing Cooldown (WI-P5-11) and the PCR hold (B-270)', () => {
         const injected = loadInjected();
         const wording = (key: string) => {
             const seen = new Map<string, string[]>();
@@ -126,7 +126,12 @@ describe('plugin manifest help text', () => {
             'Trust Tolerance|How far transit may exceed the link latency before Trust falls back to Restamp.':
                 NET,
         });
-        for (const key of ['timingMode', 'trustToleranceMs']) {
+        for (const key of [
+            'timingMode',
+            'trustToleranceMs',
+            'pcrHoldWindowMin',
+            'pcrHoldRetryMin',
+        ]) {
             for (const dir of NET) {
                 expect((injected.get(dir)![key].description as string).length).toBeLessThanOrEqual(
                     MAX_DESCRIPTION,
@@ -138,5 +143,14 @@ describe('plugin manifest help text', () => {
         expect(cooldown[0]).toMatch(
             /^Smoothing Cooldown\|While restamping, adds latency only when this input's stream is bursty /,
         );
+        // The PCR hold's two settings: one wording each, on the three network ingests only.
+        for (const [key, title] of [
+            ['pcrHoldWindowMin', 'PCR Hold Window'],
+            ['pcrHoldRetryMin', 'PCR Hold Retry'],
+        ]) {
+            const seen = wording(key);
+            expect(Object.values(seen)).toEqual([NET]);
+            expect(Object.keys(seen)[0].startsWith(`${title}|`)).toBe(true);
+        }
     });
 });

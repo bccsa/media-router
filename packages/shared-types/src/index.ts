@@ -754,8 +754,9 @@ export interface PluginManifest {
     uploads?: UploadsPolicy;
     /**
      * An ingest's timing (house-clock WI-P1-9): the engine's loader and the manager's registry
-     * inject Ingest Offset, Per-PID Trim when `pidTrims` is set and Smoothing Cooldown when
-     * `pcrLock` is, into `configSchema`. An egress (`role: 'egress'`) gains none (WI-P5-10).
+     * inject Ingest Offset, Per-PID Trim when `pidTrims` is set, Smoothing Cooldown and the PCR
+     * Hold Window and Retry (B-270) when `pcrLock` is, and Timing Mode and Trust Tolerance when
+     * `trust` is, into `configSchema`. An egress (`role: 'egress'`) gains none (WI-P5-10).
      */
     timing?: ManifestTiming | EgressManifestTiming;
 }

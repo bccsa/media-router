@@ -2,6 +2,8 @@ import { describe, it, expect } from 'vitest';
 import {
     DECODE_BYPASS_PPM,
     INGEST_OFFSET_KEY,
+    PCR_HOLD_RETRY_KEY,
+    PCR_HOLD_WINDOW_KEY,
     PID_TRIMS_KEY,
     SMOOTHING_COOLDOWN_KEY,
     TIMING_MODE_KEY,
@@ -26,8 +28,10 @@ import {
 } from './testing/ingestTimingFixtures.js';
 
 const MIN = 60_000 * MS;
+// The PCR hold's defaults (B-270): a 10 min relapse window, a 30 min first retry.
+const HOLD = `pcr-hold-window-ns=${10 * MIN} pcr-hold-retry-ns=${30 * MIN}`;
 // The default cooldown, 5 min: B-95's 300 s.
-const STC = `mrtsrestamp name=restamp clock-mode=stc smoothing-cooldown-ns=${5 * MIN}`;
+const STC = `mrtsrestamp name=restamp clock-mode=stc smoothing-cooldown-ns=${5 * MIN} ${HOLD}`;
 
 describe('buildRestamp', () => {
     it('a network ingest: STC mode, O and the trims in ns, in PID order', () => {
@@ -41,13 +45,18 @@ describe('buildRestamp', () => {
         expect(buildRestamp({ mode: 'stc', pidTrimsMs: {} })).toBe(`${STC} offset-ns=0`);
     });
 
-    it('a capture: fixed mode, and the base time for the video-encoder; no clock lock, no cooldown', () => {
+    it('a capture: fixed mode, and the base time for the video-encoder; no clock lock, no cooldown or PCR hold', () => {
         expect(buildRestamp({ mode: 'fixed', offsetMs: -20 })).toBe(
             'mrtsrestamp name=restamp clock-mode=fixed offset-ns=-20000000',
         );
-        expect(buildRestamp({ mode: 'fixed', smoothingCooldownMin: 2 })).toBe(
-            'mrtsrestamp name=restamp clock-mode=fixed offset-ns=0',
-        );
+        expect(
+            buildRestamp({
+                mode: 'fixed',
+                smoothingCooldownMin: 2,
+                pcrHoldWindowMin: 20,
+                pcrHoldRetryMin: 60,
+            }),
+        ).toBe('mrtsrestamp name=restamp clock-mode=fixed offset-ns=0');
         expect(buildRestamp({ mode: 'fixed', addBaseTime: true, name: 'rs' })).toBe(
             'mrtsrestamp name=rs clock-mode=fixed add-base-time=true offset-ns=0',
         );
@@ -75,13 +84,49 @@ describe('buildRestamp', () => {
         expect(cooldown(90)).toBe(String(60 * MIN));
         expect(cooldown(-5)).toBe('0');
         expect(buildRestamp({ mode: 'stc', smoothingCooldownMin: 10, offsetMs: 5 })).toBe(
-            `mrtsrestamp name=restamp clock-mode=stc smoothing-cooldown-ns=${10 * MIN} offset-ns=5000000`,
+            `mrtsrestamp name=restamp clock-mode=stc smoothing-cooldown-ns=${10 * MIN} ${HOLD} offset-ns=5000000`,
         );
     });
 
-    it('anything but a finite number is the default 5 min', () => {
-        for (const smoothingCooldownMin of [undefined, null, '2', NaN, Infinity, -Infinity, {}]) {
-            expect(buildRestamp({ mode: 'stc', smoothingCooldownMin })).toBe(`${STC} offset-ns=0`);
+    it('the PCR hold in ns after the cooldown: the window clamped to 0-120 min, the retry to 0-24 h; 0 is never (B-270)', () => {
+        const term = (o: Record<string, unknown>, key: string) =>
+            buildRestamp({ mode: 'stc', ...o }).replace(new RegExp(`.* ${key}=(\\d+) .*`), '$1');
+        const window = (pcrHoldWindowMin: unknown) =>
+            term({ pcrHoldWindowMin }, 'pcr-hold-window-ns');
+        const retry = (pcrHoldRetryMin: unknown) => term({ pcrHoldRetryMin }, 'pcr-hold-retry-ns');
+        expect(window(20)).toBe(String(20 * MIN));
+        expect(window(0.5)).toBe(String(30_000 * MS));
+        expect(window(0)).toBe('0');
+        expect(window(120)).toBe(String(120 * MIN));
+        expect(window(121)).toBe(String(120 * MIN));
+        expect(window(-1)).toBe('0');
+        expect(retry(45)).toBe(String(45 * MIN));
+        expect(retry(0)).toBe('0');
+        expect(retry(1440)).toBe(String(1440 * MIN));
+        expect(retry(5000)).toBe(String(1440 * MIN));
+        expect(retry(-30)).toBe('0');
+        expect(
+            buildRestamp({
+                mode: 'stc',
+                smoothingCooldownMin: 2,
+                pcrHoldWindowMin: 15,
+                pcrHoldRetryMin: 60,
+                offsetMs: 5,
+            }),
+        ).toBe(
+            `mrtsrestamp name=restamp clock-mode=stc smoothing-cooldown-ns=${2 * MIN} ` +
+                `pcr-hold-window-ns=${15 * MIN} pcr-hold-retry-ns=${60 * MIN} offset-ns=5000000`,
+        );
+    });
+
+    it('anything but a finite number is the default: the cooldown 5 min, the window 10, the retry 30', () => {
+        for (const v of [undefined, null, '2', NaN, Infinity, -Infinity, {}]) {
+            expect(buildRestamp({ mode: 'stc', smoothingCooldownMin: v })).toBe(
+                `${STC} offset-ns=0`,
+            );
+            expect(buildRestamp({ mode: 'stc', pcrHoldWindowMin: v, pcrHoldRetryMin: v })).toBe(
+                `${STC} offset-ns=0`,
+            );
         }
     });
 
@@ -250,6 +295,33 @@ describe('applyIngestTimingLiveUpdate', () => {
             ['restamp', 'smoothing-cooldown-ns', 0],
             ['restamp', 'smoothing-cooldown-ns', 60 * MIN],
             ['restamp', 'smoothing-cooldown-ns', 5 * MIN],
+        ]);
+    });
+
+    it('the PCR hold: each key to its own property in ns, clamped, junk the default; one key sets one (B-270)', async () => {
+        const m = control();
+        for (const v of [20, 0, 500, 'x']) {
+            await applyIngestTimingLiveUpdate(m, { [PCR_HOLD_WINDOW_KEY]: v });
+        }
+        for (const v of [60, 0, 2000, null]) {
+            await applyIngestTimingLiveUpdate(m, { [PCR_HOLD_RETRY_KEY]: v });
+        }
+        await applyIngestTimingLiveUpdate(
+            m,
+            { [PCR_HOLD_WINDOW_KEY]: 5, [PCR_HOLD_RETRY_KEY]: 15 },
+            'rs',
+        );
+        expect(m.calls).toEqual([
+            ['restamp', 'pcr-hold-window-ns', 20 * MIN],
+            ['restamp', 'pcr-hold-window-ns', 0],
+            ['restamp', 'pcr-hold-window-ns', 120 * MIN],
+            ['restamp', 'pcr-hold-window-ns', 10 * MIN],
+            ['restamp', 'pcr-hold-retry-ns', 60 * MIN],
+            ['restamp', 'pcr-hold-retry-ns', 0],
+            ['restamp', 'pcr-hold-retry-ns', 1440 * MIN],
+            ['restamp', 'pcr-hold-retry-ns', 30 * MIN],
+            ['rs', 'pcr-hold-window-ns', 5 * MIN],
+            ['rs', 'pcr-hold-retry-ns', 15 * MIN],
         ]);
     });
 

@@ -9,6 +9,12 @@ export const INGEST_OFFSET_KEY = 'ingestOffsetMs';
 export const PID_TRIMS_KEY = 'pidTrimsMs';
 /** How long a burst-raised clock line holds before it may come down (B-95's hold), in minutes. */
 export const SMOOTHING_COOLDOWN_KEY = 'smoothingCooldownMin';
+/** A lead relapse this soon after a recovery holds the program on its reference PID's timing
+ *  (B-270), in minutes. */
+export const PCR_HOLD_WINDOW_KEY = 'pcrHoldWindowMin';
+/** How long a held program's PCR must run clean, outages excluded, before it is tried again,
+ *  doubled at each relapse after a retry (B-270), in minutes. */
+export const PCR_HOLD_RETRY_KEY = 'pcrHoldRetryMin';
 /** Restamp or Trust at a network ingest (plan ch. 9 part 4.8, WI-P5-11). */
 export const TIMING_MODE_KEY = 'timingMode';
 /** τ: how far transit may pass L before Trust falls back, in ms (§13.1 Q12). */
@@ -25,6 +31,12 @@ export const PID_TRIM_MAX_MS = 2_000;
 /** B-95's 300 s (the owner, 2026-10-23); 0 turns smoothing off. */
 export const SMOOTHING_COOLDOWN_DEFAULT_MIN = 5;
 export const SMOOTHING_COOLDOWN_MAX_MIN = 60;
+/** B-270's 10 min relapse window; 0 never holds. */
+export const PCR_HOLD_WINDOW_DEFAULT_MIN = 10;
+export const PCR_HOLD_WINDOW_MAX_MIN = 120;
+/** B-270's 30 min first wait; 0 never retries. At most a day, the cap its doubling stops at. */
+export const PCR_HOLD_RETRY_DEFAULT_MIN = 30;
+export const PCR_HOLD_RETRY_MAX_MIN = 1440;
 
 /** A manifest's `"timing"` field. */
 export interface ManifestTiming {
@@ -61,7 +73,8 @@ export function parseManifestTiming(value: unknown): ManifestTiming | EgressMani
 }
 
 /** A copy of `schema` with Timing Mode and Trust Tolerance when `trust` is set, Ingest Offset,
- *  Per-PID Trim when `pidTrims` is set and Smoothing Cooldown when `pcrLock` is. */
+ *  Per-PID Trim when `pidTrims` is set, and Smoothing Cooldown, PCR Hold Window and PCR Hold
+ *  Retry when `pcrLock` is. */
 export function withIngestTimingSettings(
     schema: Record<string, unknown>,
     { pidTrims, pcrLock, trust }: Pick<ManifestTiming, 'pidTrims' | 'pcrLock' | 'trust'>,
@@ -145,6 +158,31 @@ export function withIngestTimingSettings(
             // wherever the STC mapping runs, not in Trust itself (WI-P5-11, S6).
             description:
                 "While restamping, adds latency only when this input's stream is bursty (packets arriving in bursts, as through some relays). The input then runs at its bursts' height and comes back down no sooner than this long after the last burst, instead of skipping and re-syncing after every burst. A steady stream gets no added latency. Set it longer than the time between bursts; 0 turns smoothing off.",
+        };
+        // B-270: a sender whose PCR runs ahead of its own PTS on a busy picture (a vMix sender)
+        // relapses minutes after each recovery; the hold stops the back-and-forth. Like the
+        // cooldown it acts wherever the STC mapping runs, so it is never greyed in Trust.
+        properties[PCR_HOLD_WINDOW_KEY] = {
+            type: 'number',
+            default: PCR_HOLD_WINDOW_DEFAULT_MIN,
+            minimum: 0,
+            maximum: PCR_HOLD_WINDOW_MAX_MIN,
+            'x-unit': 'min',
+            'x-live': true,
+            title: 'PCR Hold Window',
+            description:
+                'If the PCR runs ahead of the PTS again this soon after recovering, the input stays on PTS timing (held). 0 never holds.',
+        };
+        properties[PCR_HOLD_RETRY_KEY] = {
+            type: 'number',
+            default: PCR_HOLD_RETRY_DEFAULT_MIN,
+            minimum: 0,
+            maximum: PCR_HOLD_RETRY_MAX_MIN,
+            'x-unit': 'min',
+            'x-live': true,
+            title: 'PCR Hold Retry',
+            description:
+                'Clean time (outages excluded) before a held input goes back to the PCR; doubles if it fails again. 0 never retries.',
         };
     }
     return { ...schema, properties };

@@ -1,6 +1,11 @@
 <script setup lang="ts">
 import { computed, ref, watch, onBeforeUnmount } from 'vue';
-import { INGEST_OFFSET_KEY, SMOOTHING_COOLDOWN_KEY } from '@media-router/shared-types';
+import {
+    INGEST_OFFSET_KEY,
+    PCR_HOLD_RETRY_KEY,
+    PCR_HOLD_WINDOW_KEY,
+    SMOOTHING_COOLDOWN_KEY,
+} from '@media-router/shared-types';
 import MrInput from '@/components/common/MrInput.vue';
 import MrSelect from '@/components/common/MrSelect.vue';
 import MrMultiSelect from '@/components/common/MrMultiSelect.vue';
@@ -59,9 +64,14 @@ function isLocked(field: FormField): boolean {
 }
 
 // Every typed box writes once, at Enter or on leaving it, after its field's rules (B-104): a live
-// write of the Ingest Offset is a gap or a drop on the stream (§5.5). These two show their unit
-// beside the box; other number fields keep the bare box.
-const UNIT_BESIDE_KEYS: readonly string[] = [INGEST_OFFSET_KEY, SMOOTHING_COOLDOWN_KEY];
+// write of the Ingest Offset is a gap or a drop on the stream (§5.5). The ingest timing fields
+// below show their unit beside the box; other number fields keep the bare box.
+const UNIT_BESIDE_KEYS: readonly string[] = [
+    INGEST_OFFSET_KEY,
+    SMOOTHING_COOLDOWN_KEY,
+    PCR_HOLD_WINDOW_KEY,
+    PCR_HOLD_RETRY_KEY,
+];
 
 /**
  * Plugin id for the current module. Needed so the upload widget can scope

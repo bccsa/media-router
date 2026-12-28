@@ -35,6 +35,8 @@ enum {
     PROP_OFFSET_NS,
     PROP_PID_TRIMS,
     PROP_SMOOTHING_COOLDOWN_NS,
+    PROP_PCR_HOLD_WINDOW_NS,
+    PROP_PCR_HOLD_RETRY_NS,
     PROP_STATS_INTERVAL_MS,
     PROP_TRACE_LOCATION,
     PROP_TIMING_MODE,
@@ -49,6 +51,9 @@ enum {
 #define MAX_LATENCY_MS 60000             /* L and tau: past the 60 s a stamp may be off (B-203) */
 /* The ingest's Smoothing Cooldown: up to its 60 min; the default is the core's 300 s. */
 static const gint64 MAX_SMOOTHING_COOLDOWN_NS = 3600 * GST_SECOND;
+/* The ingest's PCR Hold Window and Retry (B-270): up to a day, where the retry stops doubling; the
+ * defaults are the core's 10 and 30 min. */
+static const gint64 MAX_PCR_HOLD_NS = 86400 * GST_SECOND;
 /* OQ-17: during an outage a marker at detection, then every 250 ms. */
 static const gint64 OUTAGE_MARK_NS = 250 * GST_MSECOND;
 /* The task's longest sleep: it recomputes its deadlines at least this often. */
@@ -117,12 +122,13 @@ struct _GstMrtsRestamp {
     gchar* pid_trims;
     std::map<int, int64_t>* trims;
     gint64 smoothing_cooldown_ns;
+    gint64 pcr_hold_window_ns, pcr_hold_retry_ns;
     gchar* trace_location;
     gint timing_mode;
     guint transport_latency_ms, trust_tolerance_ms;
     gchar* house_clock;
     mrts::ClockDecl* clock;                 // house_clock parsed
-    gboolean edits_pending, cooldown_pending, trace_pending;
+    gboolean edits_pending, cooldown_pending, pcr_hold_pending, trace_pending;
     gboolean mode_pending, latency_pending, tolerance_pending, clock_pending;
     std::atomic<bool> dirty;
     std::atomic<guint> stats_interval_ms;
@@ -346,8 +352,10 @@ static void restamp_build(GstMrtsRestamp* self) {
     cfg.offset_ns = self->offset_ns;
     cfg.trims_ns = *self->trims;
     cfg.clock.step_fall_hold_ns = self->smoothing_cooldown_ns;
+    cfg.pcr.lead_relapse_ns = self->pcr_hold_window_ns;
+    cfg.pcr.lead_retry_ns = self->pcr_hold_retry_ns;
     self->run_arrival = self->arrival;
-    self->edits_pending = self->cooldown_pending = FALSE;
+    self->edits_pending = self->cooldown_pending = self->pcr_hold_pending = FALSE;
     self->trace_pending = TRUE;   // the trace of this run opens below
     /* Trust's settings go through the setters at the first buffer, on its arrival (no program yet). */
     self->mode_pending = self->latency_pending = self->tolerance_pending = self->clock_pending = TRUE;
@@ -365,10 +373,11 @@ static void restamp_apply(GstMrtsRestamp* self, gint64 now) {
     if (!self->dirty.exchange(false, std::memory_order_acq_rel)) return;
     GST_OBJECT_LOCK(self);
     const gboolean edits = self->edits_pending, cooldown = self->cooldown_pending,
-                   retrace = self->trace_pending, mode = self->mode_pending,
-                   latency = self->latency_pending, tolerance = self->tolerance_pending,
-                   clock = self->clock_pending;
-    const gint64 offset = self->offset_ns, hold = self->smoothing_cooldown_ns;
+                   pcr_hold = self->pcr_hold_pending, retrace = self->trace_pending,
+                   mode = self->mode_pending, latency = self->latency_pending,
+                   tolerance = self->tolerance_pending, clock = self->clock_pending;
+    const gint64 offset = self->offset_ns, hold = self->smoothing_cooldown_ns,
+                 window = self->pcr_hold_window_ns, retry = self->pcr_hold_retry_ns;
     std::map<int, int64_t> trims;
     if (edits) trims = *self->trims;
     const std::string path = self->trace_location ? self->trace_location : "";
@@ -376,7 +385,7 @@ static void restamp_apply(GstMrtsRestamp* self, gint64 now) {
     const gint64 l_ns = (gint64)self->transport_latency_ms * GST_MSECOND,
                  tau_ns = (gint64)self->trust_tolerance_ms * GST_MSECOND;
     const mrts::ClockDecl decl = *self->clock;
-    self->edits_pending = self->cooldown_pending = self->trace_pending = FALSE;
+    self->edits_pending = self->cooldown_pending = self->pcr_hold_pending = self->trace_pending = FALSE;
     self->mode_pending = self->latency_pending = self->tolerance_pending = self->clock_pending = FALSE;
     GST_OBJECT_UNLOCK(self);
     if (edits) {
@@ -384,6 +393,7 @@ static void restamp_apply(GstMrtsRestamp* self, gint64 now) {
         self->core->set_trims(trims);
     }
     if (cooldown) self->core->set_step_fall_hold(hold);
+    if (pcr_hold) self->core->set_pcr_hold(window, retry);
     if (retrace) restamp_set_trace(self, path);
     if (clock) self->core->set_house_clock(decl, now);
     if (latency) self->core->set_transport_latency(l_ns);
@@ -487,6 +497,7 @@ static void restamp_post_stats(GstMrtsRestamp* self) {
             (gboolean)c.cadence_warning, "rate-warning", G_TYPE_BOOLEAN, (gboolean)c.rate_warning,
             "pcr-cadence-ns", G_TYPE_INT64, (gint64)c.pcr_cadence_ns, "pcr-gap-max-ns",
             G_TYPE_INT64, (gint64)c.pcr_gap_max_ns, "held", G_TYPE_BOOLEAN, (gboolean)c.held,
+            "hold-retry-ns", G_TYPE_INT64, (gint64)c.hold_retry_ns,
             "relocks", G_TYPE_UINT64, (guint64)c.relocks,
             "epoch", G_TYPE_UINT, (guint)c.epoch, "gaps", G_TYPE_UINT64, (guint64)p.gaps,
             "gap-ns-total", G_TYPE_INT64, (gint64)p.gap_ns_total, "dropped-pes", G_TYPE_UINT64,
@@ -940,6 +951,20 @@ static void restamp_set_property(GObject* object, guint prop_id, const GValue* v
             GST_OBJECT_UNLOCK(self);
             self->dirty.store(true, std::memory_order_release);
             break;
+        case PROP_PCR_HOLD_WINDOW_NS:
+            GST_OBJECT_LOCK(self);
+            self->pcr_hold_window_ns = g_value_get_int64(value);
+            self->pcr_hold_pending = TRUE;
+            GST_OBJECT_UNLOCK(self);
+            self->dirty.store(true, std::memory_order_release);
+            break;
+        case PROP_PCR_HOLD_RETRY_NS:
+            GST_OBJECT_LOCK(self);
+            self->pcr_hold_retry_ns = g_value_get_int64(value);
+            self->pcr_hold_pending = TRUE;
+            GST_OBJECT_UNLOCK(self);
+            self->dirty.store(true, std::memory_order_release);
+            break;
         case PROP_STATS_INTERVAL_MS:
             self->stats_interval_ms.store(g_value_get_uint(value), std::memory_order_relaxed);
             break;
@@ -1049,6 +1074,16 @@ static void restamp_get_property(GObject* object, guint prop_id, GValue* value, 
             g_value_set_int64(value, self->smoothing_cooldown_ns);
             GST_OBJECT_UNLOCK(self);
             break;
+        case PROP_PCR_HOLD_WINDOW_NS:
+            GST_OBJECT_LOCK(self);
+            g_value_set_int64(value, self->pcr_hold_window_ns);
+            GST_OBJECT_UNLOCK(self);
+            break;
+        case PROP_PCR_HOLD_RETRY_NS:
+            GST_OBJECT_LOCK(self);
+            g_value_set_int64(value, self->pcr_hold_retry_ns);
+            GST_OBJECT_UNLOCK(self);
+            break;
         case PROP_STATS_INTERVAL_MS:
             g_value_set_uint(value, self->stats_interval_ms.load(std::memory_order_relaxed));
             break;
@@ -1135,13 +1170,15 @@ static void gst_mrtsrestamp_init(GstMrtsRestamp* self) {
     self->pid_trims = g_strdup("");
     self->trims = new std::map<int, int64_t>();
     self->smoothing_cooldown_ns = mrts::ClockLockConfig().step_fall_hold_ns;
+    self->pcr_hold_window_ns = mrts::PcrValidatorConfig().lead_relapse_ns;
+    self->pcr_hold_retry_ns = mrts::PcrValidatorConfig().lead_retry_ns;
     self->trace_location = NULL;
     self->timing_mode = MRTSRESTAMP_TIMING_RESTAMP;
     self->transport_latency_ms = 0;
     self->trust_tolerance_ms = DEFAULT_TRUST_TOLERANCE_MS;
     self->house_clock = g_strdup("");
     self->clock = new mrts::ClockDecl();
-    self->edits_pending = self->cooldown_pending = self->trace_pending = FALSE;
+    self->edits_pending = self->cooldown_pending = self->pcr_hold_pending = self->trace_pending = FALSE;
     self->mode_pending = self->latency_pending = self->tolerance_pending = self->clock_pending = FALSE;
     self->core = NULL;
     self->run_arrival = MRTSRESTAMP_ARRIVAL_CLOCK;
@@ -1221,6 +1258,23 @@ static void gst_mrtsrestamp_class_init(GstMrtsRestampClass* klass) {
                            "backlog rule. Live, from each program's next bucket close.",
                            0, MAX_SMOOTHING_COOLDOWN_NS, mrts::ClockLockConfig().step_fall_hold_ns,
                            live));
+    g_object_class_install_property(
+        gobject_class, PROP_PCR_HOLD_WINDOW_NS,
+        g_param_spec_int64("pcr-hold-window-ns", "PCR hold window (ns)",
+                           "stc only: the lead row failing again on its stream half (PTS behind "
+                           "the PCR) this soon after a recovery from that holds the program on its "
+                           "reference PID's timing (B-270, the ingest's PCR Hold Window); 0: never. "
+                           "Live, from each program's next degraded entry; 0 also ends a hold in "
+                           "force.",
+                           0, MAX_PCR_HOLD_NS, mrts::PcrValidatorConfig().lead_relapse_ns, live));
+    g_object_class_install_property(
+        gobject_class, PROP_PCR_HOLD_RETRY_NS,
+        g_param_spec_int64("pcr-hold-retry-ns", "PCR hold retry (ns)",
+                           "stc only: a held program retries its PCR once clean this long; a hold "
+                           "that follows a held spell waits twice the one before, up to a day "
+                           "(B-270, the ingest's PCR Hold Retry); 0: no retry. Live, a hold in "
+                           "force included.",
+                           0, MAX_PCR_HOLD_NS, mrts::PcrValidatorConfig().lead_retry_ns, live));
     g_object_class_install_property(
         gobject_class, PROP_STATS_INTERVAL_MS,
         g_param_spec_uint("stats-interval-ms", "Stats interval (ms)",

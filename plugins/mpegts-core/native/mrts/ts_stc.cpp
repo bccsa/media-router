@@ -564,6 +564,7 @@ int64_t PcrValidator::late_ns() const {
 void PcrValidator::bad(int64_t h) {
     if (!any_bad_ || h > last_bad_h_) last_bad_h_ = h;
     any_bad_ = true;
+    seen_bad_ = seen_;
 }
 
 bool PcrValidator::fail(Reason r) {
@@ -588,6 +589,7 @@ void PcrValidator::on_packet(int64_t h) {
         open_counted_ = std::max(open_counted_, crossed);
         return;
     }
+    if (gap > 0) seen_ += gap;
     const bool late = open_counted_ < crossed;
     while (open_counted_ < crossed) {   // packets keep arriving, the PCR does not
         open_counted_++;
@@ -698,12 +700,12 @@ void PcrValidator::feed_rate(int64_t fit_ppb, int64_t h) {
 
 void PcrValidator::feed_lead(int pid, int64_t arrival_ns, int64_t stream_ns) {
     Lead& l = leads_[pid];
-    if (arrival_ns != NO_LEAD) judge(l.arrival, arrival_ns, INT64_MIN, cfg_.lead_max_ns);
-    if (stream_ns != NO_LEAD) judge(l.stream, stream_ns, cfg_.lead_min_ns, INT64_MAX);
+    if (arrival_ns != NO_LEAD) judge(l.arrival, arrival_ns, INT64_MIN, cfg_.lead_max_ns, false);
+    if (stream_ns != NO_LEAD) judge(l.stream, stream_ns, cfg_.lead_min_ns, INT64_MAX, true);
 }
 
 // One half of the lead row: its 1 s median outside [lo, hi] for lead_hold_ns fails.
-void PcrValidator::judge(Window& l, int64_t lead_ns, int64_t lo, int64_t hi) {
+void PcrValidator::judge(Window& l, int64_t lead_ns, int64_t lo, int64_t hi, bool stream) {
     const int64_t t = now_;
     if (!l.w.empty() && sat_sub(t, l.w.back().first) >= cfg_.lead_hold_ns) l.bad = false;   // silent PID: start over
     l.w.push_back({t, lead_ns});
@@ -721,7 +723,8 @@ void PcrValidator::judge(Window& l, int64_t lead_ns, int64_t lo, int64_t hi) {
     }
     if (sat_sub(t, l.bad_since) >= cfg_.lead_hold_ns) {
         bad(t);
-        fail(Reason::lead);
+        stream_failed_ |= stream;
+        if (fail(Reason::lead)) lead_stream_ = stream;
     }
 }
 
@@ -761,7 +764,7 @@ const char* event_name(StcEvent::Kind k) {
 // --- VirtualStc -----------------------------------------------------------------
 
 VirtualStc::VirtualStc(const ClockLockConfig& clock, const PcrValidatorConfig& pcr)
-    : pcr_(clock), ref_(clock), val_(pcr) {}
+    : pcr_(clock), ref_(clock), val_(pcr), hold_window_ns_(pcr.lead_relapse_ns), hold_retry_ns_(pcr.lead_retry_ns) {}
 
 int64_t VirtualStc::house_in(const Epoch& e, int64_t sigma) const {
     return e.live ? lock_of(e.src).house_of(sigma) : e.line.house_of(sigma);
@@ -807,13 +810,15 @@ void VirtualStc::check_failure(int64_t h) {
 void VirtualStc::enter_degraded(int64_t h) {
     degraded_ = true;
     degraded_reason_ = val_.reason();
-    // B-270: the lead row failing again soon after it recovered is the source's mux, not a fault that
-    // passes (vMix over SRT: a PCR from a constant-rate model, sent unpaced, runs up to 0.75 s ahead of
-    // its own PTS on a busy picture). Each switch moves the timeline by that lead, a gap one way and an
-    // overlap the other, so the program keeps the reference PID's timing, which the bursts do not move.
-    if (degraded_reason_ == PcrValidator::Reason::lead && lead_recovered_ &&
-        sat_sub(h, lead_recovered_h_) <= val_.config().lead_relapse_ns)
-        held_ = true;
+    // B-270: the lead row's stream half failing again soon after it recovered is the source's mux, not
+    // a fault that passes (vMix over SRT: a PCR from a constant-rate model, sent unpaced, runs up to
+    // 0.75 s ahead of its own PTS on a busy picture). Each switch moves the timeline by that lead, a gap
+    // one way and an overlap the other, so the program keeps the reference PID's timing, which the
+    // bursts do not move, until it has been clean for the hold's wait. The arrival half is no mux fault,
+    // and a reference PID not live has no timing to keep.
+    held_ = val_.stream_failed() && lead_recovered_ && hold_window_ns_ > 0 &&
+            sat_sub(h, lead_recovered_h_) <= hold_window_ns_ && ref_live();
+    if (held_) hold_doublings_ = recovered_held_ ? std::min(hold_doublings_ + 1, 64) : 0;
     clamps_.clear();
     freeze_current();
     pcr_.relock(true);   // the bad PCR must not train it; its ε is the guess on recovery
@@ -825,19 +830,63 @@ void VirtualStc::enter_degraded(int64_t h) {
 }
 
 void VirtualStc::try_recover(int64_t sigma, int64_t h) {
-    if (held_ || !pcr_.started() || pcr_.phase() != ClockLock::Phase::locked) return;
+    if (!pcr_.started() || pcr_.phase() != ClockLock::Phase::locked) return;
+    if (held_ && !hold_over()) return;
     if (val_.clean_ns(h) < val_.config().recover_ns) return;
+    const bool arm = val_.stream_failed();   // B-270: a stream-half relapse within the window holds
     val_.clear_failure();
     degraded_ = false;
     ref_pending_ = false;
     clamps_.clear();
     open_epoch(Src::pcr, sigma, h, true);   // the estimate moved, not the timeline (B-96)
     emit(StcEvent::Kind::recovered, reason_name(degraded_reason_), h, 0);
-    if (degraded_reason_ == PcrValidator::Reason::lead) {
+    if (arm) {
         lead_recovered_ = true;
         lead_recovered_h_ = h;
+        recovered_held_ = held_;
     }
+    held_ = false;
     degraded_reason_ = PcrValidator::Reason::none;
+}
+
+// B-270: the reference PID sent a PES within lost_ns of the program seen.
+bool VirtualStc::ref_live() const {
+    return have_ref_ && sat_sub(val_.seen_ns(), ref_seen_) < ref_.config().lost_ns;
+}
+
+// B-270: a hold ends once seen clean for its wait (a retry; an outage is no clean time). It gives way
+// once its reference PID has sent nothing for 2 lost_ns of the program seen, the PCR going on: its
+// timing went with it. An outage stops both; at its end the reference PES is back within a frame.
+bool VirtualStc::hold_over() {
+    if (sat_sub(val_.seen_ns(), ref_seen_) >= 2 * ref_.config().lost_ns) {
+        give_way();
+        return true;
+    }
+    const int64_t wait = hold_wait_ns();
+    return wait > 0 && val_.seen_clean_ns() >= wait;
+}
+
+// A hold given way (its reference silent, the source restarted, or the window set to 0): the episode
+// recovers as any does (recover_ns clean) and arms the window as an episode never held, so a relapse
+// after it waits lead_retry_ns, not twice the last wait. Not held, nothing changes.
+void VirtualStc::give_way() { held_ = false; }
+
+// B-270: a new PCR PID (relock()) is judged afresh: no hold, no window, and the episode in progress
+// arms nothing unless its stream half fails again (the owner, 2026-12-11). The next hold waits
+// lead_retry_ns: the recovery that arms the window again cannot be a held episode's.
+void VirtualStc::fresh_start() {
+    held_ = lead_recovered_ = false;
+    val_.forget_stream_failure();
+}
+
+// lead_retry_ns, doubled per relapse after a retry, up to a day (a longer lead_retry_ns is its own
+// cap); 0: no retry.
+int64_t VirtualStc::hold_wait_ns() const {
+    if (hold_retry_ns_ <= 0) return 0;
+    int64_t w = hold_retry_ns_;
+    for (int i = 0; i < hold_doublings_ && w < LEAD_RETRY_MAX_NS; i++)
+        w = w > LEAD_RETRY_MAX_NS / 2 ? LEAD_RETRY_MAX_NS : w * 2;
+    return w;
 }
 
 void VirtualStc::feed_pcr(int64_t pcr27, bool discontinuity, int64_t h) {
@@ -892,24 +941,40 @@ void VirtualStc::feed_ref_pes(int pid, int64_t pts90k_unwrapped, int64_t h) {
     check_failure(h);
     pcr_.tick(h);
     const int64_t sigma = pts90k_to_ns(pts90k_unwrapped);
-    bool restart = false;
+    const int64_t leap = val_.config().leap_ns;
+    bool restart = false, restarted = false, floor = !have_ref_;
     const char* why = "";
     if (have_ref_ && pid != ref_pid_) {
-        restart = true;
+        restart = restarted = true;
         why = "ref-change";
     } else if (have_ref_) {
         const int64_t ds = sat_sub(sigma, ref_sigma_);
         const int64_t miss = sat_sub(sat_add(ds, mul_ppb(ds, ref_.ppb())), sat_sub(h, ref_h_));
-        if (miss > val_.config().leap_ns || miss < -val_.config().leap_ns) {
+        if (miss > leap || miss < -leap) {
             restart = true;
             why = "leap";
             if (degraded_) emit(StcEvent::Kind::leap, "", h, sat_sub(ds, sat_sub(h, ref_h_)));
         }
+        // B-270: a restarted source. Forward against the floor, the PES furthest ahead of its arrival
+        // since the last restart, this PES's place against it carried from the PES before at the
+        // reference lock's rate of the moment (a later step of that rate rescales nothing back to the
+        // floor, review 4). A path's delay that builds faster than that lock follows (a stall, a queue
+        // building) puts a PES behind the floor, so the loss or flush that ends one reads on the floor
+        // again, not as a leap past it; a slower build is the lock's rate, and its flush a leap. How far
+        // the stream runs behind the floor (a lasting rise in the delay, one PES early) hides a forward
+        // restart up to that plus leap_ns. Backward against the PES before: no delay moves a timeline back.
+        const int64_t ma = sat_add(behind_, miss);
+        restarted = ma > leap || ds < -leap;
+        floor = ma >= 0;
+        behind_ = ma;
     }
+    if (floor || restarted) behind_ = 0;
     have_ref_ = true;
     ref_pid_ = pid;
     ref_sigma_ = sigma;
     ref_h_ = h;
+    ref_seen_ = val_.seen_ns();
+    if (restarted) give_way();   // B-270: the restarted source's PCR gets its chance (the owner, 2026-12-11)
     bool pending = false;
     if (restart) {
         if (degraded_ && ref_.started()) {
@@ -987,8 +1052,8 @@ VirtualStc::Mapping VirtualStc::map_sigma(int pid, int64_t sigma, int64_t h, boo
         while (pl.w.front().first < sat_sub(h, LEAD_WINDOW_NS)) pl.w.pop_front();
     };
     const bool clamping = degraded_ && lead_row && pid != ref_pid_;
-    if (clamping && clamps_.count(pid)) {   // on its own envelope, whatever the reference does
-        clamp(pid, sigma, h, m);
+    if (clamping && clamps_.count(pid) && !(held_ && clamp_over(pid, sigma, h))) {
+        clamp(pid, sigma, h, m);   // on its own envelope, whatever the reference does
         if (m.valid) keep();
         return m;
     }
@@ -1059,7 +1124,8 @@ bool VirtualStc::stale(const ClockLock& lock, int64_t house, int64_t h) const {
 
 // B-8 (part 4.3): degraded, a PID further ahead of arrival than lead_clamp_ns under the
 // reference mapping leaves on its own lower envelope (lead 0 at its earliest arrival) until
-// the program recovers; a leap or a step relocks that envelope, as feed_ref_pes's.
+// the program recovers (held: see clamp_over); a leap or a step relocks that envelope, as
+// feed_ref_pes's.
 void VirtualStc::clamp(int pid, int64_t sigma, int64_t h, Mapping& m) {
     auto it = clamps_.find(pid);
     const int64_t lead = sat_sub(m.house_ns, h);   // under the reference mapping, when m is valid
@@ -1103,6 +1169,25 @@ void VirtualStc::clamp(int pid, int64_t sigma, int64_t h, Mapping& m) {
     m.valid = true;
 }
 
+// B-270: held, the program stays degraded for the hold's wait, where a clamp lasted until recovery, so
+// recover_ns once the PCR is clean (B-8). Held, a clamp also ends once its PID has mapped within
+// lead_clamp_ns under the reference line for recover_ns: one PES far ahead puts its PID off the
+// reference's timing that long, not for the hold. The PID then maps as any (and may clamp again).
+bool VirtualStc::clamp_over(int pid, int64_t sigma, int64_t h) {
+    Clamp& c = clamps_.at(pid);
+    if (!ref_.started() || sat_sub(ref_.house_of(sigma), h) > val_.config().lead_clamp_ns) {
+        c.back = false;
+        return false;
+    }
+    if (!c.back) {
+        c.back = true;
+        c.back_h = h;
+    }
+    if (sat_sub(h, c.back_h) < val_.config().recover_ns) return false;
+    clamps_.erase(pid);
+    return true;
+}
+
 void VirtualStc::tick(int64_t now_ns) {
     pcr_.tick(now_ns);
     ref_.tick(now_ns);
@@ -1116,7 +1201,13 @@ void VirtualStc::relock() {
     }
     pcr_.relock(true);
     val_.restart_pcr();
-    held_ = lead_recovered_ = false;   // a new PCR PID: judged afresh (B-270)
+    fresh_start();   // B-270
+}
+
+void VirtualStc::set_pcr_hold(int64_t window_ns, int64_t retry_ns) {
+    hold_window_ns_ = window_ns;
+    hold_retry_ns_ = retry_ns;
+    if (held_ && window_ns <= 0) give_way();   // never held: nor the hold in force
 }
 
 void VirtualStc::set_step_fall_hold(int64_t ns) {
@@ -1149,6 +1240,7 @@ VirtualStc::Stats VirtualStc::stats() {
     s.pcr_cadence_ns = val_.pcr_cadence_ns();
     s.pcr_gap_max_ns = val_.pcr_gap_max_ns();
     s.held = held_;
+    s.hold_retry_ns = held_ ? hold_wait_ns() : 0;
     const int64_t w = a.config().rate_warn_ppm * 1000;
     s.rate_warning = s.ppb > w || s.ppb < -w;
     return s;

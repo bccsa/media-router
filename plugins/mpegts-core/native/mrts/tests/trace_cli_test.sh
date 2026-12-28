@@ -304,6 +304,23 @@ printf '{"relocks": 0, "envelopeSteps": 0}\n' >"$T/none.json"
     [ "$(status "$CLI" restamp-replay "$r" --quiet --config clock.step_ns=50000000 --expect "$T/none.json")" = 0 ] &&
     [ "$(status "$CLI" restamp-replay "$r" --quiet --config pcr.step_ns=50000000)" = 2 ]
 check "restamp-replay: --config sets the clock's constants (step_falls, clock.step_ns; pcr. has none)" $?
+# B-270: audio sent 700 ms late at 10-50 s and 110-130 s (stamps kept: its PTS 300 ms behind its PCR) fails
+# the lead row twice, the second a relapse: held. The stats lines end on held, then hold-retry-ns (the wait,
+# lead_retry_ns); lead_retry_ns 60 s retries the PCR 60 s clean; lead_relapse_ns 0 never holds.
+"$GEN" --trace -o "$T/hold.stct" --seed 3 --duration 240 --pids v,a1 --late a1:10:50:700 --late a1:110:130:700 &&
+    "$CLI" restamp-replay "$T/hold.stct" >"$T/hold.out" && grep -q '"degraded":2,"recovered":1,' "$T/hold.out" &&
+    grep '"msg":"mrtsrestamp-stats"' "$T/hold.out" | tail -n 1 | grep '"state":"degraded",' |
+    grep -q ',"held":true,"hold-retry-ns":1800000000000}$' &&
+    "$CLI" restamp-replay "$T/hold.stct" --config lead_retry_ns=60000000000 >"$T/hold60.out" &&
+    grep -q ',"held":true,"hold-retry-ns":60000000000}$' "$T/hold60.out" &&
+    grep -q '"degraded":2,"recovered":2,.*"finalState":"locked"' "$T/hold60.out" &&
+    grep '"kind":"recovered"' "$T/hold60.out" | tail -n 1 |
+    awk '{ t = $0; sub(/.*"t":/, "", t); sub(/,.*/, "", t); t += 0; exit !(t >= 1190e9 && t <= 1192e9) }' &&
+    "$CLI" restamp-replay "$T/hold.stct" --config lead_relapse_ns=0 >"$T/hold0.out" &&
+    ! grep -q '"held":true' "$T/hold0.out" && grep -q ',"held":false,"hold-retry-ns":0}$' "$T/hold0.out" &&
+    grep -q '"degraded":2,"recovered":2,' "$T/hold0.out" &&
+    [ "$(status "$CLI" restamp-replay "$T/hold.stct" --config clock.lead_retry_ns=1)" = 2 ]
+check "restamp-replay: a lead relapse holds (B-270): stats end held, hold-retry-ns 30 min; lead_retry_ns 60 s retries 60 s clean (190 s); lead_relapse_ns 0 never holds" $?
 
 # --- Trust (p5-6b, B-226): the trust-*.expect.json replays above carry their "config"; it is applied
 # (the same trace under Restamp, or converging at twice the rate, fails), refused when bad; trust-replay

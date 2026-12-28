@@ -138,6 +138,8 @@ export type { DemuxInputRef } from './plugins/demuxWatches.js';
 // the ASRC's decode and device modes (WI-P3-5); Timing Mode, τ and L (WI-P5-11).
 export {
     INGEST_OFFSET_KEY,
+    PCR_HOLD_RETRY_KEY,
+    PCR_HOLD_WINDOW_KEY,
     PID_TRIMS_KEY,
     SMOOTHING_COOLDOWN_KEY,
     TIMING_MODE_KEY,

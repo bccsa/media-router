@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
     INGEST_OFFSET_KEY,
+    PCR_HOLD_RETRY_KEY,
+    PCR_HOLD_WINDOW_KEY,
     PID_TRIMS_KEY,
     SMOOTHING_COOLDOWN_KEY,
     TIMING_MODE_KEY,
@@ -48,6 +50,29 @@ const COOLDOWN = {
     description:
         "While restamping, adds latency only when this input's stream is bursty (packets arriving in bursts, as through some relays). The input then runs at its bursts' height and comes back down no sooner than this long after the last burst, instead of skipping and re-syncing after every burst. A steady stream gets no added latency. Set it longer than the time between bursts; 0 turns smoothing off.",
 };
+// B-270: the PCR hold's relapse window and its first retry wait, in minutes, live.
+const HOLD_WINDOW = {
+    type: 'number',
+    default: 10,
+    minimum: 0,
+    maximum: 120,
+    'x-unit': 'min',
+    'x-live': true,
+    title: 'PCR Hold Window',
+    description:
+        'If the PCR runs ahead of the PTS again this soon after recovering, the input stays on PTS timing (held). 0 never holds.',
+};
+const HOLD_RETRY = {
+    type: 'number',
+    default: 30,
+    minimum: 0,
+    maximum: 1440,
+    'x-unit': 'min',
+    'x-live': true,
+    title: 'PCR Hold Retry',
+    description:
+        'Clean time (outages excluded) before a held input goes back to the PCR; doubles if it fails again. 0 never retries.',
+};
 // Ch. 9 part 8 (WI-P5-11): the two Trust settings, and O and the trims greyed in Trust.
 const MODE = {
     type: 'string',
@@ -84,7 +109,7 @@ const base = () => ({
 const props = (s: Record<string, unknown>) => s.properties as Record<string, unknown>;
 
 describe('withIngestTimingSettings', () => {
-    it('a network ingest gets Timing Mode, Trust Tolerance, Ingest Offset, Per-PID Trim and Smoothing Cooldown, after its own settings', () => {
+    it('a network ingest gets Timing Mode, Trust Tolerance, Ingest Offset, Per-PID Trim, Smoothing Cooldown and the PCR hold, after its own settings', () => {
         const schema = withIngestTimingSettings(base(), NETWORK);
         expect(schema).toEqual({
             type: 'object',
@@ -95,6 +120,8 @@ describe('withIngestTimingSettings', () => {
                 ingestOffsetMs: { ...OFFSET, ...GREYED },
                 pidTrimsMs: { ...TRIMS, ...GREYED },
                 smoothingCooldownMin: COOLDOWN,
+                pcrHoldWindowMin: HOLD_WINDOW,
+                pcrHoldRetryMin: HOLD_RETRY,
             },
         });
         expect(Object.keys(props(schema))).toEqual([
@@ -104,6 +131,8 @@ describe('withIngestTimingSettings', () => {
             INGEST_OFFSET_KEY,
             PID_TRIMS_KEY,
             SMOOTHING_COOLDOWN_KEY,
+            PCR_HOLD_WINDOW_KEY,
+            PCR_HOLD_RETRY_KEY,
         ]);
     });
 
@@ -114,13 +143,16 @@ describe('withIngestTimingSettings', () => {
             INGEST_OFFSET_KEY,
             PID_TRIMS_KEY,
             SMOOTHING_COOLDOWN_KEY,
+            PCR_HOLD_WINDOW_KEY,
+            PCR_HOLD_RETRY_KEY,
         ]);
         expect(noTrust[INGEST_OFFSET_KEY]).toEqual(OFFSET);
         expect(noTrust[PID_TRIMS_KEY]).toEqual(TRIMS);
-        // Smoothing stays enabled in a Trust-selected ingest: no greying (E6).
-        expect(props(withIngestTimingSettings(base(), NETWORK))[SMOOTHING_COOLDOWN_KEY]).toEqual(
-            COOLDOWN,
-        );
+        // Smoothing and the PCR hold stay enabled in a Trust-selected ingest: no greying (E6).
+        const trust = props(withIngestTimingSettings(base(), NETWORK));
+        expect(trust[SMOOTHING_COOLDOWN_KEY]).toEqual(COOLDOWN);
+        expect(trust[PCR_HOLD_WINDOW_KEY]).toEqual(HOLD_WINDOW);
+        expect(trust[PCR_HOLD_RETRY_KEY]).toEqual(HOLD_RETRY);
     });
 
     it('a capture gets Ingest Offset only (OQ-15)', () => {
@@ -130,7 +162,7 @@ describe('withIngestTimingSettings', () => {
         });
     });
 
-    it('Smoothing Cooldown follows pcrLock alone, never pidTrims', () => {
+    it('Smoothing Cooldown and the PCR hold follow pcrLock alone, never pidTrims', () => {
         const trimsOnly = props(
             withIngestTimingSettings(base(), { pidTrims: true, pcrLock: false, trust: false }),
         );
@@ -138,8 +170,16 @@ describe('withIngestTimingSettings', () => {
         const lockOnly = props(
             withIngestTimingSettings(base(), { pidTrims: false, pcrLock: true, trust: false }),
         );
-        expect(Object.keys(lockOnly)).toEqual(['port', INGEST_OFFSET_KEY, SMOOTHING_COOLDOWN_KEY]);
+        expect(Object.keys(lockOnly)).toEqual([
+            'port',
+            INGEST_OFFSET_KEY,
+            SMOOTHING_COOLDOWN_KEY,
+            PCR_HOLD_WINDOW_KEY,
+            PCR_HOLD_RETRY_KEY,
+        ]);
         expect(lockOnly[SMOOTHING_COOLDOWN_KEY]).toEqual(COOLDOWN);
+        expect(lockOnly[PCR_HOLD_WINDOW_KEY]).toEqual(HOLD_WINDOW);
+        expect(lockOnly[PCR_HOLD_RETRY_KEY]).toEqual(HOLD_RETRY);
     });
 
     it('copies: the manifest schema is untouched and no fragment is shared', () => {
@@ -149,6 +189,8 @@ describe('withIngestTimingSettings', () => {
         expect(schema).toEqual(base());
         expect(props(a)[PID_TRIMS_KEY]).not.toBe(props(b)[PID_TRIMS_KEY]);
         expect(props(a)[SMOOTHING_COOLDOWN_KEY]).not.toBe(props(b)[SMOOTHING_COOLDOWN_KEY]);
+        expect(props(a)[PCR_HOLD_WINDOW_KEY]).not.toBe(props(b)[PCR_HOLD_WINDOW_KEY]);
+        expect(props(a)[PCR_HOLD_RETRY_KEY]).not.toBe(props(b)[PCR_HOLD_RETRY_KEY]);
         expect(withIngestTimingSettings({}, CAPTURE)).toEqual({
             properties: { ingestOffsetMs: OFFSET },
         });
@@ -159,15 +201,17 @@ describe('withIngestTimingSettings', () => {
             properties: {
                 ingestOffsetMs: { type: 'number', maximum: 99 },
                 smoothingCooldownMin: { type: 'number', default: 30 },
+                pcrHoldRetryMin: { type: 'number', default: 5 },
             },
         };
         const p = props(withIngestTimingSettings(own, NETWORK));
         expect(p.ingestOffsetMs).toEqual({ ...OFFSET, ...GREYED });
         expect(p.smoothingCooldownMin).toEqual(COOLDOWN);
+        expect(p.pcrHoldRetryMin).toEqual(HOLD_RETRY);
     });
 
     it('keeps the help-text contract of manifestHelpText.test.ts', () => {
-        for (const p of [OFFSET, TRIMS, MODE, TOLERANCE]) {
+        for (const p of [OFFSET, TRIMS, MODE, TOLERANCE, HOLD_WINDOW, HOLD_RETRY]) {
             expect(p.description.length).toBeLessThanOrEqual(120);
             expect(p.title.length).toBeLessThanOrEqual(40);
             expect(p.title.endsWith('.')).toBe(false);
@@ -184,6 +228,16 @@ describe('withIngestTimingSettings', () => {
         );
         expect(description).toContain('A steady stream gets no added latency.');
         expect(description).toContain('0 turns smoothing off');
+    });
+
+    it("the PCR hold's texts speak of the PCR and the PTS, and say what 0 does (B-270)", () => {
+        expect(HOLD_WINDOW.description).toMatch(/^If the PCR runs ahead of the PTS again /);
+        expect(HOLD_WINDOW.description).toContain('0 never holds.');
+        expect(HOLD_RETRY.description).toContain('0 never retries.');
+        // The core's words stay in the core: an operator reads PCR and PTS.
+        for (const { description } of [HOLD_WINDOW, HOLD_RETRY]) {
+            expect(description).not.toMatch(/lead|relapse|reference PID|stream half/i);
+        }
     });
 });
 

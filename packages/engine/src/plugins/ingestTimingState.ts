@@ -80,8 +80,11 @@ export interface ProgramClock {
     /** The longest late PCR interval of the last minute. */
     pcrGapMaxMs?: number;
     cadence: boolean;
-    /** Degraded for good: the lead row failed again soon after recovering (B-270). */
+    /** Held degraded: the lead row failed again soon after recovering (B-270). */
     held?: boolean;
+    /** Held: the clean PCR time it waits for before retrying the PCR. Unset when the retry is off,
+     *  or from an element before the retry (B-270). */
+    holdRetryMs?: number;
     /** Since when |ppb| is past 100 ppm. */
     rateOffSince?: number;
     relockLog: Array<{ at: number; reason: string }>;
@@ -158,6 +161,8 @@ export class IngestClock {
         prog.pcrGapMaxMs = nsToMs(p, 'pcr-gap-max-ns');
         prog.cadence = p['cadence-warning'] === true;
         prog.held = p['held'] === true;
+        const retryMs = nsToMs(p, 'hold-retry-ns');
+        prog.holdRetryMs = prog.held && retryMs !== undefined && retryMs > 0 ? retryMs : undefined;
         prog.rateOffSince = offSince(prog.ppb, RATE_ALARM_PPB, prog.rateOffSince, now);
         // Chapter 3's counters are element-wide: each program's report carries the same totals.
         const cc = num(p, 'cc-lost');

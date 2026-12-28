@@ -5,13 +5,14 @@
 //   restamp_ref in.bin [--fixed] [--base-time NS] [--stats-ms N]
 // in.bin, little-endian records: 'B' i64 arrival u32 len bytes (a buffer); 'O' i64 ns
 // (set_offset before the next buffer); 'T' u32 n, n x (i32 pid, i64 ns) (set_trims); 'C' i64 ns
-// (set_step_fall_hold, as smoothing-cooldown-ns); 'F' (flush); 'R' u32 len path (record the trace
-// from here, as trace-location); 'E' (EOS: the last stats, the trace closed). Trust (WI-P5-8),
-// applied at the next buffer on its arrival as the element applies them: 'H' i64 e_ns u32 seq u8
-// flags (1 known, 2 disciplined) i64 error_us (-1 unknown) (house-clock); 'L' i64 ns
-// (transport-latency-ms); 'U' i64 ns (trust-tolerance-ms); 'M' u8 trust (timing-mode). One JSON line
-// per buffer and at EOS: the bytes out, the gaps, the events, and the stats when the element's
-// cadence posts them.
+// (set_step_fall_hold, as smoothing-cooldown-ns); 'P' i64 window_ns i64 retry_ns (set_pcr_hold at
+// the next buffer, as pcr-hold-window-ns and pcr-hold-retry-ns, B-270); 'F' (flush); 'R' u32 len
+// path (record the trace from here, as trace-location); 'E' (EOS: the last stats, the trace
+// closed). Trust (WI-P5-8), applied at the next buffer on its arrival as the element applies them:
+// 'H' i64 e_ns u32 seq u8 flags (1 known, 2 disciplined) i64 error_us (-1 unknown) (house-clock);
+// 'L' i64 ns (transport-latency-ms); 'U' i64 ns (trust-tolerance-ms); 'M' u8 trust (timing-mode).
+// One JSON line per buffer and at EOS: the bytes out, the gaps, the events, and the stats when the
+// element's cadence posts them.
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -120,6 +121,8 @@ void print_stats(Obj& line, RestampCore& rc) {
         o.b("rate-warning", c.rate_warning);
         o.i("pcr-cadence-ns", c.pcr_cadence_ns);
         o.i("pcr-gap-max-ns", c.pcr_gap_max_ns);
+        o.b("held", c.held);
+        o.i("hold-retry-ns", c.hold_retry_ns);
         o.u("relocks", c.relocks);
         o.u("epoch", c.epoch);
         o.u("gaps", p.gaps);
@@ -278,13 +281,17 @@ int main(int argc, char** argv) {
     int64_t stats_at = 0;
     std::vector<uint8_t> buf;
     // Trust's settings wait for the next buffer, as the element takes them: clock, L, tau, mode.
-    bool have_clock = false, have_l = false, have_tau = false, have_mode = false;
+    // The PCR hold's too, before them, in the element's order (B-270).
+    bool have_clock = false, have_l = false, have_tau = false, have_mode = false, have_hold = false;
     ClockDecl clock;
-    int64_t l_ns = 0, tau_ns = 0;
+    int64_t l_ns = 0, tau_ns = 0, hold_window_ns = 0, hold_retry_ns = 0;
     bool trust = false;
     int kind;
     while ((kind = std::fgetc(f)) != EOF) {
-        if (kind == 'H') {
+        if (kind == 'P') {
+            if (!get_le(f, &hold_window_ns) || !get_le(f, &hold_retry_ns)) return 1;
+            have_hold = true;
+        } else if (kind == 'H') {
             int64_t e = 0, err = 0;
             uint32_t seq = 0;
             uint8_t flags = 0;
@@ -349,11 +356,12 @@ int main(int argc, char** argv) {
             if (!get_le(f, &arrival) || !get_le(f, &len)) return 1;
             buf.resize(len);
             if (len && !get(f, buf.data(), len)) return 1;
+            if (have_hold) rc.set_pcr_hold(hold_window_ns, hold_retry_ns);
             if (have_clock) rc.set_house_clock(clock, arrival);
             if (have_l) rc.set_transport_latency(l_ns);
             if (have_tau) rc.set_trust_tolerance(tau_ns);
             if (have_mode) rc.set_timing_mode(trust ? TimingMode::trust : TimingMode::restamp, arrival);
-            have_clock = have_l = have_tau = have_mode = false;
+            have_clock = have_l = have_tau = have_mode = have_hold = false;
             const RestampCore::Result r = rc.process(buf.data(), buf.size(), arrival);
             Obj line;
             print_buffer(line, r);
