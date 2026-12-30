@@ -2506,9 +2506,11 @@ exported from `@media-router/engine`; srt-input is the reference):
    field options and your health warning. It shows, for a network ingest, the `clock` badge (Locked,
    Acquiring, Degraded, No PCR), a Clock section (state, source rate,
    residual p99, re-locks, last event) and one section per PID (lead
-   min / median / max, trim, shift O + trim, PES dropped in 10 min); for a
-   capture, a Clock section with the ASRC ratio, phase error and re-locks
-   where there is an ASRC, and the ingest offset. Its warnings: degraded
+   min / median / max, trim, shift O + trim, PES dropped in 10 min), and a
+   Trust section with the `timing` badge (while the program's clock is lost
+   and no PID's lead moves, the section reads "No stream" and the badge goes,
+   whatever the gate last reported); for a capture, a Clock section with the ASRC ratio, phase
+   error and re-locks where there is an ASRC, and the ingest offset. Its warnings: degraded
    clock, a lead clamp (a PID past 4 s ahead under the degraded mapping,
    held while the element keeps posting `lead-clamp`), more than 3 re-locks
    in 10 min, a source rate past 100 ppm or an ASRC ratio past 200 ppm for a
@@ -2582,9 +2584,11 @@ leaves behind a gap marker (ADR-0029 Phase 1).
 | `stats` | Read-only: the last stats post, with the core's counters |
 | `abi` and the counters | Read-only, every element of the plugin: `desync-bytes`, `cc-lost`, `pes-oversize`, `pes-dropped-cc`, `header-spans`, `psi-unsupported-sections`, `pes-no-pts`, `dts-discarded`, running totals since the element started |
 
-Element messages, posted from the streaming thread: `mrtsrestamp-stats` per
-program per interval (`program`, `state` acquiring / locked / degraded /
-lost, `reason`, `ppb`, `offset-drift-ns`, `residual-min/p50/p99/max-ns`,
+Element messages, posted from the streaming thread, and with `arrival=clock`
+from the element's own task while no packets come, so a silent feed's reports
+go on: the clock `lost` after 5 s without a sample, the rest as it was.
+`mrtsrestamp-stats` per program per interval (`program`, `state` acquiring /
+locked / degraded / lost, `reason`, `ppb`, `offset-drift-ns`, `residual-min/p50/p99/max-ns`,
 `residual-count`, `pcr-interval-max-ns`, `cadence-warning`, `rate-warning`,
 `pcr-cadence-ns` (the PCR's own cadence, 0 while unknown), `pcr-gap-max-ns`
 (the longest late PCR interval of the last minute), `relocks`, `epoch`, `gaps`,

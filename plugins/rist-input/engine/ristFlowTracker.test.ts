@@ -41,9 +41,11 @@ describe('RistFlowTracker', () => {
 
     it('forgets a flow on the dead=2 session-timeout farewell', () => {
         const t = new RistFlowTracker();
-        t.observe(flow(11, [peer(1)]), 0);
-        t.observe(flow(11, [peer(1)], {}, 2), 1000);
+        expect(t.observe(flow(11, [peer(1)]), 0)).toBe(true);
+        expect(t.empty).toBe(false);
+        expect(t.observe(flow(11, [peer(1)], {}, 2), 1000)).toBe(false); // no stats window
         expect(t.livePeers()).toEqual([]);
+        expect(t.empty).toBe(true);
     });
 
     it('sweeps flows silent for longer than staleMs', () => {

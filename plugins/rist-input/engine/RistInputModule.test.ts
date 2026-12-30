@@ -556,6 +556,108 @@ describe('RistInputModule link health (recovered-loss storms)', () => {
     });
 });
 
+// librist stops reporting a silent flow, mostly with no farewell: the sweep finds it.
+describe('RistInputModule: a flow that goes (#914)', () => {
+    let module: any;
+    beforeEach(async () => {
+        vi.useFakeTimers();
+        vi.spyOn(GstPluginBase.prototype, 'onStart').mockResolvedValue(undefined);
+        module = cardModule();
+        await module.onStart();
+    });
+    afterEach(async () => {
+        await module.onStop();
+        vi.useRealTimers();
+        vi.restoreAllMocks();
+    });
+    /** One stats window of `flow`; a storm below 85 %. */
+    const window = (flow: number, quality: number, dead = 0) =>
+        module.onPluginEvent('rist:stats', {
+            'receiver-stats': {
+                flowinstant: {
+                    flow_id: flow,
+                    dead,
+                    stats: { received: 850, missing: quality < 85 ? 150 : 0, quality, lost: 0 },
+                    peers: [{ id: flow, dead: 0, stats: { avg_rtt: 14 } }],
+                },
+            },
+        });
+    const badges = () =>
+        Object.fromEntries(module.getState().badges.map((b: any) => [b.id, b.text]));
+    const health = () => [module.health, module.error];
+    const DEGRADED =
+        'RIST link degraded — recovering 15% packet loss (RTT 14.00 ms); stream still intact';
+
+    it('the last one, clean: the stats and the badges read zero, health stays ok', () => {
+        window(1, 100);
+        expect(badges()).toMatchObject({ quality: '100%', connections: '1/1' });
+        vi.advanceTimersByTime(6000);
+        expect(module.getState().statusData.stats).toEqual({
+            quality: 0,
+            received: 0,
+            dropped: 0,
+            recovered: 0,
+            loss: '0.0',
+            lost: 0,
+            rtt: '—',
+        });
+        expect(badges()).toMatchObject({ quality: '0%', connections: '0/1' });
+        expect(health()).toEqual(['ok', undefined]);
+    });
+
+    it.each([
+        ['with no farewell', () => vi.advanceTimersByTime(6000)],
+        ['with a farewell', () => window(1, 0, 2)],
+    ])('the last one, degraded, %s: its warning goes, and a return is measured afresh', (_, go) => {
+        for (let i = 0; i < 3; i++) window(1, 60);
+        expect(health()).toEqual(['warning', DEGRADED]);
+        go();
+        expect(badges().quality).toBe('0%');
+        expect(health()).toEqual(['ok', undefined]);
+        window(2, 60);
+        window(2, 60);
+        expect(health()).toEqual(['ok', undefined]);
+        window(2, 60);
+        expect(health()).toEqual(['warning', DEGRADED]);
+    });
+
+    it('the last one, degraded: a standing clock warning shows again', () => {
+        report(module, { state: 'degraded', reason: 'freeze' });
+        for (let i = 0; i < 3; i++) window(1, 60);
+        expect(health()).toEqual(['warning', DEGRADED]);
+        window(1, 0, 2);
+        expect(module.error).toMatch(/^Degraded clock: PCR frozen/);
+    });
+
+    it.each([
+        // Window 2 at 2.5 s: at the 4 s sweep flow 1 (at 0 s) is silent, flow 2 is not.
+        ['with no farewell', () => vi.advanceTimersByTime(1500)],
+        ['with a farewell', () => window(1, 0, 2)],
+    ])('one of two, %s: the other counts no window twice', (_, go) => {
+        window(1, 100);
+        window(2, 60);
+        vi.advanceTimersByTime(2500);
+        window(2, 60);
+        expect(badges().connections).toBe('2/1');
+        go();
+        expect(badges()).toMatchObject({ quality: '60%', connections: '1/1' });
+        expect(health()).toEqual(['ok', undefined]);
+        window(2, 60);
+        expect(health()).toEqual(['warning', DEGRADED]);
+    });
+
+    it('one of two, the degraded one: the warning clears on 5 clean windows of the other', () => {
+        window(2, 100);
+        for (let i = 0; i < 3; i++) window(1, 60);
+        window(1, 0, 2);
+        expect(badges().quality).toBe('100%');
+        for (let i = 0; i < 4; i++) window(2, 100);
+        expect(module.error).toMatch(/^RIST link degraded/);
+        window(2, 100);
+        expect(health()).toEqual(['ok', undefined]);
+    });
+});
+
 // --- On the restamp (house-clock plan WI-P1-10) -----------------------------------------------
 
 const MS = 1_000_000;

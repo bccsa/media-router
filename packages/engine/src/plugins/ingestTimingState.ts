@@ -92,6 +92,10 @@ export interface ProgramClock {
 
 export interface PidClock {
     at: number;
+    /** Its program, and the arrival of its last report whose lead moved: PES still come. In a
+     *  silence the element's lead window stands still, so each report repeats the last (#914). */
+    program?: number;
+    flowAt?: number;
     streamType: number;
     lead?: [min: number, median: number, max: number];
     trimMs?: number;
@@ -178,7 +182,10 @@ export class IngestClock {
         c.at = now;
         c.streamType = num(p, 'stream-type') ?? c.streamType;
         const known = min !== undefined && median !== undefined && max !== undefined;
-        c.lead = known ? [min, median, max] : undefined;
+        const lead: PidClock['lead'] = known ? [min, median, max] : undefined;
+        if (lead && !(c.lead && lead.every((v, i) => v === c.lead?.[i]))) c.flowAt = now;
+        c.program = num(p, 'program');
+        c.lead = lead;
         c.trimMs = nsToMs(p, 'trim-ns');
         c.shiftMs = nsToMs(p, 'shift-ns');
         const dropped = num(p, 'dropped-pes');

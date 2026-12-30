@@ -7,6 +7,18 @@ what to expect, what to do. Engineering detail is in `docs/adr/`.
 
 Draft: Phase 5 is being built. Lines are added as its parts land.
 
+**A network input whose feed stopped says so**
+
+- **SRT Input, RIST Input and MPEG-TS over IP Input** kept showing the last
+  Trust state (Converging, for example) and its warning after their feed
+  stopped. Within 10 s of the last packet the Trust section now reads
+  **No stream**, with no Trust badge or warning, until the feed is back. An
+  input in Restamp reads so too, instead of Restamp. Gaps under 5 s change
+  nothing.
+- **RIST Input's stats and quality badge** kept their last values; they now
+  read zero within about 5 s. "RIST link degraded … stream still intact"
+  goes with the feed, and comes back only if the returned link is degraded.
+
 **Mixer inputs behind an Audio Transcoder no longer resample twice**
 
 - **An Audio Mixer input** fed by an Audio Transcoder's PCM (302M) output of a
@@ -85,10 +97,11 @@ Draft: Phase 5 is being built. Lines are added as its parts land.
   Smoothing Cooldown still applies whenever the input is restamping.
 - **The input's new Trust section** shows the mode in effect (Deciding,
   Qualifying, Trust, Converging with the time left, Restamp — fallback,
-  Returning), why a stream does not qualify, the transit against its bound
-  with where the link's latency comes from (SRT negotiated, RIST buffer,
-  RTP jitter buffer, UDP 0 ms), and what the sender declares. A badge reads
-  Trust, Converging, Deciding or Qualifying, or Fallback; none in Restamp.
+  Returning, or No stream), why a stream does not qualify, the transit
+  against its bound with where the link's latency comes from (SRT
+  negotiated, RIST buffer, RTP jitter buffer, UDP 0 ms), and what the sender
+  declares. A badge reads Trust, Converging, Deciding or Qualifying, or
+  Fallback; none in Restamp.
 - **Warnings:** "Trust fallback: …; restamping" while a Trust input falls
   back; "Trust selected but stream does not qualify: …" after a minute
   without qualifying; and "Trust bound above the aligners' 4 s ceiling" when
