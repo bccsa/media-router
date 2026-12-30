@@ -800,6 +800,28 @@ describe('SrtInputModule: Timing Mode, Trust Tolerance and L (WI-P5-11)', () => 
         expect(module.getState().statusData.trust.latency).toBe('SRT negotiated 300 ms');
     });
 
+    it('a connected peer that sends nothing: Trust reads No stream, its badge and warning go (#914)', () => {
+        const module = cardModule();
+        const posts = (state: string, gate: Record<string, unknown>) => {
+            module.dispatchPluginEvent(CH.trust, trust(gate));
+            report(module, { state });
+        };
+        posts('locked', { effective: 'converging' });
+        const fallback = { effective: 'fallback', qualifies: false, failed: 'transit-high' };
+        posts('locked', fallback);
+        expect(module.getState().statusData.trust.effective).toBe('Restamp — fallback');
+        expect(module.error).toMatch(/^Trust fallback: /);
+        // The element reports on in the silence: the gate as it was, the clock lost.
+        const later = Date.now() + 8000;
+        const clock = vi.spyOn(Date, 'now').mockReturnValue(later);
+        posts('lost', fallback);
+        clock.mockRestore();
+        const state = module.getState();
+        expect(state.statusData.trust.effective).toBe('No stream');
+        expect(state.badges.map((b: { id: string }) => b.id)).toEqual(['clock']);
+        expect([module.health, module.error]).toEqual(['ok', undefined]);
+    });
+
     it('binds the house clock to the restamp at start; drainOriginKey is the Trust timeline', async () => {
         vi.useFakeTimers();
         const child = Object.assign(new EventEmitter(), { stop: vi.fn(async () => {}) });

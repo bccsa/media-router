@@ -2,7 +2,15 @@
 // 10, WI-P5-11), through the reporter as a module drives it.
 import { describe, it, expect } from 'vitest';
 import { isIngestTimingSection } from './ingestTimingReporter.js';
-import { CH, MS, setup, trustEvent, trustMsg } from './testing/ingestTimingFixtures.js';
+import {
+    CH,
+    MS,
+    pidMsg,
+    setup,
+    stats,
+    trustEvent,
+    trustMsg,
+} from './testing/ingestTimingFixtures.js';
 
 const ID = '0123456789abcdef';
 const ID2 = 'fedcba9876543210';
@@ -208,6 +216,138 @@ describe('the Trust warnings (part 10)', () => {
             ['warn', 'mrtsrestamp-event trust-fallback (switch-to-restamp)'],
             ['info', 'mrtsrestamp-event sender-reepoch'],
         ]);
+    });
+});
+
+// The restamp reports through a silence (its outage task keeps the cadence), so a Trust report never
+// goes stale: the gate, which steps on packets, repeats its last state, and the clock reads `lost`
+// once it is 5 s without a sample.
+describe('a silent feed (#914)', () => {
+    type Fields = Record<string, unknown>;
+    /** Reports every 2 s to `until`: the feed runs to `end`, then the element goes on by itself. */
+    function feed(
+        { rep }: ReturnType<typeof setup>,
+        gate: Fields | ((t: number) => Fields),
+        end: number,
+        until: number,
+        from = 2000,
+    ): void {
+        for (let t = from; t <= until; t += 2000) {
+            const at = Math.min(t, end);
+            rep.onEvent(CH.stats, stats(t - end > 5000 ? { state: 'lost' } : {}), t);
+            rep.onEvent(CH.trust, trustMsg(typeof gate === 'function' ? gate(at) : gate), t);
+            rep.tick(t);
+        }
+    }
+    const converging = (t: number) => ({
+        effective: 'converging',
+        'converging-remaining-ns': (1000 - t / 200) * MS,
+    });
+
+    it('converging when it stops: No stream and no badge once the clock is lost; back with the feed', () => {
+        const s = setup();
+        feed(s, converging, 10_000, 14_000);
+        expect(s.card.data.trust.effective).toBe('Converging (950 ms left)');
+        feed(s, converging, 10_000, 16_000, 16_000);
+        expect(s.card.badges.clock).toMatchObject({ text: 'No PCR' });
+        expect(s.card.data.trust).toMatchObject({ mode: 'Trust', effective: 'No stream' });
+        expect(s.card.badges.timing).toBeUndefined();
+        feed(s, converging, 10_000, 310_000, 18_000);
+        expect(s.card.data.trust.effective).toBe('No stream');
+        // The drain key follows the gate, not the card: the group keeps its key through a silence.
+        expect(s.rep.drainOriginKey()).toBe(ID);
+        feed(s, {}, 312_000, 312_000, 312_000);
+        expect(s.card.data.trust.effective).toBe('Trust');
+        expect(s.card.badges.timing).toMatchObject({ text: 'Trust' });
+    });
+
+    it('in fallback when it stops: the fallback warning goes with the stream', () => {
+        const s = setup();
+        feed(s, {}, 2000, 2000);
+        const gate = { effective: 'fallback', qualifies: false, failed: 'transit-high' };
+        feed(s, gate, 10_000, 14_000, 4000);
+        expect(s.card.warning).toMatch(/^Trust fallback: /);
+        feed(s, gate, 10_000, 16_000, 16_000);
+        expect(s.card.warning).toBeNull();
+        expect(s.card.badges.timing).toBeUndefined();
+    });
+
+    it('never qualified when it stops: no warning after 60 s of silence', () => {
+        const s = setup();
+        const gate = { effective: 'fallback', qualifies: false, failed: 'no-descriptor' };
+        feed(s, gate, 10_000, 120_000);
+        expect(s.card.warning).toBeNull();
+    });
+
+    it('in Restamp it reads No stream too', () => {
+        const s = setup();
+        const gate = { selected: 'restamp', effective: 'restamp' };
+        feed(s, gate, 10_000, 14_000);
+        expect(s.card.data.trust.effective).toBe('Restamp');
+        feed(s, gate, 10_000, 16_000, 16_000);
+        expect(s.card.data.trust).toMatchObject({ mode: 'Restamp', effective: 'No stream' });
+    });
+
+    it('gaps of 4 s change nothing', () => {
+        const s = setup();
+        for (let end = 6000; end <= 60_000; end += 10_000) {
+            feed(s, {}, end, end + 4000, end - 4000);
+            expect(s.card.data.trust.effective).toBe('Trust');
+            expect(s.card.badges.timing).toMatchObject({ text: 'Trust' });
+        }
+    });
+
+    it('one of two programs silent: its section says so, badge and warnings are the live one', () => {
+        const { rep, card } = setup();
+        const failing = { effective: 'fallback', qualifies: false, failed: 'transit-high' };
+        for (let t = 2000; t <= 20_000; t += 2000) {
+            rep.onEvent(CH.stats, stats(), t);
+            rep.onEvent(CH.trust, trustMsg(), t);
+            const lost = t > 14_000 ? { state: 'lost' } : {};
+            rep.onEvent(CH.stats, stats({ program: 2, ...lost }), t);
+            rep.onEvent(CH.trust, trustMsg({ program: 2, ...(t > 2000 ? failing : {}) }), t);
+            rep.tick(t);
+            if (t === 14_000) expect(card.warning).toMatch(/^Program 2: Trust fallback/);
+        }
+        expect(card.data['trust-1'].effective).toBe('Trust');
+        expect(card.data['trust-2'].effective).toBe('No stream');
+        expect(card.badges.timing).toMatchObject({ text: 'Trust' });
+        expect(card.warning).toBeNull();
+    });
+
+    // The reference PID (the PCR's, as a rule the video) silent while the audio flows: the clock is
+    // lost, but the audio PID's lead still moves from report to report. In a silence it stands still.
+    it.each([
+        ['another PID still flows: the gate state stays', true, 'Restamp — fallback', 'Fallback'],
+        ['every PID stands still: No stream', false, 'No stream', undefined],
+    ])('the clock lost, %s', (_, audioFlows, effective, badge) => {
+        const { rep, card } = setup();
+        const gate = { effective: 'fallback', qualifies: false, failed: 'transit-high' };
+        for (let t = 2000; t <= 40_000; t += 2000) {
+            const live = Math.min(t, 10_000);
+            rep.onEvent(CH.stats, stats(t - 10_000 > 5000 ? { state: 'lost' } : {}), t);
+            rep.onEvent(CH.trust, trustMsg(t > 2000 ? gate : {}), t);
+            rep.onEvent(CH.pid, pidMsg(256, 0x1b, [600, 640 + live / 1e4, 700]), t);
+            const a = audioFlows ? t : live;
+            rep.onEvent(CH.pid, pidMsg(257, 0x0f, [380, 400 + a / 1e4, 420]), t);
+            rep.tick(t);
+            if (t >= 4000 && t <= 14_000)
+                expect(card.data.trust.effective).toBe('Restamp — fallback');
+        }
+        expect(card.badges.clock).toMatchObject({ text: 'No PCR' });
+        expect(card.data.trust.effective).toBe(effective);
+        expect((card.badges.timing as { text?: string } | undefined)?.text).toBe(badge);
+        expect(card.warning === null).toBe(!audioFlows);
+    });
+
+    it('an element that reports no more: No stream after three intervals', () => {
+        const { rep, card } = setup();
+        rep.onEvent(CH.trust, trustMsg(), 2000);
+        rep.tick(8000);
+        expect(card.data.trust.effective).toBe('Trust');
+        rep.tick(10_000);
+        expect(card.data.trust.effective).toBe('No stream');
+        expect(card.badges.timing).toBeUndefined();
     });
 });
 

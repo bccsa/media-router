@@ -6,7 +6,8 @@
  * prime suspect behind intermittent video delivery dips, yet every ad-hoc
  * link check came back clean because only unrecovered loss is observable.
  * Warn after WARN_STREAK consecutive low-quality stats windows; clear only
- * after CLEAR_STREAK clean ones so a flapping link doesn't flap the health.
+ * after CLEAR_STREAK clean ones so a flapping link doesn't flap the health, or
+ * when the last flow goes.
  */
 const QUALITY_WARN = 85;
 const QUALITY_CLEAR = 95;
@@ -33,6 +34,14 @@ export class RistLinkHealth {
         this.okStreak = 0;
     }
 
+    /** No flow is left. The warning says the stream is intact, so it goes with the feed; a flow
+     *  that comes back is measured from scratch. */
+    feedGone(host: LinkHealthHost): void {
+        if (this.warnActive) host.clearOwnWarning();
+        this.reset();
+    }
+
+    /** One stats window. */
     update(quality: number, lossPct: number, rtt: string, host: LinkHealthHost): void {
         if (quality < QUALITY_WARN) {
             this.lowStreak++;

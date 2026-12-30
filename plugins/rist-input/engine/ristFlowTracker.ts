@@ -46,14 +46,15 @@ export class RistFlowTracker {
         this.flows.clear();
     }
 
-    /** Record one `flowinstant` payload. Returns false when it carried no stats. */
+    /** Record one `flowinstant` payload. Returns true when it was a stats window: a farewell and a
+     *  payload without stats are none. */
     observe(flow: Record<string, any>, now: number): boolean {
         const s = flow?.stats;
         if (!s) return false;
         const key = typeof flow.flow_id === 'number' ? flow.flow_id : UNKEYED_FLOW;
         if (Number(flow.dead) === FLOW_DEAD_SESSION_TIMEOUT) {
             this.flows.delete(key);
-            return true;
+            return false;
         }
         const peers = (Array.isArray(flow.peers) ? flow.peers : []) as RistPeer[];
         this.flows.set(key, {
@@ -71,6 +72,11 @@ export class RistFlowTracker {
             seenAt: now,
         });
         return true;
+    }
+
+    /** No flow is left: the feed is gone. */
+    get empty(): boolean {
+        return this.flows.size === 0;
     }
 
     /** Forget flows silent for longer than `staleMs`. Returns true if any went. */

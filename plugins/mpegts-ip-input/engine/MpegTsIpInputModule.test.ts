@@ -655,6 +655,28 @@ describe('MpegTsIpInputModule: Timing Mode, Trust Tolerance and L (WI-P5-11, OQ-
         expect(getElementProperty).not.toHaveBeenCalled();
     });
 
+    it('a feed that stops: Trust reads No stream, its badge and warning go (#914)', () => {
+        const module = cardModule();
+        const posts = (state: string, gate: Record<string, unknown>) => {
+            module.dispatchPluginEvent(CH.trust, { ...trustReport(0), ...gate });
+            report(module, { state });
+        };
+        posts('locked', { effective: 'converging' });
+        const fallback = { effective: 'fallback', qualifies: false, failed: 'transit-high' };
+        posts('locked', fallback);
+        expect(module.getState().statusData.trust.effective).toBe('Restamp — fallback');
+        expect(module.error).toMatch(/^Trust fallback: /);
+        // The element reports on in the silence: the gate as it was, the clock lost.
+        const later = Date.now() + 8000;
+        const clock = vi.spyOn(Date, 'now').mockReturnValue(later);
+        posts('lost', fallback);
+        clock.mockRestore();
+        const state = module.getState();
+        expect(state.statusData.trust.effective).toBe('No stream');
+        expect(state.badges.map((b: { id: string }) => b.id)).toEqual(['clock']);
+        expect([module.health, module.error]).toEqual(['ok', undefined]);
+    });
+
     it('a live edit of Timing Mode or τ sets the restamp property, with no restart', async () => {
         const { module } = makeModule();
         const setElementProperty = vi.fn(async () => {});

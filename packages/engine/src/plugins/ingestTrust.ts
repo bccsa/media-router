@@ -68,7 +68,7 @@ export interface ProgramTrust {
     /** What put it in fallback, kept through `returning` (the report then qualifies). */
     fallbackFailed?: string;
     lastSwitch?: { at: number; toTrust: boolean; gapMs?: number; convergingMs?: number };
-    /** Its transport dropped since its last report (B-118). */
+    /** No stream: its transport dropped since its last report (B-118), or the card found it silent. */
     down?: boolean;
 }
 

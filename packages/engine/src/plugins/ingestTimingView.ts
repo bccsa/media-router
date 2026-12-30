@@ -8,7 +8,13 @@ import {
     type IngestClock,
     type PidClock,
 } from './ingestTimingState.js';
-import { TRUST_SECTION, trustBadge, trustRows, trustWarnings } from './ingestTrust.js';
+import {
+    TRUST_SECTION,
+    trustBadge,
+    trustRows,
+    trustWarnings,
+    type ProgramTrust,
+} from './ingestTrust.js';
 
 export const CLOCK_SECTION = 'clock';
 export const CLOCK_BADGE = 'clock';
@@ -127,9 +133,12 @@ const ppmOff = (ppb: number): number => Math.round(Math.abs(ppb) / 1000);
 const held = (since: number | undefined, now: number): boolean =>
     since !== undefined && now - since >= OFF_HOLD_MS;
 const sorted = <T>(m: Map<number, T>): Array<[number, T]> => [...m].sort(([a], [b]) => a - b);
+/** Reported within `staleMs`, on a transport that has not dropped since (B-118). */
+const isFresh = (r: { at?: number; down?: boolean }, now: number, staleMs: number): boolean =>
+    r.at !== undefined && now - r.at <= staleMs && !r.down;
 
-/** The card and its warnings; a program without stats for `staleMs` reads "No PCR". `lSource`
- *  names where a network ingest's L comes from, for its Trust section. */
+/** The card and its warnings; a program without stats for `staleMs` reads "No PCR", and its Trust
+ *  "No stream". `lSource` names where a network ingest's L comes from, for its Trust section. */
 export function ingestView(
     c: IngestClock,
     mode: RestampMode,
@@ -139,7 +148,7 @@ export function ingestView(
 ): View {
     const v: View = { ...EMPTY_VIEW, sections: [], options: [], warnings: [] };
     if (mode === 'stc') {
-        trustView(v, c, now, lSource);
+        trustView(v, c, now, staleMs, lSource);
         networkView(v, c, now, staleMs);
     } else captureView(v, c, now, staleMs);
     const rising = Math.max(c.ccLost.risingFor(now), c.desyncBytes.risingFor(now));
@@ -159,9 +168,8 @@ function networkView(v: View, c: IngestClock, now: number, staleMs: number): voi
     const programs = sorted(c.programs).filter(([, p]) => p.at !== undefined);
     let worst: ClockState | undefined;
     for (const [n, p] of programs) {
-        // The element posts from the streaming thread: no stats means no packets, as does a
-        // transport that dropped since the last (B-118).
-        const fresh = now - (p.at ?? 0) <= staleMs && !p.down;
+        // On a silent feed the element reports on, the clock `lost` after 5 s; a stopped one is stale.
+        const fresh = isFresh(p, now, staleMs);
         const state: ClockState = fresh ? p.state : 'lost';
         if (!worst || CLOCK_STATES[state].rank > CLOCK_STATES[worst].rank) worst = state;
         const why = p.reason ? ` (${reasonText(p.reason)})` : '';
@@ -243,8 +251,20 @@ function networkView(v: View, c: IngestClock, now: number, staleMs: number): voi
 }
 
 /** Part 8's `trust` section per program the gate reports, first on the card; part 10's warnings. */
-function trustView(v: View, c: IngestClock, now: number, lSource: string): void {
-    const programs = sorted(c.trust.programs);
+function trustView(v: View, c: IngestClock, now: number, staleMs: number, lSource: string): void {
+    // The restamp reports through a silence, but its gate steps on packets only: the last state comes
+    // again every 2 s, never stale (#914). The program's clock tells the silence. Marked on a copy:
+    // the drain key follows the gate itself.
+    const programs = sorted(c.trust.programs).map(([n, t]): [number, ProgramTrust] => {
+        const p = c.programs.get(n);
+        // Lost with PES still coming is a clock fault (its reference PID went, another flows): no silence.
+        const flows = [...c.pids.values()].some(
+            (q) => q.program === n && q.flowAt !== undefined && now - q.flowAt <= staleMs,
+        );
+        const clockGone =
+            p?.at !== undefined && (!isFresh(p, now, staleMs) || (p.state === 'lost' && !flows));
+        return [n, clockGone || !isFresh(t, now, staleMs) ? { ...t, down: true } : t];
+    });
     const one = programs.length === 1;
     for (const [n, t] of programs) {
         v.sections.push({

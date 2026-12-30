@@ -19,7 +19,7 @@ import {
     type PipelineDescription,
 } from '@media-router/engine';
 import { RistFlowTracker, peerRtt } from './ristFlowTracker.js';
-import { RistLinkHealth } from './ristLinkHealth.js';
+import { RistLinkHealth, type LinkHealthHost } from './ristLinkHealth.js';
 
 interface RistLink {
     mode: 'listener' | 'caller';
@@ -112,7 +112,9 @@ export class RistInputModule extends GstPluginBase {
         // never-connected input would otherwise show no badge at all.
         this.renderPeers();
         this.sweepTimer = setInterval(() => {
-            if (this.flows.sweep(Date.now(), this.staleMs())) this.renderPeers();
+            if (!this.flows.sweep(Date.now(), this.staleMs())) return;
+            this.renderFlowStats(false);
+            this.renderPeers();
         }, SWEEP_MS);
         this.ingestTiming.start();
     }
@@ -249,14 +251,16 @@ export class RistInputModule extends GstPluginBase {
         const flow = json?.['receiver-stats']?.flowinstant;
         if (!flow?.stats) return;
         const now = Date.now();
-        this.flows.observe(flow, now);
+        const isWindow = this.flows.observe(flow, now);
         this.flows.sweep(now, this.staleMs());
-        this.renderFlowStats();
+        this.renderFlowStats(isWindow);
         this.renderPeers();
     }
 
-    /** Live Stats section, quality badge and link health — across all fresh flows. */
-    private renderFlowStats(): void {
+    /** Live Stats section, quality badge and link health — across all fresh flows. Link health
+     *  counts stats windows, so a flow that only went (`isWindow` false) feeds it nothing: the
+     *  other flows' last window would count twice, and no flow at all as 0 % quality. */
+    private renderFlowStats(isWindow: boolean): void {
         const c = this.flows.counters();
         // Recovered-loss rate this stats window: what fraction of the wire
         // went missing before retransmission repaired it. `lost` only counts
@@ -275,12 +279,14 @@ export class RistInputModule extends GstPluginBase {
             lost: c.lost,
             rtt,
         });
-        this.linkHealth.update(c.quality, lossPct, rtt, {
+        const host: LinkHealthHost = {
             warn: (msg) => this.setHealth('warning', msg),
             clearOwnWarning: () => {
                 if (this.health === 'warning') this.setHealth('ok');
             },
-        });
+        };
+        if (this.flows.empty) this.linkHealth.feedGone(host);
+        else if (isWindow) this.linkHealth.update(c.quality, lossPct, rtt, host);
         this.setBadge('quality', {
             icon: 'signal',
             text: `${c.quality}%`,
