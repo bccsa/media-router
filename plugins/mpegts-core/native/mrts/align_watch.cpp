@@ -7,13 +7,13 @@ namespace mrts {
 
 // --- ArrivalRhythm -----------------------------------------------------------------------
 
-void ArrivalRhythm::arrive(int64_t now_ns) {
+void ArrivalRhythm::arrive(int64_t now_ns, int64_t hole_ns) {
     if (arrivals_ > 0 && now_ns - first_ns_ < TOGETHER_NS) {   // the same delivery
         last_ns_ = now_ns;
         return;
     }
     if (arrivals_ > 0) {
-        const int64_t gap = std::max<int64_t>(now_ns - last_ns_, 0);
+        const int64_t gap = std::max<int64_t>(now_ns - last_ns_ - std::max<int64_t>(hole_ns, 0), 0);
         if (gaps_.size() < (size_t)WINDOW) gaps_.push_back(gap);
         else gaps_[next_] = gap;
         next_ = (next_ + 1) % WINDOW;
@@ -435,6 +435,9 @@ bool PaceGroup::hear(Member m, int64_t now_ns, int64_t limit_ns) {
     if (any && common) thaw(now_ns);
     State& s = it->second;
     const bool froze = s.heard != NONE && froze_to_ != NONE && froze_to_ > s.heard;
+    // The stretch over a stall would count half of it as lateness (a burst up to twice the pace
+    // late is over at its first arrival).
+    if (froze || (s.heard != NONE && now_ns - s.heard >= limit_ns)) s.has_last = false;
     // A first arrival (or one after a mute) flows since before anyone's silence: no grace.
     if (s.heard == NONE) s.flow_from = NONE;
     else if (now_ns - s.heard > s.limit / 2) s.flow_from = now_ns;

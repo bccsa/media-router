@@ -7,6 +7,25 @@ what to expect, what to do. Engineering detail is in `docs/adr/`.
 
 Draft: Phase 5 is being built. Lines are added as its parts land.
 
+**A feed that drops out no longer makes the programme later**
+
+- **An audio mixer whose only live input dropped out** (a mix-minus input with
+  one source, a bad link) stopped its output for the length of the hole, up to
+  4 s, then sent the hole on as late silence. The mixers and muxers after it
+  added delay for it, for minutes, and discarded good audio as stale. The mixer
+  now plays silence on time after a fraction of a second, as it already did
+  while another input was live.
+- **In exchange**, what such an input was only holding up (a stalled module
+  before the mixer, nothing lost) is discarded when it comes, where the mixer
+  used to pass it on late: after 0.1 s, or 0.06 s for an input that lost
+  something in the last hour. When everything into a chain of mixers stops together
+  and comes back whole, the programme loses the part of that stop its delay does
+  not cover, once, and gains no delay. A stop of the mixer itself is still
+  carried whole, and a muxer whose every input stops still waits up to 4 s and
+  loses nothing.
+- **A muxer with a large delay** no longer adds more after a stall that is
+  short against that delay.
+
 **Mixer inputs behind an Audio Transcoder no longer resample twice**
 
 - **An Audio Mixer input** fed by an Audio Transcoder's PCM (302M) output of a

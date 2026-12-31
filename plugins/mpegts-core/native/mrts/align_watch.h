@@ -27,7 +27,9 @@ class ArrivalRhythm {
     static constexpr int MIN_ARRIVALS = 10;
     static constexpr int64_t TOGETHER_NS = 5000000;   // 5 ms: under any rhythm carried (10 ms)
 
-    void arrive(int64_t now_ns);
+    // `hole_ns`: content the input reported lost before it (a GAP), no rhythm of its own: lost
+    // content must not lengthen W.
+    void arrive(int64_t now_ns, int64_t hole_ns = 0);
     // An arrival after its aligner held upstream: the wait was ours, not the input's rhythm, so
     // no gap is taken (B-204); within TOGETHER_NS of its delivery's first it joins it (B-244).
     void resume(int64_t now_ns);
@@ -155,7 +157,8 @@ class PaceGroup {
     enum class Quiet { no, held, absent };
     // An arrival of a member counting toward a common stall, its W as last taken; a silence over
     // half that W starts a new run. True: the process or the group's feed stood still since its
-    // last arrival (an overdue task, all silent past W, a thaw): a burst follows.
+    // last arrival (an overdue task, all silent past W, a thaw): a burst follows. After that, or
+    // its own silence past its W, no stretch reaches back: a hole or a hold is no lateness.
     bool hear(Member m, int64_t now_ns, int64_t limit_ns);
     // A member's task woke overdue past FREEZE_NS at `now_ns`.
     void thaw(int64_t now_ns);

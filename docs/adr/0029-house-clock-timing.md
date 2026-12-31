@@ -4207,7 +4207,8 @@ stale. The owner answered Q-A on 2026-11-15, "carry it", and as built:
   another member that counts (present, not sparse) arrived more than W/2
   after its last arrival and has flowed for a whole W since its run began
   (`PaceGroup::quiet`); with every member quiet it is held, no absence and no
-  gap, up to `PACE_CEILING_NS` (4 s), then absent and gapped as before. An
+  gap, up to `PACE_CEILING_NS` (4 s), then absent and gapped as before (a
+  muxer only since the amendment of 2026-12-30, at the end). An
   input that has not arrived since it joined or since it was absent stalled
   nothing and is absent at W as before.
 - **The burst moves no pace.** After a freeze or a common stall (every
@@ -4569,3 +4570,67 @@ follow the ramp. Its lock then reads under its 2 ppm release floor, so it
 stays engaged after the ramp, at #876's CPU cost. The receiver must release
 it first. And 60 ppm is twice MPEG's ±30 ppm, which a hardware decoder may
 refuse.
+
+## Amendment (2026-12-30): a mixer gaps a common stall on time; no pace from a hole
+
+Amends "A whole-programme stall is a delay through a muxer" (p4-20, B-243)
+above, for audio aggregators, and B-80's lateness and B-244's W for all.
+
+**What was wrong.** p4-20 held every aggregator whose inputs all went silent,
+a mixer with one flowing input included, for up to 4 s. A muxer sends nothing
+for that time and then what came, at its own time stamps. A mixer cannot: its
+output has no holes, so after the hold it renders the lost time as silence, at
+once and that late. In the field one interpretation feed, 57 s of holes in 5
+minutes, went through a mixer of its own, and every aligner after that mixer
+(five in a row) read the late silence as lateness or as a rejoin's stale
+backlog: the pace rose 1.1 s in a replay (1.3 s in the field) with the feed
+itself never later than before, and the stages discarded programme audio.
+
+**The choice.**
+
+- **A mixer is never held.** Toward an audio aggregator an input silent for W
+  is absent, the others quiet too or not, and is gapped at the pace. A freeze
+  of its own process is held as before. A task that woke over 20 ms late
+  (`WAKE_LATE_NS`), so by a stop too short to count as a freeze, looks again
+  one tick on, since what it missed may be about to come in.
+- **A muxer still holds** (Q-A, "carry it"): it leaves no late silence, and
+  its video and audio stop together.
+- **No stretch reaches back over a stall.** An arrival after a freeze, a
+  common stall or the member's own silence past W starts its lateness afresh
+  (`PaceGroup::hear`). p4-20 kept that stretch out only while the burst was
+  observed held, and a burst up to twice the pace late ended at its first
+  arrival: with a pace of 750 ms every stall up to 750 ms counted, half its
+  length at once. A lateness that lasts still sets the pace, from what follows.
+- **A reported hole is no rhythm.** The length of a GAP comes off the wait
+  before it, so a flaky feed's losses do not raise its W (3 × p95, up to 2 s)
+  and with it each stop of the mixer.
+- **A mixer's input with holes is absent 40 ms sooner.** One that reported a
+  hole in the last hour (`HOLED_NS`, `HOLED_SPARE_NS`) is absent at
+  W − 40 ms, 60 ms at the least W. The wait for it is a pause in the mixer's
+  output, so in every stage after it, the ducker's programme included. With
+  100 ms at every stage that pause came to within a millisecond of the next
+  stage's own W, and a run in which it ended 1 ms after it lost 96 ms of
+  programme. Only a feed's first mixer sees its holes (a mixer's output has
+  none), so the later stages keep their W, and an input with no holes too.
+  Measured over 111 holes: a pause of 60 ms at the later stages, 35 ms or
+  more short of their W. The first hole in an hour still makes one of 100 ms.
+- **Only data ends an absence.** While its feed is out, an ingest reports the
+  hole every 250 ms (a GAP). Each was a return, absent again W later, which a
+  mixer's only input would now have kept up for as long as its feed is out. The
+  reports move its gaps' horizon as before, so its first data is placed as it was.
+
+**What it costs.** Where a mixer's only flowing input is held up upstream, not
+lost, for longer than W (a stalled module), its backlog is now stale at the
+mixer instead of carried late; so it already was in every mixer with a second
+input flowing. And as that mixer goes on, the stages after it see no common
+stall any more: their other inputs are absent at W and lose what of the stall
+is over the pace. On the drift bench (one feed 750 ms late, the programme on
+time, the group at 780 ms) every input stopped together for 0.5, 1 and 3 s and
+came back whole: 0, 236 and 2236 ms of programme lost and 76 video frames,
+against 0, 0 and 1616 ms and 47 before, there with 0.6 s more delay for good
+(the first two stops had raised the pace). The process itself stopped as long:
+nothing of the programme's sound lost. An input that comes back later for good
+is gapped until the pace reaches it (B-80), where a lone input was waited for.
+An input with holes in the last hour, the programme's own too, loses a delivery
+pause of over 60 ms whole (a 70 ms one: 80 ms), and with packets of 30 to 36 ms
+at times one good packet after a single lost one.
