@@ -3,6 +3,29 @@
 Operator-facing notes per release, newest first. What changed on the box,
 what to expect, what to do. Engineering detail is in `docs/adr/`.
 
+## Unreleased — fixes
+
+**The Transcoder takes H.265 input (#858)**
+
+- **Before:** the Transcoder decoded H.264 only. An H.265 source gave no video,
+  and the module cycled between "Internal data stream error" and stopped.
+- **Now** it probes its input's video codec when it starts and decodes H.264 or
+  H.265. The Input status shows the codec it found. "h264 (assumed)" means the
+  source was not sending yet; that is the old behaviour, and right for H.264.
+- **If the source changes codec** while running, the module restarts itself
+  onto the right decoder, a few seconds' interruption to its outputs. It
+  restarts only when a probe proves the running decoder wrong, at most once
+  every 10 seconds, and never restarts a module that was stopped.
+- **A source the Transcoder cannot decode** (MPEG-2, AV1) shows a health error
+  naming the codec, instead of the generic stream error.
+- **10-bit or 4:2:2 H.265 sources** are converted to 8-bit 4:2:0 before encoding,
+  so the outputs stay playable on the players.
+- **Interlaced (field-coded) H.265** needs deinterlacing on (the default). With
+  Deinterlace set to off it does not play.
+- **Cost:** H.265 decode is about half a core more than H.264 for 1080p50 on an
+  x86 gateway. A start waits for the probe: about 0.3 s, at most 1.5 s when the
+  source sends nothing. Once running, latency is unchanged.
+
 ## Unreleased — house-clock timing, Phase 5 (v2.0.0.104)
 
 Draft: Phase 5 is being built. Lines are added as its parts land.

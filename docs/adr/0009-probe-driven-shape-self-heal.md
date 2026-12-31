@@ -77,3 +77,30 @@ keeps the text above. Field: on ZA-SCC-FRA-Master01 (2026-10-30) every
 warning of 10:19-10:20Z in the engine's 1000-line log was the probe's
 "No audio caps detected". (`plugins/audio-transcoder/engine/probeReport.ts`;
 `AudioTranscoderModule.probeLog.test.ts`.)
+
+## Amendment 2026-12-10 — the video Transcoder: the error is the re-probe trigger (#858)
+
+The video Transcoder now probes its input's video codec at start
+(`plugins/transcoder/engine/videoCodecProbe.ts`) and builds the H.264 or H.265
+decode chain from it. Its fallback, when nothing is identified, is the H.264
+chain. Rule 1's timer does not apply to it: that timer exists because the audio
+fallback (`decodebin`) can wedge **silently**, while a video chain for the wrong
+codec fails **loudly**. The demux's video pad does not link, and the stream
+stops with "reason not-linked" on the first PMT and again on every
+`restartOnError` replay. So the error is the trigger: a not-linked error
+re-probes, at most one probe at a time and one per 10 s (rule 1's cadence), and
+the start probe does not count against that limit. An idle source raises no
+error and costs no probe.
+
+Rule 2 is **broadened** for this module: a self-restart is allowed from the
+fallback, or from an erroring pipeline that the probe proves mis-shaped (an
+H.264/H.265 answer different from the built chain). A pipeline that is not
+erroring is never restarted. A same-codec answer, or none, leaves the error to
+the runner's replay. An undecodable codec (MPEG-2, AV1…) gets a health error
+naming it and no restart. The restart reuses its probe's answer for the new
+build. The external-stop latch is the audio transcoder's.
+(`plugins/transcoder/engine/inputCodec.ts`; `inputCodec.test.ts`.)
+
+The in-pipeline `tsProbe` was rejected as the trigger. Its tee ahead of the
+demux masks the demux's not-linked, so a wrong-codec pipeline would sit
+silently at health ok, which is the failure this ADR exists to prevent.

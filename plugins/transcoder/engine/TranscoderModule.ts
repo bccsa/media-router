@@ -23,9 +23,11 @@ import {
     applySubtitleLiveUpdates,
     renderDemuxInput,
 } from '@media-router/plugin-subtitle-core';
+import { busInputSource, InputCodecWatch } from './inputCodec.js';
 import { buildPipeline, deinterlaceMethodForArch, DEMUX_NAME } from './transcoderPipeline.js';
 import { renditionSummary, throughputSection } from './transcoderStatus.js';
 import { BURNIN_ALIGNER } from './transcoderSubtitles.js';
+import { probeVideoCodec } from './videoCodecProbe.js';
 import {
     buildDynamicPorts,
     outputPortId,
@@ -76,6 +78,16 @@ export class TranscoderModule extends GstPluginBase {
         const s = this.services?.mediaRouter?.getModuleBusSource(this.services.instanceId, port);
         return s ? { tap: busSrcTapName({ port: s.port, socketPath: s.socketPath }) } : null;
     }
+
+    /** The input's video codec: probed at start, self-heal on a wrong-codec error (#858). */
+    private readonly inputCodec = new InputCodecWatch({
+        probe: probeVideoCodec,
+        source: () => busInputSource(this.services, 'mpegts-in'),
+        stop: () => this.onStop(),
+        start: () => this.onStart(),
+        setDiagnosis: (text) => this.setHealth('error', text),
+        log: () => this.log,
+    });
 
     /** Bus-egress tee names captured at build time (`busout_<port>`), one per rendition. */
     private sinkNames: string[] = [];
@@ -156,13 +168,20 @@ export class TranscoderModule extends GstPluginBase {
     }
 
     async onStart(): Promise<void> {
+        // The decode chain depends on the input codec: probe before the build.
+        await this.inputCodec.beforeStart();
         // super.onStart() invokes buildPipeline, which populates the input /
         // encoder status sections and captures sinkNames/renditions.
         await super.onStart();
+        // A stop that landed during the awaits above leaves no poller or watch running on a
+        // module that is no longer up (the audio transcoder re-checks the same latch).
+        if (this.inputCodec.stopped) return;
         this.throughput.start();
+        this.inputCodec.attach(this.childProcess);
     }
 
     async onStop(): Promise<void> {
+        this.inputCodec.noteStop();
         this.throughput.stop();
         await super.onStop();
     }
@@ -264,6 +283,7 @@ export class TranscoderModule extends GstPluginBase {
             framerate,
             gopFrames,
             bufferMs,
+            inputCodec: this.inputCodec.codec(),
             decodeThreads,
             deinterlace,
             // Host CPU decides yadif vs greedyl, at build time (#817).
@@ -277,7 +297,10 @@ export class TranscoderModule extends GstPluginBase {
 
         this.sinkNames = result.sinkNames;
         this.renditions = renditions;
-        this.setStatusData('input', { channel: upstream.port });
+        this.setStatusData('input', {
+            channel: upstream.port,
+            codec: this.inputCodec.statusCodec(),
+        });
         // Headline codec/impl reflect what actually runs: the shared value when
         // every rendition resolves to the same one, else 'mixed'. Per-rendition
         // overrides are flagged inline in the renditions summary. (Derived from
@@ -293,10 +316,9 @@ export class TranscoderModule extends GstPluginBase {
         });
         this.setHealth('ok');
 
-        // Decode threading is set INLINE in the pipeline (explicit
-        // `avdec_h264 thread-type=frame`, see buildPipeline) rather than left to
-        // the engine runner's decoder auto-plug hook, which does not reliably
-        // apply it.
+        // Decode threading is set INLINE in the pipeline (the explicit decoder's
+        // `thread-type=frame`, see transcoderDecode.ts) rather than left to the
+        // engine runner's decoder auto-plug hook, which does not reliably apply it.
         return {
             pipeline: result.pipeline,
             restartOnError: true,

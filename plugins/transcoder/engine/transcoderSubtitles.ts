@@ -13,7 +13,7 @@ export const BURNIN_ALIGNER = 'burnin';
 export const BURNIN_VIDEO_WATCH = 'aw_burnv';
 
 /**
- * The video's member of the pace group, on the compressed video before h264parse: an access
+ * The video's member of the pace group, on the compressed video before the parser: an access
  * unit leaves at its time + the pace, the cue path's measured lateness, so each cue reaches the
  * bridge ahead of its frame by the decode latency. 5 s at 64 Mbit/s; full, it holds upstream.
  */
@@ -27,7 +27,7 @@ export function buildBurninWatch(): string {
 export interface TranscoderSubtitles {
     /** `textoverlay … ! ` — before the rendition tee. */
     overlay: string;
-    /** The video's watch (`… ! `) before h264parse. */
+    /** The video's watch (`… ! `) before the parser (h264parse / h265parse). */
     videoWatch: string;
     /** Appended to the pipeline string with a space. */
     inputFragment: string;

@@ -1,6 +1,11 @@
+import { EventEmitter } from 'node:events';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { bitrateBadge } from '@media-router/engine';
 import { TranscoderModule } from './TranscoderModule.js';
+
+// The start-time input probe (#858): answered by the test instead of gst-launch.
+const probeVideoCodec = vi.hoisted(() => vi.fn());
+vi.mock('./videoCodecProbe.js', () => ({ probeVideoCodec }));
 
 function makeModule(opts: { upstream?: { port: number; socketPath: string } | undefined } = {}) {
     const module = new TranscoderModule();
@@ -120,6 +125,39 @@ describe('buildPipeline', () => {
             'encoder',
             expect.objectContaining({ codec: 'h264', impl: 'software' }),
         );
+    });
+
+    it('decodes the probed H.265 input and shows the codec on the input status (#858)', async () => {
+        const { module, getModuleBusSource } = makeModule();
+        getModuleBusSource.mockImplementation((_id: string, portId?: string) =>
+            portId === 'subtitles-in'
+                ? undefined
+                : ({ port: 5004, socketPath: '/tmp/e.sock', sourceModuleId: 'split-1' } as never),
+        );
+        (module as any).services.mediaRouter.moduleName = (id: string) => id;
+        probeVideoCodec.mockResolvedValueOnce({ codec: 'h265', rawCaps: 'video/x-h265' });
+        await (module as any).inputCodec.beforeStart();
+        expect(probeVideoCodec).toHaveBeenCalledWith('/tmp/e.sock');
+        const desc = module.buildPipeline({
+            renditions: [{ width: 1280, height: 720, bitrate: 2500 }],
+        })!;
+        expect(desc.pipeline).toContain('capsfilter caps="video/x-h265" ! h265parse ! avdec_h265');
+        expect((module as any).setStatusData).toHaveBeenCalledWith('input', {
+            channel: 5004,
+            codec: 'h265',
+        });
+    });
+
+    it('builds the H.264 chain before any probe, and says the codec is assumed', () => {
+        const { module } = makeModule();
+        const desc = module.buildPipeline({
+            renditions: [{ width: 1280, height: 720, bitrate: 2500 }],
+        })!;
+        expect(desc.pipeline).toContain('capsfilter caps="video/x-h264" ! h264parse ! avdec_h264');
+        expect((module as any).setStatusData).toHaveBeenCalledWith('input', {
+            channel: 5004,
+            codec: 'h264 (assumed)',
+        });
     });
 
     it('declares no stamper policy: every egress is stamped by identity (WI-P2-3)', () => {
@@ -494,5 +532,130 @@ describe('TranscoderModule throughput (multi-counter ThroughputPoller)', () => {
         await runOneTick(module);
         expect(module.setStatusData).not.toHaveBeenCalledWith('throughput', expect.anything());
         expect(module.setBadge).not.toHaveBeenCalled();
+    });
+});
+
+describe('input-codec self-heal, wired through onStart / onStop (#858)', () => {
+    const NOT_LINKED = {
+        message: 'Internal data stream error.',
+        debug: 'gstbasesrc.c(3187): gst_base_src_loop (): streaming stopped, reason not-linked (-1)',
+    };
+    const RENDITIONS = { renditions: [{ width: 1280, height: 720, bitrate: 2500 }] };
+    const base = Object.getPrototypeOf(TranscoderModule.prototype);
+    const spies: { mockRestore(): void }[] = [];
+    afterEach(() => spies.splice(0).forEach((s) => s.mockRestore()));
+
+    const flush = async (): Promise<void> => {
+        for (let i = 0; i < 20; i++) await Promise.resolve();
+    };
+
+    /** The real module over a stubbed base: each start builds and gets a fresh pipeline. */
+    function wired(answers: (string | Promise<unknown>)[]) {
+        probeVideoCodec.mockReset();
+        for (const a of answers)
+            probeVideoCodec.mockReturnValueOnce(
+                typeof a === 'string' ? Promise.resolve({ codec: a, rawCaps: '' }) : a,
+            );
+        const { module, getModuleBusSource } = makeModule();
+        getModuleBusSource.mockImplementation((_id: string, portId?: string) =>
+            portId === 'subtitles-in'
+                ? undefined
+                : ({ port: 5004, socketPath: '/tmp/e.sock', sourceModuleId: 'split-1' } as never),
+        );
+        const m = module as any;
+        m.services.mediaRouter.moduleName = (id: string) => id;
+        m.config = RENDITIONS;
+        m.throughput = { start: vi.fn(), stop: vi.fn() };
+        const pipelines: string[] = [];
+        let child: EventEmitter | null = null;
+        const baseStart = vi.spyOn(base, 'onStart').mockImplementation(async function (this: any) {
+            pipelines.push(this.buildPipeline(this.config).pipeline);
+            child = new EventEmitter();
+            // The base class's own handler is first, with the generic text.
+            child.on('error', (d: { message: string }) => this.setHealth('error', d.message));
+            this.childProcess = child;
+        });
+        const baseStop = vi.spyOn(base, 'onStop').mockImplementation(async function (this: any) {
+            this.childProcess = null;
+        });
+        spies.push(baseStart, baseStop);
+        return {
+            module,
+            m,
+            pipelines,
+            baseStart,
+            baseStop,
+            error: () => child?.emit('error', NOT_LINKED),
+        };
+    }
+
+    it('restarts the H.264 fallback onto H.265 on its not-linked error', async () => {
+        const w = wired(['unknown', 'h265']);
+        await w.module.onStart();
+        expect(w.pipelines[0]).toContain('h264parse ! avdec_h264');
+        expect(w.m.throughput.start).toHaveBeenCalledTimes(1);
+
+        w.error();
+        await flush();
+        expect(w.baseStop).toHaveBeenCalledTimes(1);
+        expect(w.baseStart).toHaveBeenCalledTimes(2);
+        expect(w.pipelines[1]).toContain('h265parse ! avdec_h265');
+        expect(probeVideoCodec).toHaveBeenCalledTimes(2); // the restart reused the answer
+        const inputStatus = w.m.setStatusData.mock.calls.filter((c: unknown[]) => c[0] === 'input');
+        expect(inputStatus.at(-1)).toEqual(['input', { channel: 5004, codec: 'h265' }]);
+    });
+
+    it('an engine stop during the re-probe leaves the module stopped', async () => {
+        let answer!: (r: unknown) => void;
+        const w = wired(['h264', new Promise((r) => (answer = r))]);
+        await w.module.onStart();
+        w.error();
+        await w.module.onStop(); // the operator disables it
+        answer({ codec: 'h265', rawCaps: '' });
+        await flush();
+        expect(w.baseStart).toHaveBeenCalledTimes(1);
+        expect(w.baseStop).toHaveBeenCalledTimes(1);
+    });
+
+    it("an engine stop during the restart's teardown is not undone", async () => {
+        const w = wired(['h264', 'h265']);
+        let teardown!: () => void;
+        w.baseStop.mockImplementationOnce(() => new Promise<void>((r) => (teardown = r)));
+        await w.module.onStart();
+        w.error();
+        await flush();
+        expect(w.baseStop).toHaveBeenCalledTimes(1); // our own stop, still tearing down
+        await w.module.onStop(); // the engine's, landing meanwhile
+        teardown();
+        await flush();
+        expect(w.baseStart).toHaveBeenCalledTimes(1);
+    });
+
+    it("names an undecodable codec over the base class's generic error, without restarting", async () => {
+        const w = wired(['h264', 'mpeg2']);
+        await w.module.onStart();
+        const diagnosis = [
+            'error',
+            'Input video is MPEG-2 — the Transcoder decodes H.264 and H.265',
+        ];
+        w.error();
+        await flush();
+        expect(w.m.setHealth.mock.calls.at(-1)).toEqual(diagnosis);
+        w.error(); // the runner's replay: the base sets the generic text, the watch sets it back
+        expect(w.m.setHealth.mock.calls.at(-1)).toEqual(diagnosis);
+        expect(w.baseStop).not.toHaveBeenCalled();
+    });
+
+    it('a stop that lands during the start leaves no poller or watch armed', async () => {
+        const w = wired(['h264', 'h265']);
+        w.baseStart.mockImplementationOnce(async function (this: any) {
+            this.childProcess = new EventEmitter();
+            await w.module.onStop();
+        });
+        await w.module.onStart();
+        expect(w.m.throughput.start).not.toHaveBeenCalled();
+        w.m.childProcess?.emit('error', NOT_LINKED);
+        await flush();
+        expect(probeVideoCodec).toHaveBeenCalledTimes(1);
     });
 });

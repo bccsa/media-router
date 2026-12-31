@@ -30,6 +30,10 @@ import type { TranscoderOutput } from './transcoderPorts.js';
  *     re-frames itself (house-clock WI-P3-18, OQ-26).
  *   - 2026-11-09: the raw-frame queue and each leaf's decoder-pool queue are
  *     non-leaky: a slow encoder is lateness, not lost frames (B-173).
+ *   - 2026-12-10: GOLDEN_H265_INPUT added — the probed H.265 input decodes with
+ *     h265parse ! avdec_h265, pinned to 8-bit I420 after the raw buffer (after the
+ *     deinterlacer when there is one, transcoderDecode.ts) (#858). The H.264
+ *     strings above are unchanged (H.264 stays the default and the fallback).
  */
 
 const outputs: TranscoderOutput[] = [
@@ -79,6 +83,9 @@ const GOLDEN_V4L2_SCALER =
 const GOLDEN_VA_SCALER =
     'unixfdsrc socket-path=/tmp/mr-bus-5000.sock ! mrlateness name=lat_busin_5000 reference=house ! queue leaky=2 max-size-time=5000000000 max-size-buffers=0 max-size-bytes=40000000 ! queue leaky=0 max-size-time=700000000 max-size-buffers=0 max-size-bytes=0 ! mrtsdemux name=demux media=video ! capsfilter caps="video/x-h264" ! h264parse ! avdec_h264 thread-type=frame max-threads=3 ! queue leaky=0 max-size-time=700000000 max-size-buffers=0 max-size-bytes=0 ! videorate drop-only=true skip-to-first=true ! video/x-raw,framerate=25/1;video/x-raw,framerate=[1/1,25/1] ! tee name=t t. ! queue leaky=0 max-size-buffers=4 max-size-time=0 max-size-bytes=0 ! videoscale ! video/x-raw,width=1920,height=1080 ! videoconvert ! v4l2h264enc name=venc_0 extra-controls="controls,video_bitrate=5000000,video_bitrate_mode=0,repeat_sequence_header=1,video_gop_size=60,h264_i_frame_period=60" ! video/x-h264,level=(string)4.2 ! h264parse config-interval=1 ! mpegtsmux name=mux_0 latency=0 alignment=0 ! capssetter caps="video/mpegts, systemstream=(boolean)true, packetsize=(int)188" replace=true ! capsfilter caps="video/mpegts, systemstream=(boolean)true, packetsize=(int)188" ! mrlateness name=lat_busout_40100 reference=running-time ! tee name=busout_40100 allow-not-linked=true t. ! queue leaky=0 max-size-buffers=4 max-size-time=0 max-size-bytes=0 ! videoscale ! video/x-raw,width=854,height=480 ! videoconvert ! x264enc name=venc_1 tune=zerolatency bitrate=1200 speed-preset=medium key-int-max=60 bframes=0 interlaced=true option-string="vbv-maxrate=1800:vbv-bufsize=900:scenecut=30" ! video/x-h264,profile=baseline ! h264parse config-interval=1 ! mpegtsmux name=mux_1 latency=0 alignment=0 ! capssetter caps="video/mpegts, systemstream=(boolean)true, packetsize=(int)188" replace=true ! capsfilter caps="video/mpegts, systemstream=(boolean)true, packetsize=(int)188" ! mrlateness name=lat_busout_40101 reference=running-time ! tee name=busout_40101 allow-not-linked=true';
 
+const GOLDEN_H265_INPUT =
+    'unixfdsrc socket-path=/tmp/mr-bus-5000.sock ! mrlateness name=lat_busin_5000 reference=house ! queue leaky=2 max-size-time=5000000000 max-size-buffers=0 max-size-bytes=40000000 ! queue leaky=0 max-size-time=700000000 max-size-buffers=0 max-size-bytes=0 ! mrtsdemux name=demux media=video ! capsfilter caps="video/x-h265" ! h265parse ! avdec_h265 thread-type=frame max-threads=3 ! queue leaky=0 max-size-time=700000000 max-size-buffers=0 max-size-bytes=0 ! videoconvert ! video/x-raw,format=I420 ! videorate drop-only=true skip-to-first=true ! video/x-raw,framerate=25/1;video/x-raw,framerate=[1/1,25/1] ! tee name=t t. ! queue leaky=0 max-size-buffers=4 max-size-time=0 max-size-bytes=0 ! v4l2convert ! video/x-raw,width=1920,height=1080 ! v4l2h264enc name=venc_0 extra-controls="controls,video_bitrate=5000000,video_bitrate_mode=0,repeat_sequence_header=1,video_gop_size=60,h264_i_frame_period=60" ! video/x-h264,level=(string)4.2 ! h264parse config-interval=1 ! mpegtsmux name=mux_0 latency=0 alignment=0 ! capssetter caps="video/mpegts, systemstream=(boolean)true, packetsize=(int)188" replace=true ! capsfilter caps="video/mpegts, systemstream=(boolean)true, packetsize=(int)188" ! mrlateness name=lat_busout_40100 reference=running-time ! tee name=busout_40100 allow-not-linked=true t. ! queue leaky=0 max-size-buffers=4 max-size-time=0 max-size-bytes=0 ! videoscale ! video/x-raw,width=854,height=480 ! videoconvert ! x264enc name=venc_1 tune=zerolatency bitrate=1200 speed-preset=medium key-int-max=60 bframes=0 interlaced=true option-string="vbv-maxrate=1800:vbv-bufsize=900:scenecut=30" ! video/x-h264,profile=baseline ! h264parse config-interval=1 ! mpegtsmux name=mux_1 latency=0 alignment=0 ! capssetter caps="video/mpegts, systemstream=(boolean)true, packetsize=(int)188" replace=true ! capsfilter caps="video/mpegts, systemstream=(boolean)true, packetsize=(int)188" ! mrlateness name=lat_busout_40101 reference=running-time ! tee name=busout_40101 allow-not-linked=true';
+
 describe('transcoderPipeline golden strings (pre-refactor capture)', () => {
     it('v4l2 hw scaler available: byte-identical to the pre-refactor builder', () => {
         const res = buildPipeline({ ...base, hwScalers: { va: false, v4l2: true } });
@@ -90,6 +97,19 @@ describe('transcoderPipeline golden strings (pre-refactor capture)', () => {
         const res = buildPipeline({ ...base, hwScalers: { va: true, v4l2: false } });
         expect(res!.pipeline).toBe(GOLDEN_VA_SCALER);
         expect(res!.sinkNames).toEqual(['busout_40100', 'busout_40101']);
+    });
+
+    it('H.265 input: the H.265 decode chain, pinned to 8-bit 4:2:0, the rest unchanged', () => {
+        const res = buildPipeline({
+            ...base,
+            inputCodec: 'h265',
+            hwScalers: { va: false, v4l2: true },
+        });
+        expect(res!.pipeline).toBe(GOLDEN_H265_INPUT);
+        expect(
+            buildPipeline({ ...base, inputCodec: 'h264', hwScalers: { va: false, v4l2: true } })!
+                .pipeline,
+        ).toBe(GOLDEN_V4L2_SCALER);
     });
 
     it('no hold queue anywhere, a subtitle source wired or not (no subhold, min-threshold-time; OQ-24)', () => {

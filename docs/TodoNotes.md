@@ -2,6 +2,17 @@
 
 ## Open
 
+### Transcoder H.265 input (#858, ADR-0009 amendment, 2026-12-10)
+
+- [x] Start-time video codec probe (`videoCodecProbe.ts`, parsebin on the edge socket, container caps skipped), H.264/H.265 decode chain (`transcoderDecode.ts`, H.265 pinned to 8-bit I420 after the deinterlacer: field-coded HEVC decodes to `format:Interlaced`, which videoconvert refuses), not-linked error → re-probe → restart on a proven mismatch (`inputCodec.ts`).
+- [ ] Field check on an x86 gate with an H.265 source; mid-life codec change on a test box.
+- [ ] Pi 5: software H.265 1080p50 decode (`avdec_h265 max-threads=3`) is unmeasured; only the x86 gate is.
+- [ ] Field-coded H.265 with deinterlace `off` fails not-negotiated (the leaves' scale/convert refuse `interlace-mode=alternate`, pin or not): weave the fields or refuse `off` for it.
+- [ ] Multi-program TS with different video codecs: the probe's stock `tsdemux` takes the first PMT seen, `mrtsdemux` the PAT's first program; if they disagree the error loop has no heal. Single-program sources are unaffected.
+- [ ] VA decode for H.265 (`vah265dec` 13 % vs `avdec_h265` 45 % of a core at 1080p50 on the gate): needs the shared deinterlace/videorate chain to accept VA memory or a download.
+- [ ] The H.264 path has no 8-bit 4:2:0 pin: a High 4:2:2 H.264 source still reaches x264enc as 4:2:2 (the MR-075 class, pre-existing).
+- [ ] A tee-less in-pipeline codec signal (`stream:discovered` on the transcoder's demux, both runners) could replace the error-triggered re-probe for codec changes.
+
 ### Routing editor pages and cross-references (#871, ADR-0030, 2026-11-27)
 - [x] Data model and manager: `editor` in the profile (`shared-types/src/editorLayout.ts`: `EditorLayoutSchema`, `parseStoredEditorLayout`); `editor` is an engine branch on the manager tree; browser writes whitelisted (`tree/editorWrites.ts`); `EditorBatch` (`editorRules.ts`) numbers refs, seeds, swallows no-op adds/removes (echo to the writer only), cleans up after module, connection and port removals (the dynamic-ports handler too) and refuses an invalid batch's editor ops; import parse, activation republish, rollback keeps `nextRef`. Engine tests prove routers store it with no side effect. Docs: tree-api §6.5.
 - [x] UI (plan phases B and C): bottom page tabs with add, rename, reorder and delete (`PageTabs.vue`, `PageDeleteDialog.vue`, `usePages.ts`, op lists in `utils/pageOps.ts`); Move to page / new page with the PipeWire block, moved modules placed right of the target page's content (`utils/crossRefMoves.ts`); cross-reference tags and stub edges on the canvas (`XrefNode.vue`, `useXrefNodes.ts`, `utils/xrefCanvas.ts`), their cross-references kept by the manager since 2026-12-01 (`xrefReconcile.ts`, which also forgets the place of a tag no longer drawn); link picker (`XrefLinkPicker.vue`, `utils/crossRefCandidates.ts`), tag menus and settings panel (`XrefSettingsPanel.vue`, `useCrossRefs.ts`, `useXrefUi.ts`).

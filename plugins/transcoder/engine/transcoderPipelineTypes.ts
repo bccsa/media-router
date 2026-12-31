@@ -7,6 +7,9 @@ import type { TranscoderOutput } from './transcoderPorts.js';
 
 export type DeinterlaceMethod = 'yadif' | 'greedyl';
 
+/** The input video codecs the transcoder decodes (`transcoderDecode.ts`). */
+export type InputCodec = 'h264' | 'h265';
+
 export interface TranscoderPipelineInputs {
     input: { port: number; socketPath?: string };
     /** One output per rendition. Each carries its own fully-resolved encoder
@@ -24,7 +27,11 @@ export interface TranscoderPipelineInputs {
      *  is this much latency. Never buffered leakily on the compressed stream —
      *  see buildPipeline. Shared: sizes the single decode chain. */
     bufferMs?: number;
-    /** 'multi' (default) sets `avdec_h264 thread-type=frame max-threads=3` so the
+    /** The input's video codec, from the module's start-time probe (`videoCodecProbe.ts`);
+     *  picks the decode chain (`transcoderDecode.ts`). Default 'h264' — also the module's
+     *  fallback while the probe has not identified the codec. */
+    inputCodec?: InputCodec;
+    /** 'multi' (default) sets `thread-type=frame max-threads=3` on the avdec decoder so the
      *  decode spreads across cores on the live feed; 'single' is GStreamer's
      *  default one-core live decode (lowest latency). Shared: one decoder. */
     decodeThreads?: 'multi' | 'single';
