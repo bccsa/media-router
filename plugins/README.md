@@ -2201,7 +2201,7 @@ Discarded on rejoin, a dark input keeping its section (so does one whose
 producer stopped while still wired, and an input whose tap has gone quiet
 under watches that report on, such as a muxer pin whose producer stopped,
 shows absent: B-93), and a pace that falls by itself logs "Pace fell by <ms>
-ms: every input steady for <fall-after>" (B-82); audio-processing adds
+ms: no input needed it for <time>" (B-82, B-272); audio-processing adds
 Processing latency (its LSP chain's reported lookahead, OQ-22). Lateness is
 display only: no threshold and no warning on it (OQ-8, deferred until the
 fleet has numbers), and its trend is a row with no alarm and no setting (OQ-34);

@@ -1,9 +1,10 @@
 // ArrivalRhythm, PaceGroup, PaceRegistry and GapPlanner (plan ch. 6 WI-P2-6): W on synthetic
 // rhythms and deliveries (B-244), the pace's rules (seeds, the window, recomputed on leave, a
 // lateness over wall time that a backlog's drain does not move, as the sort before a1b found it),
-// the pace read lock-free (B-79), the slew (B-80), stale arrivals (B-81), the fall (B-82), the
-// ceiling and held arrivals (B-204), the re-anchor (B-205), a freeze's burst and the common stall
-// (p4-20), a join into a running group and the gap stretches or pieces an absent input gets.
+// the pace read lock-free (B-79), the slew (B-80), stale arrivals (B-81), the fall (B-82), a
+// member's level, its step down and its absence (B-272), the ceiling and held arrivals (B-204),
+// the re-anchor (B-205), a freeze's burst and the common stall (p4-20), a join into a running
+// group and the gap stretches or pieces an absent input gets.
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -11,6 +12,7 @@
 #include <cstdio>
 #include <deque>
 #include <map>
+#include <memory>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -1390,6 +1392,448 @@ void test_fall() {
     }
 }
 
+// --- a member's level, its step down and its absence (B-272) ---------------------------------
+
+// Two members every 20 ms, member 1 steady at 20 ms, member 2 at `late(t)`, silent and muted at
+// AWAY. Keeps the falls reported (when, by, after how long) and when the pace rose by over 10 ms,
+// a rise over within 2 s (a slew, a step's median halfway) being one.
+struct LevelRun {
+    static constexpr int64_t AWAY = INT64_MAX;
+    struct Fell {
+        int64_t at, by, after;
+    };
+    PaceGroup g;
+    int64_t t = 0, low = 0;
+    bool away = false;
+    std::vector<Fell> fell;
+    std::vector<int64_t> rose;
+    explicit LevelRun(int64_t seed = -1) {
+        g.join(1, -1);
+        g.join(2, seed);
+        g.start();
+    }
+    template <class F>
+    void run(int64_t until, F late) {
+        for (; t < until; t += 20 * MS) {
+            const int64_t l = late(t);
+            take([&](PaceGroup::Event* ev) { g.observe(1, t, 20 * MS, false, false, ev); });
+            if (l == AWAY) {
+                if (!away) g.mute(2, t);
+            } else {
+                take([&](PaceGroup::Event* ev) { g.observe(2, t, l, away, false, ev); });
+            }
+            away = l == AWAY;
+            const int64_t p = g.pace_at(t);
+            if (p > low + 10 * MS && (rose.empty() || t > rose.back() + 2 * S)) rose.push_back(t);
+            low = p > low + 10 * MS ? p : std::min(low, p);
+        }
+    }
+    template <class C>
+    void take(C call) {
+        PaceGroup::Event ev;
+        call(&ev);
+        if (ev.fell_ns) fell.push_back({t, ev.fell_ns, ev.after_ns});
+    }
+};
+
+void test_level_step() {
+    // Its ingest switched from Trust to Restamp: 750 ms late for a minute, then 150 ms early.
+    LevelRun a;
+    a.run(60 * S, [](int64_t) { return 750 * MS; });
+    a.run(119 * S, [](int64_t) { return -150 * MS; });
+    CHECK("level: a member 750 ms late for a minute, then 150 ms early for 59 s: the pace holds",
+          a.g.pace_at(a.t) == 750 * MS && a.fell.empty());
+    a.run(124 * S, [](int64_t) { return -150 * MS; });
+    CHECK("level: ... given back in one skip once it held 60 s (180-270 s before), which the event"
+          " says",
+          a.fell.size() == 1 && a.fell[0].by == 730 * MS && a.fell[0].after == 60 * S &&
+              a.fell[0].at >= 120 * S && a.fell[0].at <= 123 * S && a.g.pace_at(a.t) == 20 * MS);
+
+    // An aligner upstream fell by 2 s: a skip of 1 s, the other 2 s later.
+    LevelRun b;
+    b.run(40 * S, [](int64_t) { return 2 * S; });
+    b.run(42 * S, [](int64_t) { return S; });
+    b.run(110 * S, [](int64_t) { return 20 * MS; });
+    CHECK("level: a member that steps down by 1 s twice, 2 s apart: both given back 60 s after",
+          b.fell.size() == 2 && b.fell[1].at <= 106 * S && b.g.pace_at(b.t) == 20 * MS);
+
+    // Again 15 s after the first: the level between was held long enough by what came before it.
+    LevelRun c;
+    c.run(40 * S, [](int64_t) { return 900 * MS; });
+    c.run(55 * S, [](int64_t) { return 500 * MS; });
+    c.run(120 * S, [](int64_t) { return 100 * MS; });
+    CHECK("level: two steps down 15 s apart, each given back 60 s after it",
+          c.fell.size() == 2 && c.fell[0].by == 400 * MS && c.fell[1].by == 400 * MS &&
+              c.fell[0].at <= 103 * S && c.fell[1].at <= 118 * S);
+
+    // Jitter, its size kept over the new level.
+    Rand r(7);
+    LevelRun j;
+    int64_t jit = 0;
+    const auto noisy = [&](int64_t base) {
+        return [&r, &jit, base](int64_t t) {
+            if (t % S == 0) jit = r.in(0, 60 * MS);
+            return base + jit;
+        };
+    };
+    j.run(90 * S, noisy(700 * MS));
+    j.run(154 * S, noisy(100 * MS));
+    CHECK("level: a level with 60 ms of jitter steps down by 600 ms: given back, its jitter kept",
+          j.fell.size() == 1 && j.g.pace_at(j.t) >= 140 * MS && j.g.pace_at(j.t) <= 180 * MS);
+
+    // On time, but for one delay step its ingest takes 10 s to relock on: back 60 s after it.
+    bool back = true;
+    for (const int64_t x : {34 * MS, 108 * MS, 450 * MS}) {
+        LevelRun o;
+        const auto step = [x](int64_t t) {
+            return 60 * MS + (t >= 60 * S + x && t < 70 * S ? x : 0);
+        };
+        o.run(129 * S, step);
+        back = back && o.fell.empty() && o.g.pace_at(o.t) == 60 * MS + x;
+        o.run(135 * S, step);
+        back = back && o.fell.size() == 1 && o.fell[0].by == x && o.g.pace_at(o.t) == 60 * MS;
+    }
+    CHECK("level: 34, 108 and 450 ms later for 10 s, once: given back 60 to 65 s after (180-270 s"
+          " before)",
+          back);
+
+    // Seeded with what it then shows, as an input is: the seed is no spike.
+    LevelRun s(760 * MS);
+    s.run(60 * S, [](int64_t) { return 750 * MS; });
+    s.run(124 * S, [](int64_t) { return 20 * MS; });
+    CHECK("level: a seed near what the member shows does not hold its step down",
+          s.g.pace_at(s.t) <= 30 * MS);
+    LevelRun u(400 * MS);
+    u.run(269 * S, [](int64_t) { return 20 * MS; });
+    const bool kept = u.g.pace_at(u.t) == 400 * MS;
+    u.run(271 * S, [](int64_t) { return 20 * MS; });
+    CHECK("level: a seed over what it shows ages out as before, at 270 s",
+          kept && u.g.pace_at(u.t) == 20 * MS);
+}
+
+// 30 min of a member at `base(t)` that is `height` later for 0.5 to 3 s every 20 to 120 s.
+template <class F>
+void spiky(LevelRun& a, uint64_t seed, int64_t height, F base) {
+    Rand r(seed);
+    int64_t from = 5 * S, to = 7 * S;
+    a.run(1800 * S, [&](int64_t t) {
+        if (t >= to) {
+            from = t + r.in(20 * S, 120 * S);
+            to = from + r.in(1500 * MS, 3 * S);
+        }
+        return base(t) + (t >= from ? height : 0);
+    });
+}
+
+void test_level_spikes() {
+    // Regular bursts: the pace goes up once and stays, as B-82's window has it.
+    bool once = true, enough = true;
+    for (uint64_t seed = 1; seed <= 20; seed++) {
+        LevelRun a;
+        spiky(a, seed, 800 * MS, [](int64_t) { return 50 * MS; });
+        once = once && a.fell.empty() && a.rose.size() == 2;   // to 50 ms, to the first spike
+        enough = enough && a.g.target() >= 800 * MS;
+    }
+    CHECK("spikes: 800 ms for 1.5-3 s every 20-120 s, 30 min, 20 runs: never a fall, one rise"
+          " from its level",
+          once && enough);
+
+    // Its level wanders under them: it is let down by that once or twice, no more.
+    const auto wander = [](int64_t t) { return t / (80 * S) % 2 ? 150 * MS : 50 * MS; };
+    int early = 0;
+    bool by = true;
+    for (uint64_t seed = 1; seed <= 20; seed++) {
+        LevelRun w;
+        spiky(w, seed, 800 * MS, wander);
+        int n = 0;
+        for (const LevelRun::Fell& f : w.fell) {
+            n += f.after < PaceGroup::FALL_AFTER_NS;
+            by = by && f.by == 100 * MS;
+        }
+        early = std::max(early, n);
+        by = by && w.g.pace_at(w.t) >= 850 * MS;
+    }
+    CHECK("spikes: ... over a level that moves by 100 ms every 80 s: what they swing over it is kept"
+          " whole, the 100 ms given back early twice at most in 30 min, 20 runs",
+          by && early <= 2);
+
+    // The level steps down under them: the step goes, the spikes' height stays.
+    LevelRun d;
+    spiky(d, 4, 300 * MS, [](int64_t t) { return t < 900 * S ? 600 * MS : 100 * MS; });
+    CHECK("spikes: 300 ms over a level that steps from 600 to 100 ms: down by the step to 400 ms,"
+          " never up again",
+          d.fell.size() == 1 && d.fell[0].by == 500 * MS && d.g.pace_at(d.t) == 400 * MS &&
+              d.rose.size() == 2);
+
+    // 5 s at 700 ms, what the longest common stall can show, is no level (under LEVEL_NS).
+    LevelRun l;
+    l.run(60 * S, [](int64_t) { return 50 * MS; });
+    l.run(65 * S, [](int64_t) { return 700 * MS; });
+    l.run(240 * S, [](int64_t) { return 50 * MS; });
+    CHECK("spikes: 5 s at 700 ms is held as a spike, still there 175 s after it",
+          l.fell.empty() && l.g.pace_at(l.t) == 700 * MS);
+
+    // A sparse input's three late cues, each a raise (C-3), then one every 2 s 100 ms late: what
+    // a raise set is no level, so nothing stepped down from it.
+    for (const bool seen : {false, true}) {
+        PaceGroup c;
+        c.join(1, -1);
+        c.join(2, -1);
+        c.start();
+        bool kept = true;
+        for (int64_t t = 0; t < 273 * S; t += 20 * MS) {
+            c.observe(1, t, 20 * MS);
+            if (t == 10 * S || t == 13 * S || t == 16 * S) {
+                if (seen) c.observe(2, t, 1500 * MS, t == 10 * S);
+                c.raise(2, 1500 * MS, t);
+            }
+            if (t >= 20 * S && t % (2 * S) == 0) c.observe(2, t, 100 * MS);
+            if (t >= 16 * S && t < 269 * S) kept &= c.pace_at(t) == 1500 * MS;
+        }
+        CHECK(seen ? "spikes: ... observed too"
+                   : "spikes: three late cues raise the pace by 1.5 s: held as before, to 270 s",
+              kept && c.pace_at(273 * S) == 100 * MS);
+    }
+
+    // Dips: 8 s on time out of every 40 are never a step down.
+    LevelRun q;
+    q.run(1800 * S, [](int64_t t) { return t % (40 * S) < 32 * S ? 700 * MS : 50 * MS; });
+    CHECK("spikes: a member on time for 8 s in every 40 keeps its 700 ms",
+          q.fell.empty() && q.rose.size() == 1);
+}
+
+void test_level_gone() {
+    // The feed stopped: absent, it needs nothing after 60 s.
+    LevelRun a;
+    a.run(60 * S, [](int64_t) { return 750 * MS; });
+    a.run(119 * S, [](int64_t) { return LevelRun::AWAY; });
+    const bool held = a.g.pace_at(a.t) == 750 * MS && a.g.snapshot().next_at == 120 * S;
+    a.run(121 * S, [](int64_t) { return LevelRun::AWAY; });
+    CHECK("gone: a member absent 59 s holds its 750 ms, the snapshot's next time its 60th",
+          held);
+    CHECK("gone: ... and at 60 s the pace falls to the other's 20 ms (270 s before)",
+          a.fell.size() == 1 && a.fell[0].at == 120 * S && a.fell[0].after == 60 * S &&
+              a.g.pace_at(a.t) == 20 * MS);
+
+    // Time alone: every member absent, one that never came in and its seed too.
+    PaceGroup n;
+    n.join(1, 300 * MS);
+    n.start();
+    n.tick(0);
+    n.mute(1, 2 * S);
+    PaceGroup::Event ev;
+    n.tick(62 * S - MS, &ev);
+    const bool still = !ev.fell_ns && n.pace_at(62 * S - MS) == 300 * MS;
+    n.tick(62 * S, &ev);
+    CHECK("gone: a seeded input dark from its start holds its seed 60 s, a tick then drops it",
+          still && ev.fell_ns == 300 * MS && n.pace_at(62 * S) == 0);
+
+    // Back within the 60 s with something that counts: it is waited for again. A gap marker each
+    // 250 ms, over its W, is no need: it stays gone.
+    for (const bool data : {true, false}) {
+        PaceGroup b;
+        b.join(1, -1);
+        b.start();
+        for (int64_t t = 0; t < 5 * S; t += 20 * MS) b.observe(1, t, 500 * MS);
+        b.mute(1, 5 * S);
+        for (int64_t t = 5 * S; t < 100 * S; t += 250 * MS) {
+            b.hear(1, t, 100 * MS);
+            if (data && t >= 30 * S)
+                for (int64_t u = t; u < t + 100 * MS; u += 20 * MS) b.observe(1, u, 500 * MS);
+            b.tick(t + 100 * MS);
+            b.mute(1, t + 100 * MS);
+        }
+        CHECK(data ? "gone: back after 25 s, flickering, it is not gone"
+                   : "gone: heard now and then, nothing it sends counting, it is gone at 60 s",
+              b.pace_at(100 * S) == (data ? 500 * MS : 0));
+    }
+
+    // Muted once, a marker seen while its last second still holds what it sent: that counts once
+    // more, and it is gone at 60 s all the same. Data that comes back then and flows on: it is not.
+    // Back for less than a second: gone 60 s after it left again, a second early at most.
+    bool marked = true, flows = true, blip = true;
+    for (const int64_t first : {60 * MS, 250 * MS, 300 * MS, 800 * MS, 1500 * MS, 15 * S}) {
+        for (const char what : {'m', 'f', 'b'}) {
+            PaceGroup c;
+            c.join(1, -1);
+            c.start();
+            for (int64_t t = 0; t < 5 * S; t += 20 * MS) c.observe(1, t, 500 * MS);
+            c.mute(1, 5 * S);
+            const int64_t back = 5 * S + first;
+            if (what == 'm') {
+                for (int64_t t = back; t < 66 * S; t += 250 * MS) c.observe(1, t, 0, true);
+                marked &= c.pace_at(66 * S) == 0;
+            } else if (what == 'f') {
+                for (int64_t t = back; t < 90 * S; t += 20 * MS) {
+                    c.observe(1, t, 500 * MS, t == back);
+                    flows &= c.pace_at(t) == 500 * MS;
+                }
+            } else {
+                const int64_t left = back + 700 * MS;
+                for (int64_t t = back; t < left; t += 20 * MS)
+                    c.observe(1, t, 500 * MS, t == back);
+                c.mute(1, left);
+                c.tick(left + 58 * S);
+                blip &= c.pace_at(left + 58 * S) == 500 * MS;
+                c.tick(left + 60 * S);
+                blip &= c.pace_at(left + 60 * S) == 0;
+            }
+        }
+    }
+    CHECK("gone: a marker within a second of its last data holds nothing: gone at 60 s", marked);
+    CHECK("gone: ... data 60 ms to 15 s after it went that flows on: never gone", flows);
+    CHECK("gone: ... data for 0.7 s, then none: gone 59 to 60 s after that", blip);
+
+    // A freeze of the process mutes no one, however long (p4-20).
+    PaceGroup z;
+    z.join(1, -1);
+    z.start();
+    for (int64_t t = 0; t < 5 * S; t += 20 * MS) z.observe(1, t, 500 * MS);
+    z.thaw(65 * S);
+    z.tick(65 * S);
+    CHECK("gone: a 60 s freeze of the process gives nothing back", z.pace_at(65 * S) == 500 * MS);
+}
+
+// A member that keeps leaving, or stepping down, and coming back: the pace comes back up once,
+// then the group waits for it longer than it stays away.
+void test_level_patience() {
+    for (const bool gone : {true, false}) {
+        const int64_t low = gone ? LevelRun::AWAY : 20 * MS;
+        LevelRun a;
+        a.run(1800 * S, [low](int64_t t) { return t % (160 * S) < 80 * S ? 750 * MS : low; });
+        CHECK(gone ? "patience: 80 s there, 80 s away, for 30 min: down once, up once"
+                   : "patience: 80 s at 750 ms, 80 s on time, for 30 min: down once, up once",
+              a.fell.size() == 1 && a.rose.size() == 2 && a.g.target() == 750 * MS);
+    }
+    // Steps of 10 s, one every 100 s: each looks like the one that comes once, so the first is given
+    // back; from the second on they are regular, and held.
+    LevelRun r;
+    r.run(1800 * S, [](int64_t t) { return t % (100 * S) >= 90 * S ? 500 * MS : 50 * MS; });
+    CHECK("patience: 450 ms later for 10 s of every 100, 30 min: down once, up once, then held",
+          r.fell.size() == 1 && r.rose.size() == 3 && r.g.target() == 500 * MS);
+
+    // Away 65 s, then 140 s: each time longer than it was waited for, so once each.
+    LevelRun g;
+    int64_t at = 0;
+    for (const int64_t away : {65 * S, 140 * S, 170 * S, 170 * S, 170 * S}) {
+        g.run(at += 60 * S, [](int64_t) { return 750 * MS; });
+        g.run(at += away, [](int64_t) { return LevelRun::AWAY; });
+    }
+    g.run(at += 60 * S, [](int64_t) { return 750 * MS; });
+    CHECK("patience: away for 65, 140, 170, 170 and 170 s: down and up twice, then held",
+          g.fell.size() == 2 && g.rose.size() == 3);
+
+    // A return that needs little of it is none; one 5 min after is a new rise.
+    LevelRun s;
+    s.run(60 * S, [](int64_t) { return 750 * MS; });
+    s.run(130 * S, [](int64_t) { return 20 * MS; });
+    s.run(170 * S, [](int64_t) { return 90 * MS; });
+    s.run(450 * S, [](int64_t) { return 20 * MS; });
+    s.run(510 * S, [](int64_t) { return 750 * MS; });
+    s.run(574 * S, [](int64_t) { return 20 * MS; });
+    CHECK("patience: up by 70 ms, or 5 min later, costs it nothing: down again after 60 s",
+          s.g.pace_at(s.t) <= 90 * MS);
+    // 30 min without a return: forgotten.
+    LevelRun f;
+    f.run(60 * S, [](int64_t) { return 750 * MS; });
+    f.run(140 * S, [](int64_t) { return 20 * MS; });
+    f.run(1000 * S, [](int64_t) { return 750 * MS; });
+    f.run(1065 * S, [](int64_t) { return 20 * MS; });
+    const bool waits = f.g.pace_at(f.t) == 750 * MS;
+    f.run(2000 * S, [](int64_t) { return 750 * MS; });
+    f.run(2065 * S, [](int64_t) { return 20 * MS; });
+    CHECK("patience: a member that came back after 80 s is waited for 160 s, 30 min on 60 s again",
+          waits && f.g.pace_at(f.t) == 20 * MS);
+}
+
+// Five aligners in a row, each reading the last one's pace as its member's lateness, beside an
+// input steady at 20 ms: what the feed needed goes from each about a minute after the one before it.
+void test_level_chain() {
+    for (const char* what : {"gone", "on time", "450 ms later for 10 s, once"}) {
+        const bool gone = what[0] == 'g', once = what[0] == '4';
+        std::vector<std::unique_ptr<PaceGroup>> c;
+        for (int k = 0; k < 5; k++) {
+            c.push_back(std::make_unique<PaceGroup>());
+            c[k]->join(1, -1);
+            c[k]->join(2, -1);
+            c[k]->start();
+        }
+        const int64_t stop = 120 * S;
+        std::vector<int64_t> floor(5, -1);
+        int64_t t = 0, most = 0;
+        for (; t < stop + 1800 * S; t += 20 * MS) {
+            int64_t late = once ? (t >= stop - 10 * S && t < stop ? 470 * MS : 20 * MS)
+                                : (t < stop ? 1300 * MS : 20 * MS);
+            for (int k = 0; k < 5; k++) {
+                c[k]->observe(1, t, 20 * MS);
+                if (k == 0 && gone && t >= stop) c[0]->mute(2, t);
+                else c[k]->observe(2, t, late);
+                const int64_t p = c[k]->pace_at(t);
+                if (t >= stop && p > 30 * MS) floor[k] = t - stop;
+                late = p;   // what it sends on
+            }
+        }
+        for (const int64_t f : floor) most = std::max(most, f);
+        std::printf("  (chain, the feed %s: each aligner back at its floor after %.1f %.1f %.1f"
+                    " %.1f %.1f s)\n", what, floor[0] / 1e9, floor[1] / 1e9,
+                    floor[2] / 1e9, floor[3] / 1e9, floor[4] / 1e9);
+        CHECK(gone   ? "chain: the feed gone, five aligners are at their floor within 320 s"
+              : once ? "chain: ... after one step of 10 s, within 320 s"
+                     : "chain: ... on time again, within 320 s",
+              most > 0 && most <= 320 * S);
+    }
+}
+
+// Hours of members that jitter, step, spike, leave and come back: the pace's target is never under
+// a need that counts, nor over what the window alone (B-82) holds it at.
+void test_level_bounds() {
+    long under = 0, over = 0, lower = 0, calls = 0;
+    for (uint64_t seq = 1; seq <= 40; seq++) {
+        Rand r(seq);
+        PaceGroup g;
+        RefPace ref;
+        const int n = (int)r.in(1, 3);
+        std::vector<int64_t> base(n, 0), until(n, 0), jitter(n, 0), spike(n, 0), spike_to(n, 0);
+        std::vector<bool> away(n, false);
+        for (int m = 0; m < n; m++) {
+            const int64_t seed = r.odds(5000) ? r.in(0, S) : -1;
+            g.join(m + 1, seed);
+            ref.join(m + 1, seed);
+        }
+        for (int64_t t = 0; t < 3600 * S; t += 50 * MS) {
+            for (int m = 0; m < n; m++) {
+                if (t >= until[m]) {
+                    until[m] = t + r.in(S, r.odds(3000) ? 400 * S : 60 * S);
+                    base[m] = r.in(-200 * MS, 2 * S);
+                    jitter[m] = r.odds(5000) ? 0 : r.in(0, 80 * MS);
+                    away[m] = r.odds(2500);
+                    if (away[m]) g.mute(m + 1, t);
+                }
+                if (away[m]) continue;
+                if (r.odds(10)) {
+                    spike[m] = r.in(50 * MS, 1500 * MS);
+                    spike_to[m] = t + r.in(500 * MS, 5 * S);
+                }
+                const int64_t l = base[m] + r.in(0, jitter[m]) + (t < spike_to[m] ? spike[m] : 0);
+                g.observe(m + 1, t, l);
+                ref.observe(m + 1, t, l, false);
+                int64_t need = 0, now = 0;   // equal: this arrival counted, or could have
+                if (g.need(m + 1, &need) && g.lateness(m + 1, &now) && now == need)
+                    under += g.target() < need;
+            }
+            g.tick(t);
+            ref.raise(1, t, PaceGroup::PACE_CEILING_NS + 1);   // its clock alone
+            over += g.target() > ref.target();
+            lower += g.target() < ref.target();
+            calls++;
+        }
+    }
+    std::printf("  (%ld times, %ld of them under the window's own target)\n", calls, lower);
+    CHECK("bounds: 40 h of steps, spikes, dips and absences: never under what a member needs"
+          " now, never over the window's target, often under it",
+          under == 0 && over == 0 && lower > calls / 20);
+}
+
 // --- the ceiling, the re-anchor and held arrivals (B-204, B-205) -----------------------------
 
 // Members fed as their aligner feeds them: each lateness off the member's anchor. Keeps each
@@ -1887,6 +2331,12 @@ int main() {
     test_slew();
     test_stale_observed();
     test_fall();
+    test_level_step();
+    test_level_spikes();
+    test_level_gone();
+    test_level_patience();
+    test_level_chain();
+    test_level_bounds();
     test_ceiling();
     test_anchor();
     test_held();
