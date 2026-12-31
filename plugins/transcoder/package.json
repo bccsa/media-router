@@ -6,7 +6,7 @@
     "mediaRouter": {
         "pluginId": "transcoder",
         "displayName": "Video Transcoder",
-        "description": "Decodes one muxed/mpegts video stream once and re-encodes it into several quality renditions — set width, height and bitrate per output, each on its own MPEG-TS port. Input must be H.264 (the decoder is a fixed h264parse ! avdec_h264); the OUTPUT codec is configurable (H.264/H.265/AV1). Feeding an H.265 source produces no video.",
+        "description": "Decodes one muxed/mpegts video stream once and re-encodes it into several quality renditions — set width, height and bitrate per output, each on its own MPEG-TS port. Input H.264 or H.265, detected automatically: the module probes its input at start and restarts onto the right decoder if the codec changes (H.265 is decoded to 8-bit 4:2:0). The OUTPUT codec is configurable (H.264/H.265/AV1).",
         "color": "#8b5cf6",
         "icon": "layers",
         "category": "codec",
@@ -349,8 +349,8 @@
                 "id": "input",
                 "label": "Input",
                 "fields": [
-                    { "key": "host", "type": "string", "label": "Multicast" },
-                    { "key": "port", "type": "number", "label": "Port" }
+                    { "key": "channel", "type": "number", "label": "Bus channel" },
+                    { "key": "codec", "type": "string", "label": "Video codec" }
                 ]
             },
             {

@@ -14,6 +14,7 @@ import {
 } from '@media-router/engine';
 import type { RunnerHook } from '@media-router/engine';
 import type { TranscoderOutput } from './transcoderPorts.js';
+import { buildDecodeChain } from './transcoderDecode.js';
 import { transcoderSubtitles } from './transcoderSubtitles.js';
 import type {
     DeinterlaceMethod,
@@ -58,22 +59,22 @@ export function deinterlaceMethodForArch(arch: string): DeinterlaceMethod {
  * the bin multiple ambiguous ghost sink pads, so the demuxer pad linked to the
  * wrong one and the stream died with "Internal data stream error".
  *
- * The decoder is an EXPLICIT `h264parse ! avdec_h264` (see `decoder` below), NOT
- * `decodebin`/`decodebin3`: we need `thread-type=frame` set on `avdec_h264` at
- * construction to spread the software decode across cores on a live feed, and the
- * runner's decoder auto-plug hook does not reliably apply it. So the INPUT IS
- * H.264-ONLY — the output codec is configurable, the input is not. (`decodebin3`
- * was also measured and rejected: its adaptive `multiqueue` burned ~99% of a core
- * vs ~58% for a raw `avdec_h264` on a 1080p50 feed, buying only seamless
+ * The decoder is EXPLICIT (`h264parse ! avdec_h264` or `h265parse ! avdec_h265`, see
+ * `transcoderDecode.ts`), NOT `decodebin`/`decodebin3`: we need `thread-type=frame` set
+ * on the decoder at construction to spread the software decode across cores on a live
+ * feed, and the runner's decoder auto-plug hook does not reliably apply it. So the
+ * module picks the chain from its start-time probe of the input codec (`inputCodec`,
+ * #858). (`decodebin3` was also measured and rejected: its adaptive `multiqueue` burned
+ * ~99% of a core vs ~58% for a raw `avdec_h264` on a 1080p50 feed, buying only seamless
  * mid-stream resolution changes a broadcast transcode never sees.)
  *
  * The demux exposes video pads only (`media=video`): an audio stream (e.g. AAC in a
  * broadcast SRT feed) gets no pad, so it can never reach `videoconvert` (raw-video-only)
- * and kill the pipeline with "Internal data stream error". The `video/x-h264`
- * capsfilter directly on its output enforces the H.264-only input: an H.265 (or
- * other) video pad does not link, and the stream stops not-linked (an error), as
- * with tsdemux. Returns null when there are no outputs — the caller sets a health
- * warning rather than starting an empty pipeline.
+ * and kill the pipeline with "Internal data stream error". The codec capsfilter directly
+ * on its output takes only the probed codec: another video pad (a codec change, or an
+ * MPEG-2 source) does not link, and the stream stops not-linked (an error) — the signal
+ * the module's input-codec watch re-probes on (`inputCodec.ts`). Returns null when there
+ * are no outputs — the caller sets a health warning rather than starting an empty pipeline.
  *
  * Buffering / multicore decode: unlike a passthrough remux, this pipeline
  * DECODES, and frame-threaded software H.264 decode only parallelises across
@@ -171,27 +172,11 @@ export function buildPipeline(input: TranscoderPipelineInputs): TranscoderPipeli
         });
     };
 
-    // H.264 only, on the demux's video pads: another video codec does not link.
-    const videoCaps = 'capsfilter caps="video/x-h264"';
+    // The probed codec only, on the demux's video pads: another video codec does not link.
+    const { videoCaps, decoder, pin } = buildDecodeChain(input.inputCodec, input.decodeThreads);
     // Raw-frame work-ahead buffer (thread boundary decoder ↔ videorate/tee), after the decoder
     // on purpose (the note above). Full, it holds the decoder: lateness, not lost frames (B-173).
     const rawBuffer = buildBackpressureQueue(bufferMs);
-
-    // EXPLICIT decoder with the threading set INLINE — this is what actually
-    // spreads the decode across cores on a LIVE feed. GStreamer single-threads
-    // live decode by default (gstavviddec.c demotes to FF_THREAD_SLICE on a live
-    // latency query; broadcast frames are single-slice → one core pins at 100%).
-    // `thread-type=frame` forces FFmpeg frame threading regardless of liveness and
-    // MUST be set at element creation. The engine runner has a decoder-threads
-    // auto-plug hook, but it only fires for decoders GStreamer auto-plugs
-    // (decodebin/decodebin3); this pipeline names `avdec_h264` explicitly, so we
-    // set the threading here instead. Measured: decode goes from one 44% thread to
-    // ~5 threads at 13-34% each, no core pinned. max-threads=3 spreads it while
-    // bounding the per-thread frame latency. 'single' = GStreamer default one-core live decode.
-    const decoder =
-        input.decodeThreads === 'single'
-            ? 'h264parse ! avdec_h264'
-            : 'h264parse ! avdec_h264 thread-type=frame max-threads=3';
 
     // Shared deinterlacer, ONCE for all renditions (decode-once economics).
     // Placed after the raw-buffer queue (decode bursts absorb first) and BEFORE
@@ -211,8 +196,9 @@ export function buildPipeline(input: TranscoderPipelineInputs): TranscoderPipeli
 
     const teeBranches = input.outputs.map((o, i) => `t. ! ${leaf(o, i)}`).join(' ');
     // Shared pre-tee path: demux → decode → raw buffer (thread boundary) →
-    // deinterlace → drop to the target framerate → tee. No videoconvert here
-    // (moved into the leaves so it runs on the small downscaled frame).
+    // deinterlace → (H.265: the 8-bit 4:2:0 pin, transcoderDecode.ts) → drop to the
+    // target framerate → tee. Otherwise no videoconvert here (moved into the leaves so
+    // it runs on the small downscaled frame).
     // videorate runs on its own thread via the raw buffer queue. It is
     // `drop-only`: it must never DUPLICATE. Under the time-sync contract the
     // pipeline runs with base_time 0, decoded frames sit at house time
@@ -228,13 +214,13 @@ export function buildPipeline(input: TranscoderPipelineInputs): TranscoderPipeli
     // one (0/1), which the range alone would fixate to 1 fps (B-188).
     const rateCaps = `video/x-raw,framerate=${fps}/1;video/x-raw,framerate=[1/1,${fps}/1]`;
     // Subtitle burn-in (optional): one overlay on the conformed frame ahead of the tee,
-    // the video's pace-group watch before h264parse, the cue input (transcoderSubtitles.ts).
+    // the video's pace-group watch before the parser, the cue input (transcoderSubtitles.ts).
     const subs = transcoderSubtitles(input.subtitles);
     const overlay = subs?.overlay ?? '';
     const videoWatch = subs?.videoWatch ?? '';
     const pipeline =
         `${busDemux} ! ${videoCaps} ! ${videoWatch}${decoder} ! ${rawBuffer} ! ` +
-        `${deinterlacer}videorate drop-only=true skip-to-first=true ! ${rateCaps} ! ${overlay}tee name=t ${teeBranches}` +
+        `${deinterlacer}${pin}videorate drop-only=true skip-to-first=true ! ${rateCaps} ! ${overlay}tee name=t ${teeBranches}` +
         (subs ? ` ${subs.inputFragment}` : '');
 
     // `deinterlace` re-sends already-output fields after every DISCONT (an input gap, a shed at

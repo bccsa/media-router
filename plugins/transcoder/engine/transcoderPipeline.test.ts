@@ -287,13 +287,49 @@ describe('buildPipeline', () => {
         expect(res.pipeline).toContain('max-size-time=100000000');
     });
 
-    it('demuxes video only and links H.264 alone into the decoder (WI-P3-13)', () => {
+    it('demuxes video only and links H.264 alone into the decoder by default (WI-P3-13)', () => {
         const res = buildPipeline({ ...base, outputs: [out(0, r())] })!;
         // `media=video`: an audio stream gets no pad, so it can never reach videoconvert and
         // die with "Internal data stream error"; the capsfilter on the demux's output, before
-        // any queue, keeps the input H.264-only.
+        // any queue, takes the probed codec alone (H.264 by default, the module's fallback).
         expect(res.pipeline).toMatch(
             / ! mrtsdemux name=demux media=video ! capsfilter caps="video\/x-h264" ! h264parse ! avdec_h264 /,
+        );
+    });
+
+    it('decodes a probed H.265 input with h265parse ! avdec_h265, pinned to 8-bit I420 (#858)', () => {
+        const res = buildPipeline({ ...base, inputCodec: 'h265', outputs: [out(0, r())] })!;
+        expect(res.pipeline).toMatch(
+            / ! mrtsdemux name=demux media=video ! capsfilter caps="video\/x-h265" ! h265parse ! avdec_h265 thread-type=frame max-threads=3 ! queue leaky=0 /,
+        );
+        // The pin AFTER the deinterlacer: field-coded HEVC decodes to format:Interlaced
+        // (interlace-mode=alternate), which videoconvert refuses and deinterlace takes.
+        expect(res.pipeline).toMatch(
+            / ! deinterlace name=deint [^!]+ ! videoconvert ! video\/x-raw,format=I420 ! videorate /,
+        );
+        expect(res.pipeline).not.toContain('h264parse ! avdec_h264');
+        expect(res.pipeline.match(/avdec_h265/g)).toHaveLength(1);
+    });
+
+    it('single-threads the H.265 decoder on request', () => {
+        const res = buildPipeline({
+            ...base,
+            inputCodec: 'h265',
+            decodeThreads: 'single',
+            outputs: [out(0, r())],
+        })!;
+        expect(res.pipeline).toContain(' ! h265parse ! avdec_h265 ! queue leaky=0 ');
+    });
+
+    it('puts the burn-in watch before h265parse on an H.265 input', () => {
+        const res = buildPipeline({
+            ...base,
+            inputCodec: 'h265',
+            outputs: [out(0, r())],
+            subtitles: { port: 5600, config: {} },
+        })!;
+        expect(res.pipeline).toMatch(
+            /capsfilter caps="video\/x-h265" ! mralignwatch [^!]+ ! h265parse ! avdec_h265 /,
         );
     });
 
