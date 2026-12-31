@@ -4232,6 +4232,20 @@ one input silent while the others flow is absent at W and gapped (B-80); a
 single-input muxer, or a mixer whose inputs all stop, waits up to 4 s before
 its gaps (for the owner's veto: a dead source now costs 4 s, not W, there).
 
+**Amended (#910): an audio aggregator waits at most `MIX_WAIT_NS` (600 ms)
+for an input that ran.** A mixer's output has no holes: a wait that ended in
+an absence went out as up to 4 s of silence at once, an output played all of
+it, and everything after it was that late until the drain (0.5 %) had taken
+it back, some 20 minutes. So a common stall is held 600 ms there, not 4 s,
+and W is at most 600 ms, or its floor where that is longer: some 12 pauses of
+about a second on a stuttering link had raised it to 2 s, and every later
+pause was waited out. Inputs held up for less still play late, with nothing
+lost. 600 ms is over the 500 ms leap and a PCR interval at which a restamping
+ingest cuts what a longer pause held up, so the mixer has none of it left to
+discard; what comes in late from elsewhere is discarded, as after any
+absence. An input's first 10 arrivals keep the 2 s ceiling, and muxers keep
+both.
+
 ### A muxer's silence limit counts deliveries (p4-21, B-244; F-3)
 
 After DEV-P4cd's source restarted, the muxer marked its audio absent about
