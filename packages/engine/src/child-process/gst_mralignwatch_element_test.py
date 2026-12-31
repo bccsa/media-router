@@ -41,7 +41,8 @@ real 800 ms stop while the task posts: a freeze, the pace unchanged; a gap push 
 sample: (F1) an absence fades out, (F2) a rejoin fades in from the horizon, (F3) a forwarded GAP's two edges,
 (F4) a joiner's entry, (F5) the fade before a forwarded EOS, (F7) a hole in the data, (F8) the
 formats and channel counts, (F9) a fade-in over short buffers, (F10) a tail under 1 ms, (F11) no
-fade after a discard with sound before; (F6) nothing fades toward mpegtsmux.
+fade after a discard with sound before; (F6) nothing fades toward mpegtsmux. And (B9) an N-1 output mix of one input whose input stops:
+held as a common stall by default (B-243), absent at W with common-stall=false (B-268).
 Skips (exit 0) without GStreamer, the elements or the built plugin.
 
 Known load-sensitive checks (real-time feeds against wall-clock bounds; on the 4-core dev Pi each
@@ -2205,11 +2206,13 @@ print("\n--- audiomixer: (B2) an N-1 matrix, one input back 402.5 s stale: re-an
 caps = CAPS["audiomixer"]
 
 
-def _n1_matrix():
+def _n1_matrix(common_stall=None):
     """The matrix, on the house clock: (pipeline, clock, content time 0, {o: [(t, pts, values)]},
-    [(element, reason, anchor)], lock)."""
+    [(element, reason, anchor)], lock). `common_stall` False: every aligner common-stall=false,
+    as n1-mixer-302m sets them (B-268); None: the element's default."""
     mix = "audiomixer latency=0 start-time-selection=first"
-    link = "mralignwatch aligner={o} input={i} silence-floor=500000000 name={o}_aw_{i}"
+    cs = "" if common_stall is None else f" common-stall={'true' if common_stall else 'false'}"
+    link = "mralignwatch aligner={o} input={i} silence-floor=500000000 name={o}_aw_{i}" + cs
     n1 = Gst.parse_launch(
         f"{mix} name=inmix0 ! capsfilter caps={caps} ! tee name=in0t"
         f" {mix} name=inmix3 ! capsfilter caps={caps} ! tee name=in3t"
@@ -2219,9 +2222,9 @@ def _n1_matrix():
         f" in0t. ! {link.format(o='omix1', i='in0')} ! omix1."
         f" in3t. ! {link.format(o='omix1', i='in3')} ! omix1."
         f" appsrc name=src0 is-live=true format=time max-bytes=0 caps={caps}"
-        f" ! mralignwatch name=inmix0_aw aligner=inmix0 input=c0 hold-on-eos=true ! inmix0."
+        f" ! mralignwatch name=inmix0_aw aligner=inmix0 input=c0 hold-on-eos=true{cs} ! inmix0."
         f" appsrc name=src3 is-live=true format=time max-bytes=0 caps={caps}"
-        f" ! mralignwatch name=inmix3_aw aligner=inmix3 input=c3 hold-on-eos=true ! inmix3.")
+        f" ! mralignwatch name=inmix3_aw aligner=inmix3 input=c3 hold-on-eos=true{cs} ! inmix3.")
     clock = Gst.SystemClock.obtain()
     clock.set_property("clock-type", Gst.ClockType.MONOTONIC)
     n1.use_clock(clock)
@@ -2354,6 +2357,54 @@ check(f"backlog: both output mixes within the ceiling of house time throughout (
       all(b is not None and b <= CEILING for _a, b in late.values()) and len(both) >= 400
       and sum(both) == len(both) and all(p <= 300 * MS for p in paces.values()))
 n1.set_state(Gst.State.NULL)
+
+print("\n--- audiomixer: (B9) the N-1 matrix, an input that stops: its one-member output mix (B-268) ---")
+# n1-mixer-302m with two inputs: out0's mix is in3 alone. in3 stops while in0 flows (its sender
+# restarted), then comes back on the house timeline (a new connection's restamp): its stamps jump
+# by the stop. With the common stall (B-243, the default) inmix3 and out0's link find no other
+# member flowing and hold it, so out0 waits, then sends the held span at once, seconds late: an
+# egress after it raised D_e by that (the device's 3.4-3.9 s). With common-stall=false (the N:1
+# mixer's own) the input is absent at its W and gapped: out0 runs on in time, at most a W late.
+
+
+def _n1_stop(common_stall, stop_ms, gap_ms, tail_ms=2500):
+    """in0 throughout, in3 stopped for gap_ms at stop_ms -> ({o: (median, max)} from 500 ms before
+    the stop to the end, out0's sample values from 1 s after its return, {aligner: absences})."""
+    n1, clock, t0, rows_, _msgs, lock = _n1_matrix(common_stall)
+    back_ms, end_ms = stop_ms + gap_ms, stop_ms + gap_ms + tail_ms
+
+    def src3():
+        for k in list(range(0, stop_ms // 10)) + list(range(back_ms // 10, end_ms // 10)):
+            t = t0 + k * 10 * MS
+            _n1_push(n1, clock, "src3", t, t, VAL[1])
+        n1.get_by_name("src3").emit("end-of-stream")
+    _n1_run(n1, [_n1_feed(n1, clock, t0, "src0", 0, end_ms // 10, VAL[0]), src3])
+    with lock:
+        rows = {o: [(t, p) for t, p, _v in rows_[o]] for o in (0, 1)}
+        vals = {v for _t, p, vs in rows_[0] if t0 + (back_ms + 1000) * MS <= p < t0 + (end_ms - 300) * MS
+                for v in vs}
+    late = {o: _out_lateness(rows[o], stop_ms - 500, end_ms - 300, t0) for o in (0, 1)}
+    absences = {n: n1.get_by_name(n).get_property("absences")
+                for n in ("inmix3_aw", "omix0_aw_in3", "omix1_aw_in3")}
+    n1.set_state(Gst.State.NULL)
+    return late, vals, absences
+
+
+late, vals, absences = _n1_stop(None, 2000, 3700)
+check(f"B-243 (the default): a 3.7 s stop held in out0's one-member mix, its held span out at once "
+      f"over 2 s late (out0 median, max ms: {in_ms(late[0][0])}, {in_ms(late[0][1])}); out1, in0 "
+      f"flowing, within its link's W ({in_ms(late[1][1])} ms)",
+      late[0][1] is not None and late[0][1] >= 2 * S
+      and late[1][1] is not None and late[1][1] <= 500 * MS + 2 * SLACK)
+for gap_ms in (3700, 6000):
+    late, vals, absences = _n1_stop(False, 2000, gap_ms)
+    check(f"B-268 common-stall=false, a {gap_ms / 1000:.1f} s stop: in3 absent at its W ({absences}), "
+          f"out0 never more than a link's W late (median, max ms: {in_ms(late[0][0])}, "
+          f"{in_ms(late[0][1])}), out1 too ({in_ms(late[1][1])}), in3 back in out0 after its return "
+          f"(values {vals})",
+          absences["inmix3_aw"] >= 1
+          and all(b is not None and b <= 500 * MS + 2 * SLACK for _a, b in late.values())
+          and vals == {VAL[1]})
 
 print("\n--- mpegtsmux: (B3) FRA's hole doubling: a held input's holes, the late one stalled ---")
 # The 'VV' muxer's first 8 min: its holes doubled, 5.5 -> 171.7 s. An input on time held past its
