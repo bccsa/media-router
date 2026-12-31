@@ -701,13 +701,13 @@ describe('aligner inputs (WI-P2-13)', () => {
                     fallAfterMs: 180_000,
                 },
             },
-            'Pace fell by 280 ms: every input steady for 3 min',
+            'Pace fell by 280 ms: no input needed it for 3 min',
         );
         t.onEvent('mralignwatch:mixin_aw_a', fell(1000, 4000));
         expect(host.log).toHaveBeenLastCalledWith(
             'info',
             expect.anything(),
-            'Pace fell by 1000 ms: every input steady for 4 s',
+            'Pace fell by 1000 ms: no input needed it for 4 s',
         );
         expect(host.log).toHaveBeenCalledTimes(2);
         t.stop(false);

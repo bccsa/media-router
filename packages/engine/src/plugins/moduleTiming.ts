@@ -481,7 +481,7 @@ export class ModuleTiming {
             this.host.log?.(
                 'info',
                 { alignerPaceFell: { name, aligner, fellMs, fallAfterMs: e.fallAfterMs } },
-                `Pace fell by ${fellMs} ms: every input steady for ${steady}`,
+                `Pace fell by ${fellMs} ms: no input needed it for ${steady}`,
             );
             return;
         }
