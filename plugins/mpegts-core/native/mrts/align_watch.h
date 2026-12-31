@@ -47,8 +47,9 @@ class ArrivalRhythm {
 };
 
 // The pace of one aggregator's inputs (part 4.3 job 3), under PaceRegistry's lock but `snapshot`:
-// its target is the most any member showed over the last `fall_after`, at least 0 and never over
-// PACE_CEILING_NS; the pace steps to it before the group runs, then slews to a gapped member's
+// its target is the most any member showed over the last `fall_after`, never past PACE_CEILING_NS
+// either way (below 0: every member early, released early, B-263) and 0 while none showed any; the
+// pace steps to it before the group runs, then slews to a gapped member's
 // rise (B-80), falls in skips (B-82).
 //
 // A member's lateness: the median over wall time of its last second, each stretch between two

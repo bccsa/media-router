@@ -2161,8 +2161,17 @@ work items.
      aligner's start backlog then latched every pace downstream at
      802–866 ms. Now a backlog, its drain and a stall shorter than W weigh
      nothing, and a lasting slowdown is taken in about half a second.
-  9. *A pace floor of 0*: an early input is not released before its running
-     time.
+  9. *No pace floor* (B-263, 2026-12-06, the owner's decision over the floor
+     of 0 this rule first set: "an early input is not released before its
+     running time"). The target is the most any member showed, below 0 when
+     every member is early, never under −`PACE_CEILING_NS` (past it a member
+     is re-anchored, B-205) and 0 while no member showed any. The floor held a
+     whole route behind early content: on a translation station whose RIST
+     source came 3.6 s ahead of the house clock (a sender's ratcheted D_e,
+     kept by the restamp), every headphone output added 3.6 s while the video
+     player showed the same feed on arrival. One member on time still holds
+     the others to it. An early producer seeds no pace (a seed of 0 would hold
+     0 for the window), and an Audio Output (302M) launch seeds none.
   10. *A member that joins a running group* (a group runs once any member
       has pushed something timed; a live add, a relink, a channel-map
       replace) is gapped from its first tick while it catches up, and goes
@@ -4222,6 +4231,20 @@ its interleave wait, 60 to 80 ms in the rig);
 one input silent while the others flow is absent at W and gapped (B-80); a
 single-input muxer, or a mixer whose inputs all stop, waits up to 4 s before
 its gaps (for the owner's veto: a dead source now costs 4 s, not W, there).
+
+**Amended (#910): an audio aggregator waits at most `MIX_WAIT_NS` (600 ms)
+for an input that ran.** A mixer's output has no holes: a wait that ended in
+an absence went out as up to 4 s of silence at once, an output played all of
+it, and everything after it was that late until the drain (0.5 %) had taken
+it back, some 20 minutes. So a common stall is held 600 ms there, not 4 s,
+and W is at most 600 ms, or its floor where that is longer: some 12 pauses of
+about a second on a stuttering link had raised it to 2 s, and every later
+pause was waited out. Inputs held up for less still play late, with nothing
+lost. 600 ms is over the 500 ms leap and a PCR interval at which a restamping
+ingest cuts what a longer pause held up, so the mixer has none of it left to
+discard; what comes in late from elsewhere is discarded, as after any
+absence. An input's first 10 arrivals keep the 2 s ceiling, and muxers keep
+both.
 
 ### A muxer's silence limit counts deliveries (p4-21, B-244; F-3)
 

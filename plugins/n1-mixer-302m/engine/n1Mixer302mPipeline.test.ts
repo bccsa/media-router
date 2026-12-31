@@ -11,6 +11,7 @@ import {
     buildN1Parts,
     buildN1Ports,
     n1InputBranch,
+    N1_COMMON_STALL,
     readChannels,
     readPairCount,
     type N1Output,
@@ -49,12 +50,13 @@ function mkOutputs(indices: number[]): N1Output[] {
     return indices.map((o) => ({ index: o, port: 40200 + o }));
 }
 
-/** Input i's matrix link into output o: its watchdog in that output's pace group, W ≥ 500 ms. */
+/** Input i's matrix link into output o: its watchdog in that output's pace group, W ≥ 500 ms,
+ *  never holding a quiet input as a common stall (B-268). */
 const link = (i: number, o: number): string =>
     `in${i}t. ! mralignwatch name=omix${o}_aw${i} aligner=omix${o} input=in${i}` +
-    ` silence-floor=500000000 ! omix${o}.`;
+    ` silence-floor=500000000 common-stall=false ! omix${o}.`;
 const MATRIX =
-    /in(\d+)t\. ! mralignwatch name=omix(\d+)_aw(\d+) aligner=omix(\d+) input=in(\d+) silence-floor=500000000 ! omix(\d+)\./g;
+    /in(\d+)t\. ! mralignwatch name=omix(\d+)_aw(\d+) aligner=omix(\d+) input=in(\d+) silence-floor=500000000 common-stall=false ! omix(\d+)\./g;
 const CAPS2 = 'audio/x-raw,rate=48000,channels=2';
 
 describe('readPairCount', () => {
@@ -250,7 +252,7 @@ describe('buildN1Pipeline', () => {
             'inmix1',
         ]);
         expect(built.liveInputs[3]).toEqual(
-            liveMixInputBranch('inmix1', mkSource(1, 1), { channels: 2 }),
+            liveMixInputBranch('inmix1', mkSource(1, 1), { channels: 2, commonStall: false }),
         );
         // The runner appends the branches: the text ends on an element, not a `name.` link.
         expect(built.pipeline).toMatch(/ ! tee name=busout_40201 allow-not-linked=true$/);
@@ -304,7 +306,7 @@ describe('buildN1Pipeline', () => {
     it('a live second source on a connected input: the branch liveMixInputBranch builds (#787)', () => {
         const added = mkSource(1, 1);
         const b = n1InputBranch(1, added.connectionId, added, 2);
-        expect(b).toEqual(liveMixInputBranch('inmix1', added, { channels: 2 }));
+        expect(b).toEqual(liveMixInputBranch('inmix1', added, { channels: 2, commonStall: false }));
         expect(b.element).toBe('inmix1');
         // Content time through the formula demux, then the watchdog the live add ghosts.
         expect(b.description).toContain(
@@ -314,7 +316,7 @@ describe('buildN1Pipeline', () => {
         expect(b.description).toMatch(
             new RegExp(
                 ` ! ${CAPS2} ! mralignwatch name=inmix1_aw_${shortHash(added.connectionId)}` +
-                    ` aligner=inmix1 input="${added.connectionId}" hold-on-eos=true$`,
+                    ` aligner=inmix1 input="${added.connectionId}" hold-on-eos=true common-stall=false$`,
             ),
         );
         // A start with both sources renders the same text, so a later remove finds it.
@@ -330,6 +332,29 @@ describe('buildN1Pipeline', () => {
             element: 'inmix1',
             name: b.name,
         });
+    });
+
+    it('no aligner of the mixer holds a quiet input as a common stall (B-268)', () => {
+        // Two inputs: every output's mix is one input, so an input that stops while the other
+        // flows would leave that output's group with no member flowing: B-243 would hold it up
+        // to 4 s and then send the held span late at once.
+        const pipeline = buildN1Pipeline({
+            inputs: new Map([
+                [0, [mkSource(0)]],
+                [1, [mkSource(1), mkSource(1, 1)]],
+            ]),
+            outputs: mkOutputs([0, 1]),
+        })!;
+        const watches = pipeline.match(/mralignwatch [^!)]+/g)!;
+        // 3 fan-in watchdogs (one per source) and 2 matrix links.
+        expect(watches).toHaveLength(5);
+        for (const w of watches) expect(w).toContain(' common-stall=false');
+        expect(N1_COMMON_STALL).toBe(false);
+        // A source added live gets the same watchdog.
+        const added = mkSource(0, 1);
+        expect(n1InputBranch(0, added.connectionId, added, 2).description).toContain(
+            ' hold-on-eos=true common-stall=false',
+        );
     });
 
     it('mixes and encodes every stage at the configured width', () => {

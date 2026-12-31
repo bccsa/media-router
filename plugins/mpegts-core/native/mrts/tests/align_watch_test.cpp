@@ -242,7 +242,8 @@ void test_pace_window() {
     PaceGroup e;
     e.join(1, -1);
     for (int i = 0; i < 100; i++) e.observe(1, i * 10 * MS, -40 * MS);
-    CHECK("an early member (lateness -40 ms) leaves the pace at 0", e.pace() == 0);
+    CHECK("an early member (lateness -40 ms) takes the pace to -40 ms: released early (B-263)",
+          e.pace() == -40 * MS && e.target() == -40 * MS);
     e.raise(1, 300 * MS);
     CHECK("raise (a late sparse cue): pace 300 ms", e.pace() == 300 * MS);
     e.raise(1, 100 * MS);
@@ -591,10 +592,10 @@ class RefPace {
         return true;
     }
     int64_t target() const {
-        int64_t t = 0, p = 0;
+        int64_t t = INT64_MIN, p = 0;
         for (const auto& kv : members_)
             if (peak(kv.first, &p)) t = std::max(t, p);
-        return t;
+        return t == INT64_MIN ? 0 : std::max(t, -PaceGroup::PACE_CEILING_NS);   // B-263
     }
 
   private:
@@ -1652,6 +1653,51 @@ void test_held() {
     CHECK("held: the hold over, its lateness counts again (40 ms)", g.pace() == 40 * MS);
 }
 
+// B-263: no pace floor at 0 (over ADR-0029 rule 9). An early group is released early, by at most
+// the ceiling; one member on time holds the others to it; a seed of 0 holds 0 while it is in the
+// window.
+void test_early_group() {
+    PaceGroup g;
+    g.join(1, -1);
+    g.join(2, -1);
+    g.start();
+    std::vector<int64_t> at;
+    for (int i = 0; i < 1500; i++) {   // 15 s, both 3.6 s early
+        g.observe(1, i * 10 * MS, -3600 * MS);
+        g.observe(2, i * 10 * MS + 5 * MS, -3610 * MS);
+        if (i % 100 == 0) at.push_back(g.pace());
+    }
+    CHECK("early: two members 3.6 s early, started at 0: the target is the later's, -3.6 s",
+          g.target() == -3600 * MS);
+    CHECK("early: ... the pace falls to it in skips of 1 s, 2 s apart, and holds there",
+          at[0] == 0 && at[1] == -1000 * MS && at[3] == -2000 * MS && at[5] == -3000 * MS &&
+              at[7] == -3600 * MS && g.pace() == -3600 * MS);
+
+    PaceGroup m;
+    m.join(1, -1);
+    m.join(2, -1);
+    for (int i = 0; i < 100; i++) {
+        m.observe(1, i * 10 * MS, -3600 * MS);
+        m.observe(2, i * 10 * MS + 5 * MS, 100 * MS);
+    }
+    CHECK("early: one member on time (100 ms) holds an early one to it: pace 100 ms",
+          m.pace() == 100 * MS);
+    m.leave(2);
+    CHECK("early: ... it leaves: the early one sets it, -3.6 s", m.target() == -3600 * MS);
+
+    PaceGroup c;
+    c.join(1, -1);
+    c.raise(1, -10 * S);
+    CHECK("early: never under the ceiling: -10 s reads -4 s",
+          c.target() == -PaceGroup::PACE_CEILING_NS && c.pace() == -PaceGroup::PACE_CEILING_NS);
+
+    PaceGroup s;
+    s.join(1, 0);
+    for (int i = 0; i < 100; i++) s.observe(1, i * 10 * MS, -3600 * MS);
+    CHECK("early: a seed of 0 holds the target at 0 while it is in the window (none is seeded early)",
+          s.target() == 0);
+}
+
 // --- whole-programme stalls (p4-20) ----------------------------------------------------------
 
 // A 2 s freeze of one member's arrivals: its burst after it, from 2 s late down to on time.
@@ -1673,8 +1719,8 @@ void test_freeze_burst() {
     g.start();
     freeze_burst(g, true);
     int64_t p = 0;
-    CHECK("freeze: the burst observed held moves neither the pace (0) nor the window's peaks",
-          g.pace() == 0 && g.target() == 0 && (!g.peak(1, &p) || p <= 0));
+    CHECK("freeze: the burst observed held moves neither the pace (-40 ms) nor the window's peaks",
+          g.pace() == -40 * MS && g.target() == -40 * MS && g.peak(1, &p) && p == -40 * MS);
     PaceGroup u;
     u.join(1, -1);
     u.start();
@@ -1890,6 +1936,7 @@ int main() {
     test_ceiling();
     test_anchor();
     test_held();
+    test_early_group();
     test_freeze_burst();
     test_common_stall();
     test_gaps();

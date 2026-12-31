@@ -59,7 +59,9 @@ describe('N1Mixer302mModule.getLiveInputBranch (#787)', () => {
         expect(b.name).toMatch(/^inmix1_in_[0-9a-f]{6}$/);
         expect(b.description).toContain('unixfdsrc socket-path=/tmp/mr-bus-40101-x.sock');
         // The helper's live branch: mrtsdemux, then the watchdog into inmix1's pace group.
-        expect(b).toEqual(liveMixInputBranch('inmix1', mkSource('in-1', 1), { channels: 2 }));
+        expect(b).toEqual(
+            liveMixInputBranch('inmix1', mkSource('in-1', 1), { channels: 2, commonStall: false }),
+        );
         expect(b.description).toMatch(/ ! mralignwatch name=inmix1_aw_[0-9a-f]{6} aligner=inmix1 /);
         // The same bin name the start's live inputs give that source (B-197).
         expect(module.buildPipeline(module.config)!.liveInputs.map((l: any) => l.name)).toContain(
@@ -72,7 +74,9 @@ describe('N1Mixer302mModule.getLiveInputBranch (#787)', () => {
         module.config = { pairCount: 3, channels: 8 };
         module.buildPipeline(module.config);
         const b = module.getLiveInputBranch('in-1', 'c-in-1-1');
-        expect(b).toEqual(liveMixInputBranch('inmix1', mkSource('in-1', 1), { channels: 8 }));
+        expect(b).toEqual(
+            liveMixInputBranch('inmix1', mkSource('in-1', 1), { channels: 8, commonStall: false }),
+        );
         expect(b.description).toContain(' ! audio/x-raw,rate=48000,channels=8 ! mralignwatch ');
         expect(module.buildPipeline(module.config)!.liveInputs).toContainEqual(b);
     });
@@ -176,7 +180,7 @@ describe('N1Mixer302mModule.buildPipeline', () => {
         expect(desc!.pipeline).not.toContain('omix0');
         expect(desc!.pipeline).toContain(
             'in0t. ! mralignwatch name=omix1_aw0 aligner=omix1 input=in0 silence-floor=500000000' +
-                ' ! omix1.',
+                ' common-stall=false ! omix1.',
         );
     });
 

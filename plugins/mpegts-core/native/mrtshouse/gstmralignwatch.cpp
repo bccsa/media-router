@@ -3,7 +3,8 @@
  * rejoins a running aggregator until it catches up (B-80); one steadily past the pace ceiling is
  * re-anchored, its running time moved by its anchor, and plays late (B-205); toward an audio
  * aggregator its PCM edges fade (B-83); a stall of every input together is held as delay up to
- * the pace ceiling, one of our own process however long, its burst moving no pace (p4-20);
+ * the pace ceiling (toward an audio aggregator MIX_WAIT_NS), one of our own process however long,
+ * its burst moving no pace (p4-20);
  * LATENCY non-live. A plain GstElement: lists stay lists, every push leaves from the src task,
  * in order. */
 #include <gst/audio/audio.h>
@@ -32,6 +33,7 @@ enum {
     PROP_INPUT,
     PROP_SPARSE,
     PROP_HOLD_ON_EOS,
+    PROP_COMMON_STALL,
     PROP_SEED_LATENESS,
     PROP_SILENCE_FACTOR,
     PROP_SILENCE_FLOOR,
@@ -84,6 +86,12 @@ static const gint64 TAIL_MIN_NS = GST_MSECOND;
 /* A task wake this late is our own process standing still (a stop, a starved box): held, not
  * silence, and what comes after it is a burst (p4-20). */
 static const gint64 FREEZE_NS = mrts::PaceGroup::FREEZE_NS;
+/* The longest an audio aggregator waits for an input that ran, a longer silence floor aside: a
+ * common stall's hold, and W, which a stuttering link's pauses raise (#910). Its output has no
+ * holes: a wait that ends in an absence goes out as that much silence at once, and an output
+ * plays it all, that much later from then on. An input held up for less still plays, late; one
+ * held up for longer was cut at a restamping ingest (its 500 ms leap and a PCR interval). */
+static const gint64 MIX_WAIT_NS = 600 * GST_MSECOND;
 /* A video input absent < REJOIN_SHORT_NS: for REJOIN_BACKLOG_NS of running time its stale arrivals
  * are a stall's in-flight backlog, no lateness of its own (MR-065, B-258); one window that kept
  * any out per REJOIN_REARM_NS, else B-81. */
@@ -164,6 +172,7 @@ struct Run {
     PaceRegistry::Membership member;
     std::string aligner, input;     // the properties as this run started
     bool sparse = false, hold_on_eos = false;
+    bool common_stall = true;       // B-268: false, a quiet input is never held as a common stall
     AwState state = AwState::waiting;
     bool sink_eos = false;          // EOS taken in: data refused until FLUSH_STOP or STREAM_START
     bool eos_out = false;           // EOS forwarded
@@ -269,6 +278,7 @@ struct _GstMrAlignWatch {
     gchar* input;
     gboolean sparse;
     gboolean hold_on_eos;
+    gboolean common_stall;
     gint64 seed_lateness;
     guint64 fall_after;
     std::atomic<double> silence_factor;
@@ -412,7 +422,11 @@ static mrts::ArrivalRhythm::Config aw_rhythm_config(GstMrAlignWatch* self) {
 static gint64 aw_limit(GstMrAlignWatch* self) {
     Run& r = *self->run;
     if (r.limit_stale) {
-        r.silence_limit = r.rhythm.limit_ns(aw_rhythm_config(self));
+        const mrts::ArrivalRhythm::Config c = aw_rhythm_config(self);
+        r.silence_limit = r.rhythm.limit_ns(c);
+        /* One that only starts keeps the ceiling: it is waited for. */
+        if (aw_paced_gaps(r) && r.rhythm.arrivals() >= (guint64)mrts::ArrivalRhythm::MIN_ARRIVALS)
+            r.silence_limit = std::min(r.silence_limit, std::max(MIX_WAIT_NS, c.floor_ns));
         r.limit_stale = false;
     }
     return r.silence_limit;
@@ -582,12 +596,12 @@ static void aw_dequeued(GstMrAlignWatch* self, const Item& it) {
 /* Under the lock, before the arrival at `now` resets the silence: what comes next is the backlog
  * of a freeze or a common stall, delay that moves no pace, as late as that silence at most; its
  * first arrival no gap of the rhythm (p4-20). */
-static void aw_burst(Run& r, gint64 now) {
+static void aw_burst(Run& r, gint64 now, gint64 most = mrts::PaceGroup::PACE_CEILING_NS) {
     r.resume_next = true;
     r.burst = true;
-    r.burst_until = now + mrts::PaceGroup::PACE_CEILING_NS;
+    r.burst_until = now + most;
     const gint64 quiet = r.quiet_started ? now - r.quiet_from : 0;
-    r.burst_late_max = quiet + std::max<gint64>(r.pace, 0) + FREEZE_NS;
+    r.burst_late_max = quiet + r.pace + FREEZE_NS;
 }
 
 /* Under the lock, clocked: the task's wake is overdue by more than FREEZE_NS, whichever thread
@@ -605,11 +619,13 @@ static void aw_thaw(GstMrAlignWatch* self, gint64 now) {
                     r.input.c_str(), (now - r.due_at) / GST_MSECOND);
 }
 
-/* Under the lock: a burst ends at an arrival due within a pace (caught up), at one later than its
- * silence explains (its own lateness, B-205's to judge), or at its bound. */
+/* Under the lock: a burst ends at an arrival due within a pace (caught up; under an early group's
+ * pace of < 0, at the pace, B-263), at one later than its silence explains (its own lateness,
+ * B-205's to judge), or at its bound. */
 static void aw_burst_check(Run& r, const Item& it, gint64 now) {
     if (!r.burst) return;
-    const bool caught_up = it.timed && it.lateness <= 2 * r.pace + RELEASE_SLACK_NS;
+    const bool caught_up =
+        it.timed && it.lateness <= r.pace + std::max<gint64>(r.pace, 0) + RELEASE_SLACK_NS;
     const bool own = it.timed && it.lateness > r.burst_late_max;
     if (now >= r.burst_until || caught_up || own) r.burst = false;
 }
@@ -617,7 +633,12 @@ static void aw_burst_check(Run& r, const Item& it, gint64 now) {
 /* Under the lock: an arrival (data, or a GAP with `gap`) at `now`. */
 static void aw_arrival(GstMrAlignWatch* self, gint64 now, guint* pending, bool gap = false) {
     Run& r = *self->run;
-    if (r.stall_hold) aw_burst(r, now);   // the common stall it was held over ends
+    /* The common stall it was held over ends. After an absence in it (#910) a W only, for what a
+     * stopped feed still lets out: one that comes back later than it was raises the pace. */
+    if (r.stall_hold) {
+        if (r.state == AwState::absent) aw_burst(r, now, aw_limit_floor(self));
+        else aw_burst(r, now);
+    }
     r.stall_hold = false;
     /* Another member's task overdue, or a thaw since its last arrival: the process stood still. */
     if (!r.sparse &&
@@ -1810,17 +1831,24 @@ static bool aw_watch(GstMrAlignWatch* self, gint64 now, guint* pending,
     if (aw_silence_counts(r)) {
         const gint64 silent = now - r.quiet_from - aw_held(r, now);
         const gint64 w = silent >= aw_limit_floor(self) ? aw_limit(self) : G_MAXINT64;
-        /* Every other input quiet with it: a common stall, held up to the ceiling (Q-A). */
-        const mrts::PaceGroup::Quiet q =
+        /* Every other input quiet with it: a common stall, held up to the ceiling (Q-A), or to
+         * MIX_WAIT_NS (#910). */
+        mrts::PaceGroup::Quiet q =
             silent >= w ? PaceRegistry::global().quiet(r.member, now - silent, w, now)
                         : mrts::PaceGroup::Quiet::no;
+        /* Without the common stall (B-268) no input is held: the group's other inputs being
+         * quiet too, or none (an N-1 mix of one input), its silence is its own absence. */
+        const bool stall = q == mrts::PaceGroup::Quiet::held && r.common_stall;
+        if (q == mrts::PaceGroup::Quiet::held &&
+            (!r.common_stall || (aw_paced_gaps(r) && silent >= MIX_WAIT_NS)))
+            q = mrts::PaceGroup::Quiet::absent;
         if (q == mrts::PaceGroup::Quiet::held && !r.stall_hold) {
             r.stall_hold = true;
             GST_INFO_OBJECT(self, "input %s silent %" G_GINT64_FORMAT " ms with every input: held",
                             r.input.c_str(), silent / GST_MSECOND);
         }
         if (q == mrts::PaceGroup::Quiet::absent) {
-            r.stall_hold = false;
+            r.stall_hold = stall;
             PaceRegistry::global().mute(r.member);
             r.state = AwState::absent;
             r.catching_up = true;
@@ -2119,7 +2147,7 @@ static void aw_start(GstMrAlignWatch* self) {
     GST_OBJECT_LOCK(self);
     const std::string aligner = self->aligner ? self->aligner : "";
     const std::string input = self->input ? self->input : "";
-    const bool sparse = self->sparse, hold = self->hold_on_eos;
+    const bool sparse = self->sparse, hold = self->hold_on_eos, common = self->common_stall;
     const gint64 seed = self->seed_lateness;
     const guint64 fall_after = self->fall_after;
     GST_OBJECT_UNLOCK(self);
@@ -2136,6 +2164,7 @@ static void aw_start(GstMrAlignWatch* self) {
     r->input = input;
     r->sparse = sparse;
     r->hold_on_eos = hold;
+    r->common_stall = common;
     gst_segment_init(&r->in_segment, GST_FORMAT_UNDEFINED);
     /* A seed into a running group slews from now; a late joiner catches up (B-80). */
     r->member = PaceRegistry::global().join(key, seed, (int64_t)fall_after, now);
@@ -2243,6 +2272,11 @@ static void aw_set_property(GObject* object, guint prop_id, const GValue* value,
             self->hold_on_eos = g_value_get_boolean(value);
             GST_OBJECT_UNLOCK(self);
             break;
+        case PROP_COMMON_STALL:
+            GST_OBJECT_LOCK(self);
+            self->common_stall = g_value_get_boolean(value);
+            GST_OBJECT_UNLOCK(self);
+            break;
         case PROP_SEED_LATENESS:
             GST_OBJECT_LOCK(self);
             self->seed_lateness = g_value_get_int64(value);
@@ -2337,6 +2371,11 @@ static void aw_get_property(GObject* object, guint prop_id, GValue* value, GPara
             g_value_set_boolean(value, self->hold_on_eos);
             GST_OBJECT_UNLOCK(self);
             break;
+        case PROP_COMMON_STALL:
+            GST_OBJECT_LOCK(self);
+            g_value_set_boolean(value, self->common_stall);
+            GST_OBJECT_UNLOCK(self);
+            break;
         case PROP_SEED_LATENESS:
             GST_OBJECT_LOCK(self);
             g_value_set_int64(value, self->seed_lateness);
@@ -2398,6 +2437,7 @@ static void gst_mralignwatch_init(GstMrAlignWatch* self) {
     self->input = NULL;
     self->sparse = FALSE;
     self->hold_on_eos = FALSE;
+    self->common_stall = TRUE;
     self->seed_lateness = -1;
     self->fall_after = DEFAULT_FALL_AFTER;
     g_mutex_init(&self->lock);
@@ -2462,6 +2502,15 @@ static void gst_mralignwatch_class_init(GstMrAlignWatchClass* klass) {
                              "keeps running on gaps; else EOS is forwarded.",
                              FALSE, at_start));
     g_object_class_install_property(
+        gobject_class, PROP_COMMON_STALL,
+        g_param_spec_boolean("common-stall", "Common stall",
+                             "An input silent past W while no other input of its pace group "
+                             "flows is held as a common stall, up to the 4 s ceiling (B-243), "
+                             "toward an audio aggregator up to 600 ms (#910); "
+                             "false: it is absent at W and gapped like one that stops alone "
+                             "(B-268: an N-1 mix whose only input stops).",
+                             TRUE, at_start));
+    g_object_class_install_property(
         gobject_class, PROP_SEED_LATENESS,
         g_param_spec_int64("seed-lateness", "Seed lateness (ns)",
                            "The input's known upstream lateness at start, in the pace for "
@@ -2479,8 +2528,9 @@ static void gst_mralignwatch_class_init(GstMrAlignWatchClass* klass) {
     g_object_class_install_property(
         gobject_class, PROP_SILENCE_CEILING,
         g_param_spec_uint64("silence-ceiling", "Silence ceiling (ns)",
-                            "The most W, and W before 10 arrivals.", GST_MSECOND,
-                            60 * GST_SECOND, DEFAULT_SILENCE_CEILING, live));
+                            "The most W, and W before 10 arrivals; after them W is at "
+                            "most 600 ms, or its floor, toward an audio aggregator (#910).",
+                            GST_MSECOND, 60 * GST_SECOND, DEFAULT_SILENCE_CEILING, live));
     g_object_class_install_property(
         gobject_class, PROP_MAX_SIZE_TIME,
         g_param_spec_uint64("max-size-time", "Max size time (ns)",
@@ -2518,8 +2568,9 @@ static void gst_mralignwatch_class_init(GstMrAlignWatchClass* klass) {
     g_object_class_install_property(
         gobject_class, PROP_PACE,
         g_param_spec_int64("pace", "Pace (ns)",
-                           "The pace group's: data leaves at its running time + this.", 0,
-                           G_MAXINT64, 0, ro));
+                           "The pace group's: data leaves at its running time + this; below 0 "
+                           "when every input is early (B-263).",
+                           -mrts::PaceGroup::PACE_CEILING_NS, G_MAXINT64, 0, ro));
     g_object_class_install_property(
         gobject_class, PROP_PACE_TARGET,
         g_param_spec_int64("pace-target", "Pace target (ns)",

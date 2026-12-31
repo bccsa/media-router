@@ -228,11 +228,10 @@ export class AudioOutput302mModule extends GstPluginBase {
             return null;
         }
 
-        // A launch's seeds stay 0, as B-206 held them at the default D: a producer's egress
-        // lateness read during its own outage burst is stale, and nothing here waits for it.
-        const sources = this.sources().map((s) =>
-            s.seedLatenessMs === undefined ? s : { ...s, seedLatenessMs: 0 },
-        );
+        // A launch seeds no pace (B-206 held the seeds at the default D, then 0): a producer's
+        // egress lateness read during its own outage burst is stale, and nothing here waits for
+        // it. Without a seed an early source's arrivals take the pace below 0 (B-263).
+        const sources = this.sources().map(({ seedLatenessMs: _seed, ...s }) => s);
         if (sources.length === 0) {
             this.setHealth('warning', 'No 302M sources connected');
             return null;

@@ -153,14 +153,17 @@ void PaceGroup::enter(State& s, int64_t v) {
     if (v > PACE_CEILING_NS || v < -LATENESS_LIMIT_NS) return;
     int64_t& open = s.peaks[BUCKETS - 1];
     open = std::max(open, v);
-    target_ = std::max(target_, v);
+    // The window's most, so the first value of an empty window sets it, below 0 too.
+    target_ = window_target();
 }
 
+// No floor at 0: early inputs are released early (B-263, over ADR-0029 rule 9); the pace is never
+// under -PACE_CEILING_NS, past which a member is re-anchored. 0 while the window holds nothing.
 int64_t PaceGroup::window_target() const {
-    int64_t t = 0;
+    int64_t t = NONE;
     for (const auto& kv : members_)
         for (const int64_t p : kv.second.peaks) t = std::max(t, p);
-    return t;
+    return t == NONE ? 0 : std::max(t, -PACE_CEILING_NS);
 }
 
 void PaceGroup::settle(int64_t t, int64_t cur, int64_t was, Event* ev, bool skip, int64_t floor) {

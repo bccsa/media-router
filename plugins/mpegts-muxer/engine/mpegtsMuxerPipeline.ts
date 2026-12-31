@@ -93,10 +93,11 @@ export function inputBusSrcName(branchId: string): string {
     return `busin_${branchId}`;
 }
 
-/** A route's `seed-lateness` in ns, within the element's 0..1 h; undefined without a finite seed. */
+/** A route's `seed-lateness` in ns, within the element's 0..1 h; undefined without a finite seed,
+ *  and for an early producer, whose own arrivals take the pace below 0 (B-263). */
 export function routeSeedNs(seedMs: number | undefined): number | undefined {
-    if (typeof seedMs !== 'number' || !Number.isFinite(seedMs)) return undefined;
-    return Math.round(Math.min(Math.max(seedMs, 0), 3_600_000) * 1_000_000);
+    if (typeof seedMs !== 'number' || !Number.isFinite(seedMs) || seedMs < 0) return undefined;
+    return Math.round(Math.min(seedMs, 3_600_000) * 1_000_000);
 }
 
 function seedClause(seedMs: number | undefined): string {
