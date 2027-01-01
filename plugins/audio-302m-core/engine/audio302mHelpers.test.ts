@@ -7,6 +7,7 @@ import {
     shortHash,
 } from '@media-router/engine';
 import {
+    alignWatchName,
     alignedMixer,
     buildAudioMixInput,
     buildLiveMixInput,
@@ -287,6 +288,7 @@ describe('helper strings carry none of the replaced mechanisms', () => {
             'DEFAULT_302M_BIT_DEPTH',
             'DEFAULT_LAYOUT_MASK',
             'POSITIONED_302M_MASK',
+            'alignWatchName',
             'alignedMixer',
             'build302mEncodeBranch',
             'build302mMixBranch',
@@ -392,6 +394,25 @@ describe('build302mMixBranch — the watchdog in front of the aggregator', () =>
         const live = liveInputBranchFor('mixin', s.connectionId, s);
         expect(live.description).not.toContain('seed-lateness');
         expect(live).toEqual(liveMixInputBranch('mixin', { ...s, seedLatenessMs: undefined }));
+    });
+});
+
+describe('an input that plays late (#919)', () => {
+    const s = { ...SRC, playsLate: true, seedLatenessMs: 400 };
+    it('its watch says so, at a start and added live, and carries no seed', () => {
+        for (const text of [
+            buildLiveMixInput({ sources: [s] }).inputs[0].description,
+            liveInputBranchFor('mixin', s.connectionId, s).description,
+        ]) {
+            expect(text).toMatch(/ hold-on-eos=true plays-late=true$/);
+            expect(text).toContain(`name=${alignWatchName('mixin', s.connectionId)} `);
+        }
+    });
+    it('any other keeps its text to the byte', () => {
+        const text = (o: object) =>
+            buildLiveMixInput({ sources: [{ ...SRC, ...o }] }).inputs[0].description;
+        expect(text({ playsLate: false })).toBe(text({}));
+        expect(text({})).not.toContain('plays-late');
     });
 });
 

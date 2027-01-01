@@ -17,6 +17,7 @@ import {
     AlignerWatches,
     PACE_CEILING_MS,
     reanchorText,
+    waitedMs,
     type AlignerEvent,
     type AlignerInputRef,
     type AlignerWatch,
@@ -201,11 +202,13 @@ function rowState(watches: AlignerWatch[]): AlignerInputState {
 
 function alignerFields(row: InputRow): Partial<ModuleTimingInput> {
     const r = row.watches.map((w) => w.report);
+    const late = r.flatMap((x) => (x.lateByMs === undefined ? [] : [x.lateByMs]));
     return {
         state: row.state ?? rowState(row.watches),
         silenceLimitMs: Math.min(...r.map((x) => x.silenceLimitMs)),
         absences: Math.max(...r.map((x) => x.absences)),
         staleMs: Math.max(...r.map((x) => x.staleMs)),
+        ...(late.length ? { lateByMs: Math.max(...late) } : {}),
     };
 }
 
@@ -583,13 +586,13 @@ export class LatenessReporter {
             const present = members.filter((m) => m.w.report.state === 'present');
             if (!present.length) continue;
             const pace = Math.max(...members.map((m) => m.w.report.paceMs));
-            const fastest = Math.min(...present.map((m) => m.w.report.latenessMs));
+            const fastest = Math.min(...present.map((m) => waitedMs(m.w.report)));
             const addedMs = pace - fastest; // < 0: every input later than the pace, none held
             paceMs = Math.max(paceMs ?? 0, addedMs);
             const named = present.filter((m) => m.label !== undefined);
             if (present.length < 2 || !named.length) continue;
             const slowest = named.reduce((a, b) =>
-                b.w.report.latenessMs > a.w.report.latenessMs ? b : a,
+                waitedMs(b.w.report) > waitedMs(a.w.report) ? b : a,
             );
             if (!held || addedMs > held.addedMs) held = { addedMs, label: slowest.label! };
         }

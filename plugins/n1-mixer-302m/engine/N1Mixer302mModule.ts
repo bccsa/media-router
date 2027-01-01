@@ -6,6 +6,7 @@ import {
     type PipelineDescription,
 } from '@media-router/engine';
 import {
+    alignWatchName,
     normalize302mChannels,
     probe302mSupport,
     s302mFormatFor,
@@ -16,6 +17,7 @@ import {
     buildN1Parts,
     buildN1Ports,
     n1InputBranch,
+    n1InputMixerName,
     n1PortId,
     readChannels,
     readPairCount,
@@ -72,6 +74,12 @@ export class N1Mixer302mModule extends GstPluginBase {
         // (the engine keeps the classic restart for the LAST one on a port).
         // Add: the branch for a running `inmix<i>`.
         return n1InputBranch(index, connectionId, mine, readChannels(this.config));
+    }
+
+    /** #919: each fan-in's inputs, by the connection. */
+    latePlayWatch(sinkPortId: string, connectionId: string): string | undefined {
+        const m = /^in-(\d+)$/.exec(sinkPortId);
+        return m ? alignWatchName(n1InputMixerName(Number(m[1])), connectionId) : undefined;
     }
 
     /** gst runtime support for 302M-in-TS, probed once at plugin load. */

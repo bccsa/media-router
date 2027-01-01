@@ -1158,7 +1158,7 @@ so import them from `@media-router/plugin-audio-302m-core` and declare the depen
   source is matched before the mix. In the mixer arm each branch ends
   in its `mralignwatch` (`aligner=<mixerName>`, `input` = the connection id,
   `hold-on-eos=true`, `seed-lateness` from the source's `seedLatenessMs` when the router
-  gives one), so the mixer waits for data or a gap on every pad, goes on without an input
+  gives one, `plays-late=true` instead when the source has `playsLate`), so the mixer waits for data or a gap on every pad, goes on without an input
   silent past its limit W (that input is gapped), and drops nothing that comes late. Returns
   `{ fragment, continuationName }`; continue the chain from `${continuationName}. ! …`, the
   terminal capsfilter `<mixerName>_out` in every arm. Feed it `getModuleBusSources(id)`
@@ -2200,7 +2200,8 @@ input when shown) and, per input, State, Silence limit, Absences and
 Discarded on rejoin, a dark input keeping its section (so does one whose
 producer stopped while still wired, and an input whose tap has gone quiet
 under watches that report on, such as a muxer pin whose producer stopped,
-shows absent: B-93), and a pace that falls by itself logs "Pace fell by <ms>
+shows absent: B-93), Plays late by for an input the mix does not wait for
+(#919), and a pace that falls by itself logs "Pace fell by <ms>
 ms: no input needed it for <time>" (B-82, B-272); audio-processing adds
 Processing latency (its LSP chain's reported lookahead, OQ-22). Lateness is
 display only: no threshold and no warning on it (OQ-8, deferred until the
@@ -2514,6 +2515,11 @@ exported from `@media-router/engine`; srt-input is the reference):
    in 10 min, a source rate past 100 ppm or an ASRC ratio past 200 ppm for a
    minute, a PCR that comes irregularly (a steady sparse one locks, its State
    row saying "PCR every 2.0 s"), transport errors.
+   A network ingest also answers `audioOnlyRestamp()` with the reporter's
+   `audioOnlyRestamp(timingMode)`: true lets a late feed play late at the
+   first mixer after it (`plays-late`, "Aligners" below, #919). Its host's
+   `contentChanged` calls `services.drainChanged()`, so that mixer hears of it
+   before the feed's lateness counts.
 5. **Live edits.** List `ingestOffsetMs` (and `pidTrimsMs`,
    `smoothingCooldownMin`) in `liveUpdatableParams` and call
    `applyIngestTimingLiveUpdate({ setElementProperty: (e, p, v) =>
@@ -2620,7 +2626,8 @@ lead-clamp, `program`, `pid`, `reason`, `gap-ns`, `dropped-ns`, `house-ns`,
 `epoch`, `value-ns`; a `lead-clamp` names the clamped PID and its lead in
 `value-ns`, again every 30 s while the clamp holds; a gap's reason is
 `epoch`, `edit`, `outage`, `jump` or `backlog`, an overlap's empty or
-`backlog`). Counters are running totals since the element started. In
+`backlog`; a psi-change carries `content`, video, audio or other, once every
+program has its PMT, #919). Counters are running totals since the element started. In
 `fixed` mode the clock fields stay at their idle values.
 
 **Gap markers.** The bus cannot carry a GAP event, so a gap is a buffer
@@ -2769,7 +2776,7 @@ one (house-clock design §6 item 4, ADR-0029 Phase 2). The engine's piece is
 put one in front of every pad of the aggregator, in place of the queue.
 
 ```
-<input> ! mralignwatch name=<agg>_aw_<x> aligner=<agg> input=<label> [hold-on-eos=true] [sparse=true] [seed-lateness=<ns>] ! <agg>.sink_<i>
+<input> ! mralignwatch name=<agg>_aw_<x> aligner=<agg> input=<label> [hold-on-eos=true] [sparse=true] [seed-lateness=<ns>] [plays-late=true] ! <agg>.sink_<i>
 audiomixer name=<agg> latency=0 start-time-selection=first ! …     (or audiointerleave; mpegtsmux latency=0)
 ```
 
@@ -2826,6 +2833,18 @@ blocks upstream when full and never drops. Rules:
   `getModuleBusSources`, the producer's output lateness while it runs, so the
   pace starts at what that input needs and a joiner later than the pace keeps
   its first content.
+- **`plays-late`** (live, toward an audio aggregator, #919): the other inputs
+  wait 60 ms at most for this one. What comes late is placed at the end of what went
+  out and plays late, nothing queued 60 ms past its time is filled with
+  silence, and what a break on the wire added is discarded once, when the link
+  has been calm for a second. The engine sets it, not your module: on the input
+  of a programme mixer that leads straight back to a network ingest in Restamp
+  mode without video (`packages/engine/src/routing/latePlay.ts`). A mixer that
+  takes it answers `latePlayWatch(sinkPortId, connectionId)` with the name of
+  that input's `mralignwatch` (`alignWatchName()` for the 302M helpers' own),
+  renders `playsLate` in its launch text (the helpers do) and no seed beside
+  it. Do not add the hook to a stage after the first mixer, an output or a
+  ducker: what reaches those is the programme, and it has to stay together.
 - **Pin the caps in front of it** when the aggregator insists on a subset of
   its first pad's caps (`audiointerleave`): an input that never delivered is
   gapped under caps primed from the caps query, so give it exact ones.

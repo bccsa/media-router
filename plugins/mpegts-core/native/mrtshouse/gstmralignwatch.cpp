@@ -4,7 +4,9 @@
  * re-anchored, its running time moved by its anchor, and plays late (B-205); toward an audio
  * aggregator its PCM edges fade (B-83); a stall of every input together is held as delay up to
  * the pace ceiling (toward an audio aggregator gapped at W: a hold would leave it as late
- * silence), one of our own process however long, its burst moving no pace (p4-20);
+ * silence), one of our own process however long, its burst moving no pace (p4-20); with
+ * plays-late the others never wait for it: what comes late is placed at the end of what went
+ * out and plays late, and only what a break on the wire added is given back, once (#919);
  * LATENCY non-live. A plain GstElement: lists stay lists, every push leaves from the src task,
  * in order. */
 #include <gst/audio/audio.h>
@@ -41,6 +43,7 @@ enum {
     PROP_MAX_SIZE_BYTES,
     PROP_TICK,
     PROP_FALL_AFTER,
+    PROP_PLAYS_LATE,
     PROP_STATE,
     PROP_LATENESS,
     PROP_PACE,
@@ -108,6 +111,20 @@ static const gint64 HOLE_GAP_NS = 50 * GST_MSECOND;
  * back by HOLE_PULL_SLEW of each step after (B-259). */
 static const gint64 HOLE_PULL_MAX_NS = 500 * GST_MSECOND;
 static const gint64 HOLE_PULL_SLEW = 50;
+/* plays-late (#919). The mixer waits this long for an input past its due time, then it gets silence:
+ * over the jitter of a feed on time, under the floor of every W. */
+static const gint64 OVERDUE_NS = 60 * GST_MSECOND;
+/* A silence on the wire of this or of W, the shorter, is a break: what it held up comes as a
+ * backlog. That is given back once the link was calm for BREAK_CALM_NS and the queue has stopped
+ * filling (its least spare over SPARE_NS grew by SPARE_STEADY_NS or less in BREAK_CALM_NS): whole
+ * buffers, SPARE_KEEP_NS kept, if they are GIVE_BACK_MIN_NS or more, so a piece held back over a
+ * pause costs no voice. */
+static const gint64 BREAK_NS = 500 * GST_MSECOND;
+static const gint64 BREAK_CALM_NS = GST_SECOND;
+static const gint64 SPARE_NS = 150 * GST_MSECOND;
+static const gint64 SPARE_STEADY_NS = 50 * GST_MSECOND;
+static const gint64 SPARE_KEEP_NS = 20 * GST_MSECOND;
+static const gint64 GIVE_BACK_MIN_NS = 150 * GST_MSECOND;
 /* Untimed buffers add no time level: past this many items the FIFO is full anyway (R9). */
 static const size_t ITEMS_MAX = 32768;
 
@@ -138,6 +155,7 @@ struct Item {
     gint64 lateness = 0;    // at arrival
     gint64 arrived = 0;     // when (clocked): a held start's bound counts from here (B-209)
     gint64 anchor = 0;      // the anchor its times include, moved with them: it leaves under it
+    gint64 lag = 0;         // plays-late: what it was placed past its stamps by, in its times too
     guint64 bytes = 0;
     bool late = false;      // sparse: ended before the horizon at arrival, forwarded anyway
     QueryWait* wait = nullptr;
@@ -159,7 +177,8 @@ struct Snap {
     gint64 lateness = 0, pace = 0, pace_target = 0, silence_limit = 0, fell = 0;
     guint64 absences = 0, stale_buffers = 0, stale_time = 0, gaps = 0, level_time = 0,
             level_bytes = 0, full_count = 0, passes = 0, fall_after = 0, fades = 0;
-    gint64 anchor = 0, anchor_was = 0;
+    gint64 anchor = 0, anchor_was = 0, lag = 0;
+    bool plays_late = false;
     bool backlog_window = false;
 };
 
@@ -192,8 +211,22 @@ struct Run {
      * segment downstream is upstream's moved by it. 0: on the house timeline. */
     gint64 anchor = 0;
     gint64 anchor_was = 0;          // ...before its last move, for that move's message
-    /* The segment downstream (task thread only): upstream's last released, and the anchor it
-     * went out under. */
+    /* plays-late (#919): how far past its stamps the input plays, `lag_own` of it from content
+     * that came late by itself, the rest a break's. */
+    bool plays_late = false;
+    gint64 lag = 0, lag_own = 0;
+    gint64 stamp_late = 0;          // the last data's lateness off its stamps
+    bool past_ceiling = false;      // ...was over the pace ceiling: that one takes B-205's path
+    bool overdue = false;           // nothing queued OVERDUE_NS past its due time: gapped until data
+    gint64 overdue_from = 0;        // ...no sooner than this, after a late wake
+    gint64 overdue_h = G_MININT64;  // ...put off once for each horizon: a busy box wakes late always
+    /* A break to judge: since when it is over, whether its first data is still to be placed, the
+     * pace then, and each arrival since with its spare, the time it came before its release. */
+    bool broke = false, broke_first = false;
+    gint64 data_at = -1, broke_at = 0, broke_pace = 0;
+    std::deque<std::pair<gint64, gint64>> spare;
+    /* The segment downstream (task thread only): upstream's last released, and what its times are
+     * moved by there, the anchor and a placed item's lag. */
     GstSegment out_base;
     bool has_out_base = false;
     gint64 out_anchor = 0;
@@ -267,6 +300,14 @@ static void aw_pull_reset(Run& r) {
     r.pull_ns = 0;
 }
 
+/* Under the lock: nothing of plays-late carries over (a flush, the flag off). */
+static void aw_late_reset(Run& r) {
+    r.lag = r.lag_own = 0;
+    r.overdue = r.past_ceiling = r.broke = r.broke_first = false;
+    r.data_at = -1;
+    r.spare.clear();
+}
+
 #define GST_TYPE_MRALIGNWATCH (gst_mralignwatch_get_type())
 G_DECLARE_FINAL_TYPE(GstMrAlignWatch, gst_mralignwatch, GST, MRALIGNWATCH, GstElement)
 
@@ -282,6 +323,7 @@ struct _GstMrAlignWatch {
     gboolean hold_on_eos;
     gint64 seed_lateness;
     guint64 fall_after;
+    gboolean plays_late;
     std::atomic<double> silence_factor;
     std::atomic<guint64> silence_floor, silence_ceiling, max_size_time, tick;
     std::atomic<guint> max_size_bytes;
@@ -310,6 +352,7 @@ static gint64 aw_piece(const Run& r);
 static gint64 aw_due(const Run& r, const Item& h);
 static gint64 aw_pull_hole(const Run& r, const Item& h);
 static const Item* aw_hole(const Run& r);
+static bool aw_plays_late(const Run& r);
 
 /* --- time ------------------------------------------------------------------------------- */
 
@@ -451,13 +494,15 @@ static Snap aw_snap(GstMrAlignWatch* self) {
         r.pace = v.pace_ns;
         r.pace_target = v.target_ns;
     }
-    if (v.has_lateness) r.lateness = v.lateness_ns;
+    if (v.has_lateness) r.lateness = aw_plays_late(r) ? r.stamp_late : v.lateness_ns;
     Snap s;
     s.aligner = r.aligner;
     s.input = r.input;
     s.state = r.state;
     s.anchor = r.anchor;
     s.anchor_was = r.anchor_was;
+    s.plays_late = aw_plays_late(r);
+    s.lag = r.lag;
     s.lateness = r.lateness;
     s.pace = r.pace;
     s.pace_target = r.pace_target;
@@ -478,7 +523,7 @@ static Snap aw_snap(GstMrAlignWatch* self) {
 }
 
 static GstStructure* aw_message_structure(const Snap& s, const gchar* reason) {
-    return gst_structure_new(
+    GstStructure* st = gst_structure_new(
         "mralignwatch", "reason", G_TYPE_STRING, reason, "aligner", G_TYPE_STRING,
         s.aligner.c_str(), "input", G_TYPE_STRING, s.input.c_str(), "state", G_TYPE_STRING,
         state_name(s.state), "lateness", G_TYPE_INT64, s.lateness, "pace", G_TYPE_INT64, s.pace,
@@ -490,6 +535,8 @@ static GstStructure* aw_message_structure(const Snap& s, const gchar* reason) {
         "passes", G_TYPE_UINT64, s.passes, "fades", G_TYPE_UINT64, s.fades, "anchor",
         G_TYPE_INT64, s.anchor, "pace-ceiling", G_TYPE_INT64,
         (gint64)mrts::PaceGroup::PACE_CEILING_NS, NULL);
+    if (s.plays_late) gst_structure_set(st, "late-by", G_TYPE_INT64, s.lag, NULL);
+    return st;
 }
 
 static void aw_post(GstMrAlignWatch* self, GstStructure* st) {
@@ -577,6 +624,7 @@ static void aw_enqueue(GstMrAlignWatch* self, Item&& it, gint64 pace) {
         r.sleeping && it.timed && it.start + pace - pulled - RELEASE_SLACK_NS >= r.wake_at;
     if (it.timed && aw_data(it))
         r.tail_end = aw_first_data(r) ? std::max(r.tail_end, it.end) : it.end;
+    if (it.timed && aw_data(it)) r.overdue = false;
     if (aw_gap_item(it)) r.gap_items++;
     r.level_bytes += it.bytes;
     r.fifo.push_back(std::move(it));
@@ -856,6 +904,117 @@ static bool aw_rejoin_backlog(Run& r, gint64 now, gint64 lateness) {
     return true;
 }
 
+/* --- plays-late (#919) ------------------------------------------------------------------ */
+
+/* Under the lock: the input plays late rather than be waited for. Toward an audio aggregator only. */
+static bool aw_plays_late(const Run& r) {
+    return r.plays_late && r.down == Run::Down::audio && !r.sparse;
+}
+
+/* Under the lock: data at `now`. After a silence on the wire it is the first past a break (the first
+ * of a run too), and what the break held up comes with it or behind it; not after our own hold of
+ * the sink thread. */
+static void aw_break(GstMrAlignWatch* self, gint64 now) {
+    Run& r = *self->run;
+    const gint64 quiet = r.data_at < 0 ? G_MAXINT64 : now - r.data_at;
+    r.data_at = now;
+    if (r.held_upstream || quiet < std::min(aw_limit_floor(self), BREAK_NS) ||
+        quiet < std::min(aw_limit(self), BREAK_NS))
+        return;
+    r.broke = r.broke_first = true;
+    r.broke_at = now;
+    r.broke_pace = r.member.snapshot().pace_at(now);
+    r.spare.clear();
+}
+
+/* Under the lock: `it` is placed at the end of what is queued or out, when its own time is past;
+ * a hole in the content takes the lag down again, no further than to where it is due now, and
+ * FADE_NS of it stays for the fades (B-83). */
+static void aw_place(Run& r, Item& it, gint64 now) {
+    const gint64 due = now - r.member.snapshot().pace_at(now), was = r.lag;
+    gint64 end = r.planner.has_horizon() ? r.planner.horizon_ns() : G_MININT64;
+    if (aw_first_data(r)) end = std::max(end, r.tail_end);
+    if (end == G_MININT64) end = due;
+    if (it.start + r.lag < end - HOLE_MIN_NS)
+        r.lag = end - it.start;
+    else if (it.start + r.lag > end + HOLE_MIN_NS)
+        r.lag = std::max<gint64>(std::min(r.lag, std::max(end + FADE_NS, due) - it.start), 0);
+    /* Later with no break before it: its own lateness, which is never given back. */
+    if (r.lag > was && !r.broke_first) r.lag_own += r.lag - was;
+    r.lag_own = std::min(r.lag_own, r.lag);
+    r.broke_first = false;
+    it.lag = r.lag;
+    it.start += r.lag;
+    it.end += r.lag;
+    if (r.broke) r.spare.emplace_back(now, it.start - due);
+}
+
+/* Under the lock: whole data buffers, `room` long at most, leave the head of the queue, and the rest
+ * moves up but for FADE_NS, the hole that fades the cut (B-83). Events keep their place. Returns
+ * how far the rest moved. */
+static gint64 aw_cut(GstMrAlignWatch* self, gint64 room) {
+    Run& r = *self->run;
+    gint64 cut = 0;
+    for (auto q = r.fifo.begin(); q != r.fifo.end();) {
+        if (!aw_data(*q)) {
+            ++q;
+            continue;
+        }
+        const gint64 len = q->end - q->start;
+        if (!q->timed || cut + len > room) break;
+        cut += len;
+        aw_count_stale(r, q->kind, q->obj, q->start, q->end);
+        r.level_bytes -= std::min(r.level_bytes, q->bytes);
+        gst_mini_object_unref(q->obj);
+        q = r.fifo.erase(q);
+    }
+    const gint64 by = cut - FADE_NS;
+    if (by <= 0) return 0;
+    for (Item& q : r.fifo) {
+        if (!q.timed) continue;
+        q.start -= by;
+        q.end -= by;
+        q.lag -= by;
+    }
+    r.tail_end -= by;
+    r.lag -= by;
+    GST_INFO_OBJECT(self, "input %s: %" G_GINT64_FORMAT " ms a break on the wire held up discarded, "
+                    "plays %" G_GINT64_FORMAT " ms late", r.input.c_str(), cut / GST_MSECOND,
+                    r.lag / GST_MSECOND);
+    return by;
+}
+
+/* Under the lock: the least spare of the arrivals in (from, to]; G_MAXINT64: none. */
+static gint64 aw_least_spare(const Run& r, gint64 from, gint64 to) {
+    gint64 least = G_MAXINT64;
+    for (const auto& s : r.spare)
+        if (s.first > from && s.first <= to) least = std::min(least, s.second);
+    return least;
+}
+
+/* Under the lock, after an arrival is queued: what the last break added is given back, once, when its
+ * backlog is all in. What is still late then is the feed's own lateness and stays; a backlog too
+ * small to cut stays a break's, for the next one to add to. */
+static void aw_give_back(GstMrAlignWatch* self, gint64 now) {
+    Run& r = *self->run;
+    const gint64 then = now - BREAK_CALM_NS;
+    if (!r.broke || r.broke_at > then || r.spare.empty()) return;
+    while (r.spare.size() > 1 && r.spare[0].first <= then - SPARE_NS && r.spare[1].first <= then)
+        r.spare.pop_front();
+    gint64 before = aw_least_spare(r, then - SPARE_NS, then);
+    if (before == G_MAXINT64) before = r.spare.front().second;   // the delivery before
+    const gint64 spare = aw_least_spare(r, now - SPARE_NS, now);
+    if (spare == G_MAXINT64) return;
+    if (spare - before > SPARE_STEADY_NS) return;
+    /* A pace that rose since is no time of this input's. */
+    const gint64 rose = std::max<gint64>(r.member.snapshot().pace_at(now) - r.broke_pace, 0);
+    gint64 room = std::min(spare - SPARE_KEEP_NS - rose, r.lag - r.lag_own);
+    if (room >= GIVE_BACK_MIN_NS) room -= aw_cut(self, room);
+    r.lag_own = r.lag - std::max<gint64>(room, 0);
+    r.broke = false;
+    r.spare.clear();
+}
+
 /* Data in. Takes `obj` (a buffer, or a list with `is_list`). */
 static GstFlowReturn aw_take_data(GstMrAlignWatch* self, GstMiniObject* obj, bool is_list) {
     guint pending = 0;
@@ -947,11 +1106,25 @@ static GstFlowReturn aw_take_data(GstMrAlignWatch* self, GstMiniObject* obj, boo
         }
         if (clocked && it.timed) aw_observe(self, now, it.lateness, &pending, &it);
     } else {
+        /* plays-late: it asks nothing of the pace, late or not (an arrival on the other side of
+         * the ceiling starts its run anew: no stretch across the two). Past the ceiling, and
+         * steadily ahead, its group re-anchors it as any input's. */
+        const bool late = clocked && it.timed && aw_plays_late(r);
+        gint64 asks = it.lateness;
+        if (late) {
+            const bool past = it.lateness > CEILING_NS;
+            if (past != r.past_ceiling) r.pace_run = false;
+            r.past_ceiling = past;
+            r.stamp_late = it.lateness;
+            if (!past) asks = std::min<gint64>(asks, 0);
+            aw_break(self, now);
+        }
         /* Observed all the same (B-81), before its stale test: a move of the anchor places it.
          * A rejoin's in-flight backlog is discarded unobserved (MR-065). */
         const bool backlog = it.timed && clocked && r.planner.stale(it.start, it.end) &&
                              aw_rejoin_backlog(r, now, it.lateness);
-        if (clocked && it.timed && !backlog) aw_observe(self, now, it.lateness, &pending, &it);
+        if (clocked && it.timed && !backlog) aw_observe(self, now, asks, &pending, &it);
+        if (late && it.lateness <= CEILING_NS) aw_place(r, it, now);
         /* The one drop (R21): what ends before the horizon, whose time already went out as
          * silence or this input's own content: a rejoin's backlog, a move's overlap (B-205). */
         if (it.timed && r.planner.stale(it.start, it.end)) {
@@ -1000,6 +1173,7 @@ static GstFlowReturn aw_take_data(GstMrAlignWatch* self, GstMiniObject* obj, boo
     gint64 t = now;
     const bool c = clocked && aw_now(self, &t);
     aw_enqueue(self, std::move(it), aw_pace(self, c, t, &pending));
+    if (c) aw_give_back(self, t);
     if (pending) snap = aw_snap(self);
     g_mutex_unlock(&self->lock);
     if (pending) aw_post_pending(self, pending, snap);
@@ -1083,7 +1257,8 @@ static gboolean aw_take_event(GstMrAlignWatch* self, GstEvent* event) {
                 aw_arrival(self, now, &pending, it);
                 aw_burst_check(r, it, now);
             }
-            if (r.sparse) {
+            /* plays-late: the hole it reports shows in the times of what follows (aw_unfilled). */
+            if (r.sparse || (clocked && it.timed && aw_plays_late(r))) {
                 if (pending) snap = aw_snap(self);
                 g_mutex_unlock(&self->lock);
                 gst_event_unref(event);
@@ -1139,6 +1314,7 @@ static gboolean aw_sink_event(GstPad* pad, GstObject* parent, GstEvent* event) {
             r.backlog_armed = false;
             r.backlog_until = 0;
             r.pace_run = false;
+            aw_late_reset(r);
             r.burst = r.resume_next = r.stall_hold = false;
             r.quiet_started = false;
             r.has_out_base = false;   // the flush took the segment downstream
@@ -1285,6 +1461,12 @@ static void aw_sync_segment(GstMrAlignWatch* self, gint64 anchor) {
     const Run& r = *self->run;
     if (r.has_out_base && r.out_anchor != anchor && r.out_base.format == GST_FORMAT_TIME)
         aw_push_moved(self, anchor);
+}
+
+/* Task thread: what a gap or a fade at the horizon goes out under: the input's anchor; plays-late
+ * the segment that is out, which reaches there: no move for the silence between two lags. */
+static gint64 aw_gap_anchor(const Run& r) {
+    return r.has_out_base && aw_plays_late(r) ? r.out_anchor : r.anchor;
 }
 
 /* An element that passes every buffer and event on unchanged, one pad each way. */
@@ -1614,7 +1796,7 @@ static void aw_release(GstMrAlignWatch* self, gint64 now, bool clocked, guint* p
                 }
                 r.eos_out = true;
                 if (r.planner.has_horizon()) {
-                    const gint64 h0 = r.planner.horizon_ns(), anchor = r.anchor;
+                    const gint64 h0 = r.planner.horizon_ns(), anchor = aw_gap_anchor(r);
                     g_mutex_unlock(&self->lock);
                     const gint64 fade = aw_push_fade(self, h0, FADE_NS, anchor);
                     gst_pad_push_event(self->srcpad, ev);
@@ -1716,14 +1898,14 @@ static void aw_release(GstMrAlignWatch* self, gint64 now, bool clocked, guint* p
         if (r.state != AwState::absent && it.anchor == r.anchor) r.catching_up = false;
     }
     /* It came ahead of its release by more than the slack: the next is armed for (B-79). */
-    r.ahead = it.timed && it.end > it.start && it.lateness < r.pace - RELEASE_SLACK_NS;
+    r.ahead = it.timed && it.end > it.start && it.lateness - it.lag < r.pace - RELEASE_SLACK_NS;
     const bool discont = r.discont;
     r.discont = false;
     const gsize skip =
         pcm && discont && has_h && it.timed && it.start < h0 ? aw_frames(r, h0 - it.start) : 0;
     gint64 t0 = now;
     /* Under its own anchor: a move's unmoved prefix keeps the segment it was placed by (B-209). */
-    const gint64 anchor = it.anchor;
+    const gint64 anchor = it.anchor + it.lag;
     g_mutex_unlock(&self->lock);
     aw_sync_segment(self, anchor);
     guint fades = 0;
@@ -1801,6 +1983,23 @@ static const Item* aw_hole(const Run& r) {
     return next;
 }
 
+/* Under the lock: a plays-late input the mixer would wait for: its next data, queued, starts past a
+ * hole, or nothing is queued and it is overdue. It gets its silence when that is due. */
+static bool aw_unfilled(const Run& r) {
+    if (!aw_plays_late(r) || r.state != AwState::present || r.eos_out || !r.planner.has_horizon())
+        return false;
+    const Item* next = aw_next_timed(r);
+    return next ? next->start > r.planner.horizon_ns() + HOLE_MIN_NS : r.overdue;
+}
+
+/* Under the lock: when a plays-late input with nothing queued is overdue; G_MAXINT64: it cannot be. */
+static gint64 aw_overdue_at(const Run& r) {
+    if (!aw_plays_late(r) || r.overdue || r.state != AwState::present || r.sink_eos || r.eos_out ||
+        aw_gapped(r) || !r.planner.has_horizon() || aw_next_timed(r))
+        return G_MAXINT64;
+    return std::max(r.planner.horizon_ns() + r.pace + OVERDUE_NS, r.overdue_from);
+}
+
 /* Under the lock: silence can make the input absent. An input whose EOS is queued ended, it is
  * not silent; a held EOS turns absent on its pop. */
 static bool aw_silence_counts(const Run& r) {
@@ -1871,7 +2070,8 @@ static bool aw_watch(GstMrAlignWatch* self, gint64 now, guint* pending,
                             w / GST_MSECOND);
         }
     }
-    if (!aw_gapped(r)) {
+    if (now >= aw_overdue_at(r)) r.overdue = true;
+    if (!aw_gapped(r) && !aw_unfilled(r)) {
         /* A hole in present data: one gap to its next data, at the hole's own time. */
         const Item* hole = aw_hole(r);
         if (!hole || now + RELEASE_SLACK_NS < r.planner.horizon_ns() + r.pace) return false;
@@ -1956,9 +2156,10 @@ static gint64 aw_deadline(GstMrAlignWatch* self, gint64 now) {
             if (!next || next->start > h) at = std::min(at, h + r.pace - RELEASE_SLACK_NS);
         }
     }
-    /* A hole in present data is gapped at its own time (MR-065). */
-    if (!aw_gapped(r) && aw_hole(r))
+    /* A hole in present data is gapped at its own time (MR-065, #919). */
+    if (!aw_gapped(r) && (aw_hole(r) || aw_unfilled(r)))
         at = std::min(at, r.planner.horizon_ns() + r.pace - RELEASE_SLACK_NS);
+    at = std::min(at, aw_overdue_at(r));
     /* From then on time alone may lower the pace (a rotation, a skip): the group ticks (B-82). */
     if (r.member.member) at = std::min(at, r.snap.next_at);
     return at;
@@ -2020,6 +2221,12 @@ static void aw_loop(gpointer data) {
     bool clocked = aw_now(self, &now);
     r.pace = aw_pace(self, clocked, now, &pending);
     if (clocked) aw_report(self, now, &pending);
+    /* A late wake missed what may be at the door: nothing is overdue before it had its time. */
+    if (clocked && now - r.due_at > WAKE_LATE_NS && r.planner.has_horizon() &&
+        r.overdue_h != r.planner.horizon_ns()) {
+        r.overdue_h = r.planner.horizon_ns();
+        r.overdue_from = now + OVERDUE_NS;
+    }
 
     /* Every head due: untimed at once, timed within the slack of start + pace. Not PLAYING (no
      * clock): at once, as from a queue, so a non-live upstream can preroll. */
@@ -2053,7 +2260,7 @@ static void aw_loop(gpointer data) {
         mrts::GapPlanner::Gap gap{};
         /* Paced gaps: every piece due by now (a late pass catches up); else one gap a tick. */
         while (self->srcresult == GST_FLOW_OK && aw_watch(self, now, &pending, &gap)) {
-            const gint64 anchor = r.anchor;
+            const gint64 anchor = aw_gap_anchor(r);
             g_mutex_unlock(&self->lock);
             /* The first after PCM data begins with the fade-out (B-83). */
             const gint64 fade =
@@ -2157,6 +2364,7 @@ static void aw_start(GstMrAlignWatch* self) {
     const bool sparse = self->sparse, hold = self->hold_on_eos;
     const gint64 seed = self->seed_lateness;
     const guint64 fall_after = self->fall_after;
+    const bool plays_late = self->plays_late;
     GST_OBJECT_UNLOCK(self);
     const std::string key = aw_group_key(self, aligner.c_str());
     const gint64 now = aw_join_time(self);
@@ -2171,6 +2379,7 @@ static void aw_start(GstMrAlignWatch* self) {
     r->input = input;
     r->sparse = sparse;
     r->hold_on_eos = hold;
+    r->plays_late = plays_late;
     gst_segment_init(&r->in_segment, GST_FORMAT_UNDEFINED);
     /* A seed into a running group slews from now; a late joiner catches up (B-80). */
     r->member = PaceRegistry::global().join(key, seed, (int64_t)fall_after, now);
@@ -2239,6 +2448,7 @@ static GstStateChangeReturn aw_change_state(GstElement* element, GstStateChange 
             self->run->quiet_started = false;
             self->run->pace_run = false;   // the clock stops: no stretch spans the pause
             self->run->backlog_armed = false;   // no stall spans it either (MR-065)
+            self->run->data_at = -1;
             self->run->backlog_until = 0;
             aw_wake(self);
             g_mutex_unlock(&self->lock);
@@ -2317,6 +2527,24 @@ static void aw_set_property(GObject* object, guint prop_id, const GValue* value,
             self->fall_after = g_value_get_uint64(value);
             GST_OBJECT_UNLOCK(self);
             break;
+        case PROP_PLAYS_LATE: {
+            const bool on = g_value_get_boolean(value);
+            GST_OBJECT_LOCK(self);
+            self->plays_late = on;
+            GST_OBJECT_UNLOCK(self);
+            g_mutex_lock(&self->lock);
+            Run& r = *self->run;
+            if (r.plays_late != on) {
+                r.plays_late = on;
+                aw_late_reset(r);
+                /* What it asked of the pace until now goes at once. */
+                gint64 now = -1;
+                if (on) PaceRegistry::global().forget(r.member, aw_now(self, &now) ? now : -1);
+                aw_wake(self);
+            }
+            g_mutex_unlock(&self->lock);
+            break;
+        }
         default:
             G_OBJECT_WARN_INVALID_PROPERTY_ID(object, prop_id, pspec);
             break;
@@ -2400,6 +2628,11 @@ static void aw_get_property(GObject* object, guint prop_id, GValue* value, GPara
             g_value_set_uint64(value, self->fall_after);
             GST_OBJECT_UNLOCK(self);
             break;
+        case PROP_PLAYS_LATE:
+            GST_OBJECT_LOCK(self);
+            g_value_set_boolean(value, self->plays_late);
+            GST_OBJECT_UNLOCK(self);
+            break;
         default:
             G_OBJECT_WARN_INVALID_PROPERTY_ID(object, prop_id, pspec);
             break;
@@ -2435,6 +2668,7 @@ static void gst_mralignwatch_init(GstMrAlignWatch* self) {
     self->hold_on_eos = FALSE;
     self->seed_lateness = -1;
     self->fall_after = DEFAULT_FALL_AFTER;
+    self->plays_late = FALSE;
     g_mutex_init(&self->lock);
     g_cond_init(&self->item_added);
     g_cond_init(&self->item_removed);
@@ -2540,6 +2774,14 @@ static void gst_mralignwatch_class_init(GstMrAlignWatchClass* klass) {
                             "60 s after an input's level stepped down or it went absent; the "
                             "group's first input sets it.",
                             GST_SECOND, 3600 * GST_SECOND, DEFAULT_FALL_AFTER, at_start));
+
+    g_object_class_install_property(
+        gobject_class, PROP_PLAYS_LATE,
+        g_param_spec_boolean("plays-late", "Plays late",
+                             "Toward an audio aggregator: the other inputs never wait for this one. "
+                             "What comes late plays late, at the end of what went out, and raises no "
+                             "pace; what a break on the wire added is discarded once the link is calm.",
+                             FALSE, live));
 
     g_object_class_install_property(
         gobject_class, PROP_STATE,

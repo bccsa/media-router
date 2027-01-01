@@ -26,6 +26,26 @@ Draft: Phase 5 is being built. Lines are added as its parts land.
 - **A muxer with a large delay** no longer adds more after a stall that is
   short against that delay.
 
+**A late interpreter no longer makes the programme late**
+
+- **A feed in Restamp mode that stutters or falls behind plays late**, and the
+  mix goes on without waiting for it. Before, the first mixer waited for it, up
+  to 4 s, and every mixer, muxer and output after it took that delay over and
+  kept it for minutes.
+- **Nothing that is only late is dropped, up to 4 s;** later than that, some of
+  the voice is lost. After a break on the link the voice
+  plays on from where it broke off; about a second after the link is steady
+  again, what the break had held up is discarded, once, and the voice is back
+  where it was. It is counted under **Discarded on rejoin**. A feed that fell
+  behind by itself stays that late, also when it arrives on time again, until
+  its sound has a gap. Restarting its input brings it back at once.
+- **Which feeds**: audio without a picture, in Restamp mode, straight into an
+  N-1 Audio Mixer (302M) or an Audio Mixer, also through a transcoder or Audio
+  Processing. A feed that carries its picture, and a feed in Trust mode, keep
+  their lip sync: there the mix waits, as before. There is no setting for it.
+- **The timing popup** shows **Plays late by** on such an input, and no longer
+  names it under **Waiting for**.
+
 **Delay that an input no longer needs goes in minutes, not a quarter of an hour**
 
 - **A mixer or muxer waits for its latest input.** When that input came back on

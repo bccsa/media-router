@@ -93,8 +93,9 @@ $(TESTVIDEO): tests/mrtestvideosink.c
 # Builds the plugin, so native-test fails on a plugin that does not link. Its contract and
 # dataflow run from packages/engine/src/child-process/gst_mrtshouse_element_test.py,
 # gst_mrtsrestamp_element_test.py, gst_ingest_restamp_test.py, gst_mrasrc_element_test.py,
-# gst_mralignwatch_element_test.py, gst_mrtsdemux_element_test.py,
-# gst_mrvideopace_element_test.py and gst_mrtsegress_element_test.py (test:py).
+# gst_mralignwatch_element_test.py, gst_mralignwatch_plays_late_test.py,
+# gst_mrtsdemux_element_test.py, gst_mrvideopace_element_test.py and
+# gst_mrtsegress_element_test.py (test:py).
 test: $(SO) $(STUB) $(REF) $(BENCH) $(TESTPLUGIN) $(TESTVIDEO)
 
 clean:

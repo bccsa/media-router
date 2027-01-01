@@ -26,6 +26,7 @@ enum class TraceKind : uint8_t { pcr = 1, pes = 2, psi = 3, outage = 4, decl = 5
 // What the restamp keys on per PID: video guards on DTS, and the degraded mode's
 // reference PID is the first video, else the first audio PID.
 enum class StreamClass : uint8_t { other = 0, video = 1, audio = 2 };
+const char* class_name(StreamClass c);   // nullptr: none of them
 
 // flags: bit 0 the packet's discontinuity_indicator, bits 1-2 the stream class.
 constexpr uint8_t TRACE_FLAG_DISCONTINUITY = 0x01;

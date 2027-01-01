@@ -28,6 +28,15 @@ uint64_t get_le(const uint8_t* p, int n) {
 
 }  // namespace
 
+const char* class_name(StreamClass c) {
+    switch (c) {
+        case StreamClass::other: return "other";
+        case StreamClass::video: return "video";
+        case StreamClass::audio: return "audio";
+        default: return nullptr;
+    }
+}
+
 void encode_trace_header(uint64_t count, uint8_t out[TRACE_HEADER_BYTES]) {
     std::memcpy(out, kMagic, 4);
     put_le(out + 4, TRACE_VERSION, 4);

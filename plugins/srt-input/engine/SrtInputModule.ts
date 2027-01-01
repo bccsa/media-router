@@ -128,6 +128,11 @@ export class SrtInputModule extends GstPluginBase {
         return this.ingestTiming.drainOriginKey();
     }
 
+    /** #919: what comes late of it plays late, where it is first mixed. */
+    audioOnlyRestamp(): boolean {
+        return this.ingestTiming.audioOnlyRestamp(this.config[TIMING_MODE_KEY]);
+    }
+
     /** The stats poll, then L: libsrt's negotiated latency (max over callers), pushed to the
      *  restamp on a change of 1 ms or more (S16). */
     private async pollStats(): Promise<void> {
@@ -256,6 +261,7 @@ export class SrtInputModule extends GstPluginBase {
                 }
                 this.clockWarning = null;
             },
+            contentChanged: () => this.services?.drainChanged?.(),
             log: (level, obj, msg) => this.log[level](obj, msg),
         };
     }

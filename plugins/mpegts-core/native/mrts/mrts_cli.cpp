@@ -355,15 +355,6 @@ const char* kind_name(TraceKind k) {
     }
 }
 
-const char* class_name(StreamClass c) {
-    switch (c) {
-        case StreamClass::other: return "other";
-        case StreamClass::video: return "video";
-        case StreamClass::audio: return "audio";
-        default: return nullptr;
-    }
-}
-
 constexpr uint64_t PSI_FIELDS = 0xFFFFFFULL | TRACE_PSI_PCR;   // program, stream_type, PCR mark
 
 // Each record field once, the value under its kind's own name; lossless, so a line

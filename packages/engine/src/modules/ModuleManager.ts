@@ -12,6 +12,7 @@ import { ModuleInstance } from './ModuleInstance.js';
 import { checkStartSettings } from './startSettings.js';
 import { DrainGroupLoop, busOrigins, type DrainMember } from '../plugins/drainGroups.js';
 import { senderTimelineId } from '../plugins/timelineId.js';
+import { LatePlayLoop } from '../routing/latePlay.js';
 import { randomBytes } from 'crypto';
 
 const log = createLogger('ModuleManager');
@@ -19,7 +20,8 @@ const log = createLogger('ModuleManager');
 /** The A/V groups' refresh (WI-P4-18): each member's target is taken every 2 s, the timing
  *  summaries' own interval; an element holds a target 10 s. */
 export const DRAIN_GROUP_REFRESH_MS = 2000;
-/** A member's first published target refreshes the groups this soon (fix B). */
+/** A member's first published target refreshes the groups this soon (fix B); what an ingest's feed
+ *  carries, the inputs that play late (#919). */
 export const DRAIN_SOON_MS = 50;
 
 /**
@@ -48,6 +50,9 @@ export class ModuleManager extends EventEmitter {
         },
         log: (msg, obj) => log.info(obj, msg),
     });
+    private readonly latePlay = new LatePlayLoop(
+        (id) => this.mediaRouter?.getModuleBusSources(id) ?? [],
+    );
     /** The engine's timeline salt (p5-20); the Engine sets the one it keeps on disk. */
     private timelineSalt = randomBytes(8).toString('hex');
     private drainTimer: ReturnType<typeof setInterval> | null = null;
@@ -124,7 +129,11 @@ export class ModuleManager extends EventEmitter {
         );
 
         // Forward state changes
+        let ran = false;
         instance.on('stateChange', (id: string, state: ModuleRuntimeState) => {
+            // A mixer started: which of its inputs play late, before its first sound (#919).
+            if (state.running && !ran && plugin.latePlayWatch) this.drainSoon();
+            ran = state.running;
             this.emit('stateChange', id, state);
         });
 
@@ -200,10 +209,12 @@ export class ModuleManager extends EventEmitter {
         this.drainSoonTimer.unref?.();
     }
 
-    /** One refresh of the A/V groups and the egress timeline ids now (the timer's; tests). */
+    /** One refresh of the A/V groups, the egress timeline ids and the inputs that play late now
+     *  (the timer's; tests). */
     refreshDrainGroups(): void {
         this.drainGroups.tick();
         this.pushTimelineIds();
+        this.latePlay.tick(this.modules);
     }
 
     /** The salt the senders' timeline ids hash under (p5-20): the Engine's, read from disk. */

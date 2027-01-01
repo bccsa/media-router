@@ -52,6 +52,8 @@ export interface ModuleTimingInput {
     absences?: number;
     /** Content discarded as stale when the input rejoined, in total (ms). */
     staleMs?: number;
+    /** A feed that plays late (#919): this far past its stamps now (ms). */
+    lateByMs?: number;
     /** Its demux's counters (house-clock Phase 3). */
     demux?: DemuxCounters;
     /** Its decode ASRC, where each input has its own (the 302M fan-ins). */

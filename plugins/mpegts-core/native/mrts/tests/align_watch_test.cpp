@@ -1716,6 +1716,47 @@ void test_level_gone() {
     CHECK("gone: a 60 s freeze of the process gives nothing back", z.pace_at(65 * S) == 500 * MS);
 }
 
+// One that plays late from now on (#919): what it needed until now goes at once, and it stays.
+void test_level_forget() {
+    for (const bool other : {true, false}) {
+        PaceGroup g;
+        g.join(1, -1);
+        g.join(2, other ? -1 : 300 * MS);
+        g.start();
+        int64_t t = 0;
+        auto run = [&](int64_t to, int64_t one) {
+            for (; t < to; t += 20 * MS) {
+                g.observe(1, t, one);
+                if (other) g.observe(2, t, 20 * MS);
+            }
+        };
+        run(10 * S, 600 * MS);
+        const bool waits = g.pace_at(t) == 600 * MS;
+        g.forget(1, t);
+        const int64_t left = other ? 20 * MS : 300 * MS;
+        CHECK(other ? "forget: the pace is the other's need at once" : "forget: ... or the other's seed",
+              waits && g.pace_at(t) == left);
+        run(70 * S, 0);
+        const bool stays = g.pace_at(t) == left;
+        run(80 * S, 600 * MS);
+        CHECK("forget: on time it asks nothing more, late it is waited for again: it is still a member",
+              stays && g.pace_at(t) == 600 * MS);
+    }
+    // Its anchor stays: the sender's clock is as far off as it was.
+    PaceGroup a;
+    a.join(1, -1);
+    a.join(2, -1);
+    a.start();
+    for (int64_t t = 0; t < 30 * S; t += 20 * MS) {
+        a.observe(1, t, 9 * S - a.anchor(1));
+        a.observe(2, t, 10 * MS);
+    }
+    const int64_t anchor = a.anchor(1);
+    a.forget(1, 30 * S);
+    a.forget(3, 30 * S);   // no such member
+    CHECK("forget: a re-anchored member keeps its anchor", anchor != 0 && a.anchor(1) == anchor);
+}
+
 // A member that keeps leaving, or stepping down, and coming back: the pace comes back up once,
 // then the group waits for it longer than it stays away.
 void test_level_patience() {
@@ -2414,6 +2455,7 @@ int main() {
     test_level_step();
     test_level_spikes();
     test_level_gone();
+    test_level_forget();
     test_level_patience();
     test_level_chain();
     test_level_bounds();

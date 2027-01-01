@@ -3052,6 +3052,59 @@ void test_duplicates() {
           aa.cc_lost == 0 && (int)aa.cc_dup == kept && aa.dup_differ == 0);
 }
 
+// What the stream carries, by its tables (#919): known once every program listed has its PMT.
+void test_content() {
+    RestampCore core(RestampConfig{});
+    int64_t at = S;
+    const auto feed = [&](const std::function<void(uint8_t*)>& build) {
+        std::vector<uint8_t> p(PKT);
+        build(p.data());
+        core.process(p.data(), p.size(), at += MS);
+        return core.content();
+    };
+    const auto pmt = [&](int pid, int program, std::vector<PmtStream> es, int version) {
+        return feed([&](uint8_t* p) { build_pmt(pid, program, es[0].pid, es, version, version, p); });
+    };
+    const PmtStream video{PID_V, 0x1B, {}}, aac{PID_A1, 0x0F, {}}, klv{PID_T, 0x15, {}};
+    CHECK("content: none before the PAT", !core.content());
+    const auto pat = feed([](uint8_t* p) { build_pat(1, {{PROGRAM, PID_PMT}, {PROGRAM2, PID_PMT2}}, 0, 0, p); });
+    const auto one = pmt(PID_PMT, PROGRAM, {aac, klv}, 0);
+    CHECK("content: none until every program has its PMT", !pat && !one);
+    const auto both = pmt(PID_PMT2, PROGRAM2, {{PID_B1, 0x06, {}}}, 0);
+    CHECK("content: audio, with data beside it", both == StreamClass::audio);
+    CHECK("content: video once a new PMT lists it, wherever it stands",
+          pmt(PID_PMT, PROGRAM, {video, aac}, 1) == StreamClass::video &&
+              pmt(PID_PMT, PROGRAM, {aac, video}, 2) == StreamClass::video);
+    CHECK("content: audio again without it, other for data alone",
+          pmt(PID_PMT, PROGRAM, {aac}, 3) == StreamClass::audio &&
+              pmt(PID_PMT, PROGRAM, {klv}, 4) == StreamClass::other);
+
+    // Audio, then a PAT with a second program: a picture in the first counts at once, no PMT of
+    // the second needed, or its sound would go on as a voice alone.
+    RestampCore grows(RestampConfig{});
+    const auto said = [&](const std::function<void(uint8_t*)>& build) {
+        std::vector<uint8_t> p(PKT);
+        build(p.data());
+        grows.process(p.data(), p.size(), at += MS);
+        std::string s;
+        for (const Ev& e : grows.take_events())
+            if (e.kind == Ev::Kind::psi_change) s += std::string(e.content ? e.content : "-") + " ";
+        return s;
+    };
+    const auto pat_of = [](std::vector<std::pair<int, int>> progs, int v) {
+        return [progs, v](uint8_t* p) { build_pat(1, progs, v, v, p); };
+    };
+    const auto pmt_of = [](std::vector<PmtStream> es, int v) {
+        return [es, v](uint8_t* p) { build_pmt(PID_PMT, PROGRAM, es[0].pid, es, v, v, p); };
+    };
+    std::string all = said(pat_of({{PROGRAM, PID_PMT}}, 0));
+    all += said(pmt_of({aac}, 0));
+    all += said(pat_of({{PROGRAM, PID_PMT}, {PROGRAM2, PID_PMT2}}, 1));
+    all += said(pmt_of({aac, video}, 1));
+    CHECK("content: each psi_change says it, video before the other program's PMT",
+          all == "- audio - video ");
+}
+
 void test_two_programs() {
     // An MPTS: program 2 on a source clock of its own (+5 h and +200 ppm against program
     // 1's): one discovery and one clock per PAT program, no PES on the other's mapping.
@@ -4544,6 +4597,7 @@ int main() {
     test_no_pts_edit();
     test_gap_position();
     test_fixed_jump_reference();
+    test_content();
     test_dup_split_cont();
     test_dup_split_held();
     test_first_overlap();

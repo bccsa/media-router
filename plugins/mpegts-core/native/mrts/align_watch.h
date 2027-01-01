@@ -187,6 +187,8 @@ class PaceGroup {
     // The member no longer counts (absent, ended) until it is heard again; no need of it counting
     // for GONE_NS, its peaks go (B-272).
     void mute(Member m, int64_t now_ns = -1);
+    // What the member needed until now counts no more, as if it left; it stays, its anchor too (#919).
+    void forget(Member m, int64_t now_ns = -1);
     // The member silent since `last_ns` against its W `limit_ns`; one not heard since it joined or
     // was muted is absent at W.
     Quiet quiet(Member m, int64_t last_ns, int64_t limit_ns, int64_t now_ns) const;
@@ -326,10 +328,11 @@ class PaceRegistry {
     void raise(const Membership& m, int64_t pace_ns, int64_t now_ns = -1,
                PaceGroup::Event* ev = nullptr);
     void tick(const Membership& m, int64_t now_ns, PaceGroup::Event* ev = nullptr);
-    // PaceGroup's hear, thaw, mute and quiet; a member not joined is absent at W.
+    // PaceGroup's hear, thaw, mute, forget and quiet; a member not joined is absent at W.
     bool hear(const Membership& m, int64_t now_ns, int64_t limit_ns);
     void thaw(const Membership& m, int64_t now_ns);
     void mute(const Membership& m, int64_t now_ns = -1);
+    void forget(const Membership& m, int64_t now_ns = -1);
     PaceGroup::Quiet quiet(const Membership& m, int64_t last_ns, int64_t limit_ns,
                            int64_t now_ns) const;
     // The member pushed something timed: whoever joins its group from now on is `late`.

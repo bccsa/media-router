@@ -400,6 +400,50 @@ describe('MediaRouter', () => {
         expect(bySource.quiet).not.toHaveProperty('seedLatenessMs');
     });
 
+    it('getModuleBusSources marks a feed of sound alone into a programme mixer: it plays late, unseeded (#919)', async () => {
+        const port = (id: string, direction: 'input' | 'output') => ({
+            id,
+            direction,
+            streamType: 'audio/302m' as const,
+            label: id,
+            maxConnections: -1,
+        });
+        for (const id of ['voice', 'hall', 'mix', 'speaker'])
+            router.registerPorts(id, [port('out', 'output'), port('in', 'input')]);
+        const plugins: Record<string, object> = {
+            voice: { audioOnlyRestamp: () => true },
+            hall: { audioOnlyRestamp: () => false },
+            mix: { latePlayWatch: () => 'aw' },
+            speaker: {},
+        };
+        router.setDependencies({} as any, (id: string) =>
+            id === 'mix' || id === 'speaker'
+                ? ({ config: {}, running: false, getPlugin: () => plugins[id] } as any)
+                : ({
+                      config: {},
+                      running: true,
+                      getPlugin: () => plugins[id],
+                      getTimingSummary: () => ({ output: { meanMs: 900 } }),
+                  } as any),
+        );
+        for (const id of ['voice', 'hall']) router.assignBusChannel(id);
+        for (const sink of ['mix', 'speaker'])
+            for (const src of ['voice', 'hall'])
+                await router.createConnection(src, 'out', sink, 'in');
+        const of = (sink: string) =>
+            router
+                .getModuleBusSources(sink)
+                .map((s) => [s.sourceModuleId, s.playsLate, s.seedLatenessMs]);
+        expect(of('mix')).toEqual([
+            ['voice', true, undefined],
+            ['hall', undefined, 900],
+        ]);
+        expect(of('speaker')).toEqual([
+            ['voice', undefined, 900],
+            ['hall', undefined, 900],
+        ]);
+    });
+
     it('updateChannelMap accepts audio/302m edges and exposes the map via getModuleBusSources', async () => {
         router.registerPorts('atx', [
             { id: 'out-0', direction: 'output', streamType: 'audio/302m', label: 'PCM 302M' },

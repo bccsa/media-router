@@ -6,8 +6,12 @@ import {
     type PipelineDescription,
     type ThroughputSample,
 } from '@media-router/engine';
-import { probe302mSupport, s302mFormatFor } from '@media-router/plugin-audio-302m-core';
-import { buildMixerPipeline, mixerInputBranch } from './audioMixerPipeline.js';
+import {
+    alignWatchName,
+    probe302mSupport,
+    s302mFormatFor,
+} from '@media-router/plugin-audio-302m-core';
+import { MIXER_NAME, buildMixerPipeline, mixerInputBranch } from './audioMixerPipeline.js';
 
 const INPUT_PORT_ID = 'audio-in';
 const OUTPUT_PORT_ID = 'audio-out';
@@ -42,6 +46,11 @@ export class AudioMixerModule extends GstPluginBase {
                     s.sinkPortId === INPUT_PORT_ID && s.connectionId === connectionId,
             );
         return mixerInputBranch(connectionId, source, (this.config.channels as number) ?? 2);
+    }
+
+    /** #919: Audio In's inputs, by the connection. */
+    latePlayWatch(sinkPortId: string, connectionId: string): string | undefined {
+        return sinkPortId === INPUT_PORT_ID ? alignWatchName(MIXER_NAME, connectionId) : undefined;
     }
 
     private sinkName: string | null = null;

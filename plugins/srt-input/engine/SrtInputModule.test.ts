@@ -757,6 +757,18 @@ describe('SrtInputModule: Timing Mode, Trust Tolerance and L (WI-P5-11)', () => 
         }
     });
 
+    it('asks its card whether it is sound alone, under the Timing Mode as set (#919)', () => {
+        const { module } = makeModule();
+        const ask = vi.spyOn(module.ingestTiming, 'audioOnlyRestamp').mockReturnValue(true);
+        module.config = { timingMode: 'trust' };
+        expect(module.audioOnlyRestamp()).toBe(true);
+        expect(ask).toHaveBeenCalledWith('trust');
+        const drainChanged = vi.fn();
+        module.services = { drainChanged };
+        module.ingestTimingHost().contentChanged(); // a table came: the mixers after it hear now
+        expect(drainChanged).toHaveBeenCalledTimes(1);
+    });
+
     it('a live edit of Timing Mode or τ sets the restamp property, with no restart', async () => {
         const { module } = makeModule();
         const setElementProperty = vi.fn(async () => {});

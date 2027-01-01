@@ -566,6 +566,23 @@ void PaceGroup::mute(Member m, int64_t now_ns) {
     publish();
 }
 
+void PaceGroup::forget(Member m, int64_t now_ns) {
+    auto it = members_.find(m);
+    if (it == members_.end()) return;
+    const int64_t t = advance(now_ns);
+    const int64_t cur = pace_at(t), was = target_;
+    rotate();
+    State& s = it->second;
+    forget_window(s);
+    s.window.clear();
+    s.counted.clear();
+    s.span = s.len = 0;
+    s.has_last = s.has_need = false;
+    s.gone_at = NONE;
+    lower(-1);
+    settle(t, cur, was, nullptr);
+}
+
 // Another member flowed while this one was silent: heard well after its last arrival (half its W:
 // in a common stall they stop together), and for a whole W since its run began, so a group's
 // resume gives the slower member its W (p4-20).
@@ -646,6 +663,11 @@ void PaceRegistry::thaw(const Membership& m, int64_t now_ns) {
 void PaceRegistry::mute(const Membership& m, int64_t now_ns) {
     std::lock_guard<std::mutex> lk(mu_);
     if (m.member && m.group) m.group->mute(m.member, now_ns);
+}
+
+void PaceRegistry::forget(const Membership& m, int64_t now_ns) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (m.member && m.group) m.group->forget(m.member, now_ns);
 }
 
 PaceGroup::Quiet PaceRegistry::quiet(const Membership& m, int64_t last_ns, int64_t limit_ns,

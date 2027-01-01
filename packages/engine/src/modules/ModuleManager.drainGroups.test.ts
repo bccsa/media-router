@@ -179,6 +179,52 @@ describe('ModuleManager: a first published target refreshes the groups at once (
     });
 });
 
+describe('ModuleManager: the inputs that play late (#919)', () => {
+    it('a mixer that starts has its answer within DRAIN_SOON_MS, and another when a feed shows what it carries', async () => {
+        vi.useFakeTimers();
+        let late = false;
+        const source = () => ({
+            connectionId: 'c1',
+            sinkPortId: 'audio-in',
+            ...(late ? { playsLate: true } : {}),
+        });
+        const router = {
+            getConnections: () => [],
+            getModuleBusSources: () => [source()],
+            moduleName: (id: string) => id,
+        } as unknown as MediaRouter;
+        const manager = new ModuleManager(new PluginLoader('/nonexistent'), undefined, router);
+        const { plugin } = output(-100, false);
+        const setProperty = vi.fn(async () => undefined);
+        let graph = 0;
+        let running = false;
+        Object.assign(plugin, {
+            onStart: async () => void ((running = true), graph++),
+            onStop: async () => void (running = false),
+            getState: () => ({ running, ready: true, health: 'ok', pendingRestart: false }),
+            latePlayWatch: (_port: string, conn: string) => `aw_${conn}`,
+            getChildProcess: () => ({ graph, setProperty }),
+        });
+        manager.createModule('mix', 'audio-mixer', {}, plugin);
+        await manager.startModule('mix');
+        expect(setProperty).not.toHaveBeenCalled();
+        vi.advanceTimersByTime(DRAIN_SOON_MS);
+        expect(setProperty).toHaveBeenCalledWith('aw_c1', 'plays-late', false);
+        late = true;
+        (manager as unknown as { drainSoon(): void }).drainSoon();
+        vi.advanceTimersByTime(DRAIN_SOON_MS);
+        expect(setProperty).toHaveBeenLastCalledWith('aw_c1', 'plays-late', true);
+        expect(setProperty).toHaveBeenCalledTimes(2);
+        await manager.stopModule('mix');
+        vi.advanceTimersByTime(DRAIN_SOON_MS);
+        expect(setProperty).toHaveBeenCalledTimes(2);
+        await manager.startModule('mix'); // a new graph: told again
+        vi.advanceTimersByTime(DRAIN_SOON_MS);
+        expect(setProperty).toHaveBeenCalledTimes(3);
+        await manager.destroyAll();
+    });
+});
+
 /** A device output on the real GstPluginBase: its own followsVideo() and live Follow Video. */
 class FollowingOutput extends GstPluginBase {
     protected liveUpdatableParams = ['followVideo'];

@@ -14,6 +14,7 @@ import { StreamTypeExecutorRegistry, makeConnLabel } from './StreamTypeExecutor.
 import { PcmAudioExecutor } from './PcmAudioExecutor.js';
 import { BusChannelPending, MpegTsBusExecutor } from './MpegTsBusExecutor.js';
 import { BusFanoutCoordinator } from './BusFanoutCoordinator.js';
+import { playsLate } from './latePlay.js';
 import { busEdgeSocketPath, busSocketPort } from '../plugins/busHelpers.js';
 
 const log = createLogger('MediaRouter');
@@ -75,6 +76,9 @@ export interface ModuleBusSource {
      *  aligner input starts its pace there (`seed-lateness`, house-clock WI-P2-13).
      *  Undefined while the producer is stopped or has shown none. */
     seedLatenessMs?: number;
+    /** What comes late of it plays late, and the sink's other inputs never wait for it (#919,
+     *  `playsLate`): no seed then. */
+    playsLate?: true;
 }
 
 /** A producer's lateness on bus channel `port`: that output's own when it lists one per
@@ -784,6 +788,8 @@ export class MediaRouter {
      *  feeding a given sink module. */
     getModuleBusSources(moduleId: string): ModuleBusSource[] {
         const out: ModuleBusSource[] = [];
+        const pluginOf = (id: string) => this.moduleGetter?.(id)?.getPlugin?.();
+        const edges = pluginOf(moduleId)?.latePlayWatch ? [...this.connections.values()] : [];
         for (const [connId, conn] of this.connections) {
             if (conn.sinkModuleId !== moduleId || !BUS_STREAM_TYPES.has(conn.streamType)) continue;
             const port =
@@ -792,9 +798,11 @@ export class MediaRouter {
             if (port !== undefined) {
                 const producer = this.moduleGetter?.(conn.sourceModuleId);
                 const sourceChannels = producer?.getBusStreamChannels?.(conn.sourcePortId);
-                const seedLatenessMs = producer?.running
-                    ? outputLatenessMs(producer.getTimingSummary?.(), port)
-                    : undefined;
+                const late = edges.length > 0 && playsLate(conn, edges, pluginOf);
+                const seedLatenessMs =
+                    producer?.running && !late
+                        ? outputLatenessMs(producer.getTimingSummary?.(), port)
+                        : undefined;
                 out.push({
                     port,
                     connectionId: connId,
@@ -806,6 +814,7 @@ export class MediaRouter {
                     channelMap: conn.channelMap,
                     ...(sourceChannels !== undefined ? { sourceChannels } : {}),
                     ...(seedLatenessMs !== undefined ? { seedLatenessMs } : {}),
+                    ...(late ? { playsLate: true as const } : {}),
                 });
             }
         }

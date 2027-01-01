@@ -411,6 +411,7 @@ static void restamp_post_events(GstMrtsRestamp* self) {
             G_TYPE_INT64, (gint64)e.dropped_ns, "house-ns", G_TYPE_INT64, (gint64)e.house_ns,
             "epoch", G_TYPE_UINT, (guint)e.epoch, "value-ns", G_TYPE_INT64, (gint64)e.value_ns,
             NULL);
+        if (e.content) gst_structure_set(st, "content", G_TYPE_STRING, e.content, NULL);
         if (e.kind >= RestampCore::Event::Kind::trust_switch &&
             e.kind != RestampCore::Event::Kind::sender_reepoch) {
             gst_structure_set(st, "state", G_TYPE_STRING, e.state, "from", G_TYPE_STRING, e.from,

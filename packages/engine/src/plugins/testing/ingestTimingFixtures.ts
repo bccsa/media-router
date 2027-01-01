@@ -157,5 +157,5 @@ export function fakeHost(): { host: IngestTimingHost; card: Card } {
 
 export function setup(mode: RestampMode = 'stc') {
     const { host, card } = fakeHost();
-    return { rep: new IngestTimingReporter(host, { mode }), card };
+    return { rep: new IngestTimingReporter(host, { mode }), card, host };
 }

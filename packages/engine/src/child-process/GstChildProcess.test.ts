@@ -261,6 +261,29 @@ describe('start payload (the wire to the runner)', () => {
         expect(child.pipelineLaunchedAt).toBeUndefined();
     });
 
+    it('`graph` is another after every PLAYING and every live input added, in every child (#919)', async () => {
+        const child = new GstChildProcess('/nonexistent/gst-runner.js') as any;
+        const handlers = new Map<string, (d: unknown) => void>();
+        child.wireRunnerEvents({ on: (n: string, h: (d: unknown) => void) => handlers.set(n, h) });
+        const seen = [child.graph, new GstChildProcess('/nonexistent/gst-runner.js').graph];
+        handlers.get('stateChange')!({ state: 'playing' });
+        seen.push(child.graph);
+        handlers.get('stateChange')!({ state: 'stopped' });
+        expect(child.graph).toBe(seen.at(-1));
+        handlers.get('stateChange')!({ state: 'playing' });
+        seen.push(child.graph);
+        const sendRequest = vi.fn(async (): Promise<object> => ({}));
+        child.ipc = { sendRequest, destroy: vi.fn() };
+        await child.busInputAdd({ element: 'mixin', name: 'b', description: 'x' });
+        seen.push(child.graph);
+        expect(new Set(seen).size).toBe(5);
+        sendRequest.mockResolvedValue({ error: 'no such element' });
+        await expect(
+            child.busInputAdd({ element: 'm', name: 'b', description: 'x' }),
+        ).rejects.toThrow();
+        expect(child.graph).toBe(seen.at(-1));
+    });
+
     it('passes the timing plugin outcome through to the module (plan ch. 3 WI-S0-8)', () => {
         const child = new GstChildProcess('/nonexistent/gst-runner.js') as any;
         const handlers = new Map<string, (d: unknown) => void>();

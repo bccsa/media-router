@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import {
     DECODE_BYPASS_PPM,
     INGEST_OFFSET_KEY,
@@ -460,5 +460,58 @@ describe('IngestTimingReporter: a recorded deciding → trust → fallback → r
             ['info', 'trust-switch'],
             ['info', 'trust-return'],
         ]);
+    });
+});
+
+describe('IngestTimingReporter: a Restamp feed of sound alone (#919)', () => {
+    const rig = () => {
+        const contentChanged = vi.fn();
+        const { rep, host } = setup();
+        host.contentChanged = contentChanged;
+        /** What the restamp posts when it parsed a table. */
+        const table = (content?: string): void => {
+            const p = { kind: 'psi-change', program: content ? 1 : -1, pid: -1, reason: 'pmt' };
+            rep.onEvent(CH.event, content ? { ...p, content } : p, 1000);
+        };
+        return { rep, table, contentChanged };
+    };
+
+    it('is told by the stream tables, at once and before any report', () => {
+        const { rep, table, contentChanged } = rig();
+        expect(rep.audioOnlyRestamp(undefined)).toBe(false);
+        table(); // the PAT: its programs have no PMT yet
+        expect(rep.audioOnlyRestamp(undefined)).toBe(false);
+        expect(contentChanged).not.toHaveBeenCalled();
+        table('audio');
+        expect(contentChanged).toHaveBeenCalledTimes(1);
+        expect(rep.audioOnlyRestamp(undefined)).toBe(true);
+        expect(rep.audioOnlyRestamp('restamp')).toBe(true);
+        expect(rep.audioOnlyRestamp('trust')).toBe(false);
+        table('audio');
+        expect(contentChanged).toHaveBeenCalledTimes(1);
+    });
+
+    it('ends with a video stream in the tables and returns without it; data alone is no sound', () => {
+        const { rep, table, contentChanged } = rig();
+        table('audio');
+        table('video');
+        expect(rep.audioOnlyRestamp('restamp')).toBe(false);
+        table('audio');
+        expect(rep.audioOnlyRestamp('restamp')).toBe(true);
+        table('other');
+        expect(rep.audioOnlyRestamp('restamp')).toBe(false);
+        expect(contentChanged).toHaveBeenCalledTimes(4);
+    });
+
+    it("keeps its answer over a restart until the new run's tables came", () => {
+        const { rep, table } = rig();
+        table('audio');
+        rep.stop();
+        expect(rep.audioOnlyRestamp('restamp')).toBe(true);
+        table();
+        expect(rep.audioOnlyRestamp('restamp')).toBe(true);
+        table('video');
+        rep.stop();
+        expect(rep.audioOnlyRestamp('restamp')).toBe(false);
     });
 });

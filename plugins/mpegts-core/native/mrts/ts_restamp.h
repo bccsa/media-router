@@ -106,6 +106,8 @@ class RestampCore {
         const char* state = "";
         const char* from = "";
         const char* failed = "";
+        // psi_change: what the stream carries now, `content()`'s class by name; nullptr while unknown.
+        const char* content = nullptr;
     };
     struct ProgramStats {
         int program = 0;
@@ -139,6 +141,9 @@ class RestampCore {
     };
 
     explicit RestampCore(const RestampConfig& cfg = RestampConfig());
+    // What the stream carries, by its tables: video once one of its streams is, else audio if one
+    // is; without video, none until every program the PAT lists has its PMT (#919).
+    std::optional<StreamClass> content() const;
     // Rewrites `data` in place (whole packets, any chunking) at arrival `arrival_ns`:
     // house time for stc and base-0 pipelines, running time with add_base_time.
     Result process(uint8_t* data, size_t len, int64_t arrival_ns);
@@ -270,6 +275,7 @@ class RestampCore {
     void on_psi(const PacketView& v);
     void update_programs(const std::vector<std::pair<int, int>>& pat);
     void rebuild(Program& g);
+    void psi_changed(int program, const char* reason);
     Pid* pid_entry(int pid, Program& g);
     void on_pcr(Pid& p, PacketView& v);
     int64_t degraded_pcr(const Program& g) const;

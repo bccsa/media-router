@@ -4286,7 +4286,9 @@ which WI-P1-4 posts: `state` is `acquiring`, `locked`, `degraded` or `lost`
 `leap`, `envelope-step`, `external` or `ref-change`; `kind` is `relock`,
 `degraded`, `recovered`, `envelope-step`, `gap`, `overlap`, `psi-change` or
 `lead-clamp`; a gap's `reason` is `epoch`, `edit`, `outage`, `jump` or
-`backlog`, an overlap's empty or `backlog` (chapter 15.4 B-45). `cc-lost`,
+`backlog`, an overlap's empty or `backlog` (chapter 15.4 B-45); a
+`psi-change` carries `content` (`video`, `audio`, `other`) once every program
+has its PMT, `video` once one lists it (#919). `cc-lost`,
 `desync-bytes` and `dropped-pes` are running totals since the element started.
 
 ### 11. Verification on the test fleet
@@ -5369,7 +5371,7 @@ ADR-0005 decision 2 (with the 2026-09-05 and 2026-10-08 notes) and decision
 |---|---|---|
 | `ts_house_test.cpp` (extended) | `IdentityStamp` against vectors recorded from today's house-timeline cases | `plugins/mpegts-core/native/mrts/tests/` |
 | `ts_timeline_test.cpp` (cut) | `timing_pes` only, until Phase 3 | same |
-| `align_watch_test.cpp` | W learning, pace group rules, gap planning, stale horizon; the snapshot, the slew, stale arrivals and the fall (B-79 to B-82); a member's level, its step down and its absence, alone and down a chain of five (B-272) | same |
+| `align_watch_test.cpp` | W learning, pace group rules, gap planning, stale horizon; the snapshot, the slew, stale arrivals and the fall (B-79 to B-82); a member's level, its step down and its absence, alone and down a chain of five (B-272); a member that takes back what it asked for (#919) | same |
 | `pcm_fade_test.cpp` | The PCM edge fade: the half-Hann window, the reversed tail, a fade-in carried over short buffers, the four sample formats (B-83) | same |
 | `ducker_envelope_test.cpp` | Envelope port against vectors from `duckerEnvelope.test.ts` | `plugins/audio-processing/native/mrducker/tests/` |
 
@@ -5379,6 +5381,7 @@ ADR-0005 decision 2 (with the 2026-09-05 and 2026-10-08 notes) and decision
 |---|---|
 | `gst_aligner_behaviour_test.py` | WI-P2-1's six aggregator behaviours on 1.28.2 |
 | `gst_mralignwatch_element_test.py` | WI-P2-6 cases 1–7, and the aligner round's: absent at W, one task run a buffer, 10 ms pieces after 1 ms buffers (B-79); the joiners, the catch-up and stale arrivals ((3c), (3d), (11), (11d), (11f)–(11h); B-80, B-81); the fall and a fall that wakes a held input ((17), (17b), (18); B-82); an input's step down and one gone for good ((17c), (17d); B-272); the PCM edges ((F1)–(F11), B-83) |
+| `gst_mralignwatch_plays_late_test.py` | `plays-late` (#919) on a mixer with a second stage behind it: 29 arrival patterns (on time, late, late from its first sound, stuttering, ramps, breaks whole and in parts, stamps that step, about and past 4 s, another input late too), each with the second stage's pace, when the programme left, its sound, what is lost of the voice and that each cut in it is faded; switched on and off while late; no effect without an audio aggregator; a frozen process. Arrival files given as arguments are played instead |
 | `gst_mrtsdemux_element_test.py` | Formula PTS, one buffer per PES, GAP, DISCONT, wrap, no-stream warning |
 | `gst_mrtsstamp_element_test.py` (cut) | Identity stamps, coalescing, counters |
 
@@ -5478,7 +5481,8 @@ helper, mixer, processing, output-302m and muxer builder tests.
 | Signal | Source | Shown as | Level |
 |---|---|---|---|
 | Input absent / present | `mralignwatch` state change | `input-absent` warning naming the input; cleared on return; event with the absence duration | warning; never drops |
-| Stale discard on rejoin | `mralignwatch` `stale-buffers`, `stale-time` (also a late joiner's or a rejoin's catch-up trim, B-80) | Engine event; `timing-in-<n>` "Discarded on rejoin" | info |
+| Plays late by | `mralignwatch` `late-by`, only from an input with `plays-late` (#919) | `timing-in-<n>` | info |
+| Stale discard on rejoin | `mralignwatch` `stale-buffers`, `stale-time` (also a late joiner's or a rejoin's catch-up trim, B-80, and what a break added to an input that plays late, #919) | Engine event; `timing-in-<n>` "Discarded on rejoin" | info |
 | Pace fell | `mralignwatch` `pace-fell` | Event with the ms: "Pace fell by <ms> ms: no input needed it for <time>" (B-82, B-272) | info |
 | FIFO full | `mralignwatch` `full-count` | `aligner-full` warning (resource fault, R9) | warning |
 | Pace, waiting-for | `mralignwatch` group | `timing` section | info |

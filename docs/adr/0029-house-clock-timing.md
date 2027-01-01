@@ -2225,6 +2225,32 @@ work items.
   input that comes back up within its window after a give-back is waited for
   twice as long as it was down, for 30 minutes: one that keeps leaving moves
   the pace once or a few times, then no more.
+- **A late interpretation feed plays late** (`plays-late`, #919, the owner's
+  rule of 2026-12-30). On a feed in Restamp mode late audio is late content:
+  the others do not wait for it. In Trust mode they do, its lip sync being the
+  point. A flagged input (toward an audio aggregator, not sparse) therefore
+  asks nothing of the pace:
+  1. *Placed.* Data whose time is past goes at the end of what is queued or
+     out, moved by `lag`, and plays at once; nothing of it is dropped. `lag`
+     does not come down by itself: a hole in the content takes it down, no
+     further than to what is due now, 5 ms of it kept for the fades (B-83).
+  2. *Filled.* With nothing queued 60 ms past its due time, or with its next
+     data past a hole, it gets its silence when that is due. 60 ms is over the
+     jitter of a feed on time and under every W, so the mixer waits for no
+     flagged input longer than that.
+  3. *A break is given back once.* A silence on the wire of W or 500 ms, the
+     shorter, is a break, and what it held up comes as a backlog. Once the link
+     was calm for 1 s and the queue has stopped filling, whole buffers leave
+     the head of the queue, counted as stale, with a 5 ms hole for the fades.
+     Given back is only what the break added (150 ms or more): lateness the
+     feed had by itself (`lag_own`) stays, until a hole in its content.
+  4. *Past 4 s late*, the pace ceiling, it takes the path of any input: gapped,
+     then re-anchored (B-205).
+  A feed that stutters thus no longer makes the programme late, at the first
+  mixer or after it; before, its lateness, up to 4 s, went into that one's pace,
+  and each stage after it kept that for its own fall-after. Set while the
+  element runs, the flag takes back at once what the input had asked of the
+  pace.
 - **A rejoin.** When data returns after an absence, buffers ending before
   the emitted horizon are discarded and counted (`stale-buffers`,
   `stale-time`): the only discard after ingest (R21).
@@ -2507,15 +2533,33 @@ and no pace rise after a 7 s pause.
   holds the pace for fall-after unless the member shows more, so a
   consumer built during a producer's transient keeps it 180–270 s, not for
   its life (B-71, B-82).
+- **Which inputs play late** (#919). `playsLate()` (`routing/latePlay.ts`)
+  says it per edge: the sink is a programme mixer (it has the hook
+  `latePlayWatch`: n1-mixer-302m and audio-mixer), and the way back is one
+  module after the other, each fed by one module over a bus edge, with no other
+  such mixer between, to a network ingest whose `audioOnlyRestamp()` is true:
+  Restamp mode, and tables that list audio and no stream type the restamp knows
+  as video. The restamp says so the moment it has the PMT of every program, or
+  one that lists video (`content` in its `psi-change` event), before any of the sound goes out, and
+  the mixers are told within 50 ms: a feed late from its first sound would
+  otherwise be waited for first. The last run's answer stands until the new
+  one's tables came; a program listed with no PMT leaves the feed waited for.
+  Everything else is waited for as before: a feed with its picture, a
+  Trust feed, a capture, a mix, and every stage after the first mixer.
+  `getModuleBusSources` gives `playsLate` for the launch text, in place of a
+  seed, and `LatePlayLoop` keeps the running elements to it, every 2 s, when
+  a mixer started and when an ingest's tables changed.
 - **Rows.** The engine consumes `mralignwatch:<element>` before
   `onPluginEvent`, as it does `mrlateness`. Per input (`timing-in-<n>`):
   State (waiting, present or absent), Silence limit (ms), Absences and
   Discarded on rejoin (ms; the watch's `stale-time`, which also counts a late
-  joiner's trim); a dark input keeps its row without a lateness. In
+  joiner's trim and what a break added to an input that plays late), and for
+  an input that plays late Plays late by (ms; `late-by`, #919); a dark input
+  keeps its row without a lateness. In
   `timing`: Pace (ms), the largest added latency of any aligner over its
   fastest present member, and Waiting for, the slowest present member of
   the aligner that adds the most (since B-245 no absent input: it is gapped,
-  not waited for). When Waiting for
+  not waited for; nor one that plays late). When Waiting for
   is shown, Phase 0's Slowest input is not. A watch whose `input` is a bus
   connection id joins that edge's tap row; `GstPluginBase.alignerInputOf()`
   is the hook for any other label.

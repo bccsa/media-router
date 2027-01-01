@@ -200,6 +200,11 @@ export class RistInputModule extends GstPluginBase {
         return this.ingestTiming.drainOriginKey();
     }
 
+    /** #919: what comes late of it plays late, where it is first mixed. */
+    audioOnlyRestamp(): boolean {
+        return this.ingestTiming.audioOnlyRestamp(this.config[TIMING_MODE_KEY]);
+    }
+
     protected onPluginEvent(channel: string, payload: unknown): void {
         if (this.ingestTiming.onEvent(channel, payload)) return;
         if (channel === 'rist:stats') {
@@ -358,6 +363,7 @@ export class RistInputModule extends GstPluginBase {
                 }
                 this.clockWarning = null;
             },
+            contentChanged: () => this.services?.drainChanged?.(),
             log: (level, obj, msg) => this.log[level](obj, msg),
         };
     }

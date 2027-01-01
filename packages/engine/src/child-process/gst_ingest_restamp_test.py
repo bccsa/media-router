@@ -326,6 +326,9 @@ def ingest_restamp_case(argv, tag, check, srt_queue=False, now=None):
     check(f"{label}: (c) mrtsrestamp-pid:restamp carries the core's per-PID stats "
           f"({len(events['mrtsrestamp-pid'])} events)",
           events["mrtsrestamp-pid"] == [q for _, qs in fx.ref_stats(ref) for q in qs])
+    content = [e.get("content") for e in events["mrtsrestamp-event"] if e["kind"] == "psi-change"]
+    check(f"{label}: (c) a psi-change says what the stream carries once every program has its PMT, "
+          f"and not before (#919: {content})", content[0] is None and content[-1] == "video")
     kinds_seen = sorted({e["kind"] for e in events["mrtsrestamp-event"]})
     check(f"{label}: (c) mrtsrestamp-event:restamp carries the core's events ({kinds_seen})",
           events["mrtsrestamp-event"] == fx.ref_events(ref)

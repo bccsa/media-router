@@ -48,7 +48,13 @@ export interface AlignerReport {
     anchorWasMs?: number;
     /** The most a pace can be (B-204). */
     paceCeilingMs?: number;
+    /** It plays late (#919): this far past its stamps now, which no other input waits for. */
+    lateByMs?: number;
 }
+
+/** What the mixer waits for it: nothing beyond its stamps' own time if it plays late (#919). */
+export const waitedMs = (r: AlignerReport): number =>
+    r.lateByMs === undefined ? r.latenessMs : Math.min(r.latenessMs, 0);
 
 /** What goes in the module's log (chapter 6 part 10's events). */
 export type AlignerEvent =
@@ -135,6 +141,7 @@ export function parseAlignerPayload(payload: unknown): AlignerReport | null {
     if ('anchor' in p) report.anchorMs = num('anchor') / NS_PER_MS;
     if ('anchor-was' in p) report.anchorWasMs = num('anchor-was') / NS_PER_MS;
     if ('pace-ceiling' in p) report.paceCeilingMs = num('pace-ceiling') / NS_PER_MS;
+    if ('late-by' in p) report.lateByMs = num('late-by') / NS_PER_MS;
     if (report.reason === 'late-cue') report.cueLatenessMs = num('cue-lateness') / NS_PER_MS;
     if (report.reason === 'pace-fell') {
         report.fellMs = num('fell') / NS_PER_MS;

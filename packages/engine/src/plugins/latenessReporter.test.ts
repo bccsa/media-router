@@ -493,6 +493,23 @@ describe('LatenessReporter: aligner inputs (WI-P2-13)', () => {
         expect(one.summary().waitingFor).toBeUndefined();
     });
 
+    it('an input that plays late (#919): by how much, its own lateness kept, and nobody waits for it', () => {
+        const r = fanIn();
+        const late = (ms: number, by: number) => ({
+            ...aw('c2', 'present', { latenessMs: ms, paceMs: 21 }),
+            'late-by': by * MS,
+        });
+        r.onEvent('mralignwatch:mixin_aw_1', aw('c1', 'present', { latenessMs: 20, paceMs: 21 }));
+        r.onEvent('mralignwatch:mixin_aw_2', late(610, 320));
+        const s = r.summary();
+        expect(s.waitingFor).toBe('enc-a (audio-in)');
+        expect(s.paceMs).toBe(21); // what it adds to a feed on time, not to the late one
+        expect(s.inputs.map((i) => i.lateByMs)).toEqual([undefined, 320]);
+        expect(r.alignerWarnings()).toEqual({ absent: null, full: null, reanchored: null });
+        r.onEvent('mralignwatch:mixin_aw_2', late(-5, 0));
+        expect(r.summary().inputs[1].lateByMs).toBe(0);
+    });
+
     it('pace: what the aligner adds to its fastest present input; the most of several', () => {
         const r = fanIn();
         r.onEvent('mralignwatch:mixin_aw_1', aw('c1', 'present', { latenessMs: 100, paceMs: 300 }));

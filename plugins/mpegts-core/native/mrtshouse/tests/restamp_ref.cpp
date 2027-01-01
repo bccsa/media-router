@@ -83,6 +83,7 @@ void print_events(Obj& line, RestampCore& rc) {
         o.i("house-ns", e.house_ns);
         o.u("epoch", e.epoch);
         o.i("value-ns", e.value_ns);
+        if (e.content) o.s("content", e.content);
         if (e.kind >= RestampCore::Event::Kind::trust_switch && e.kind != RestampCore::Event::Kind::sender_reepoch) {
             o.s("state", e.state);
             o.s("from", e.from);
