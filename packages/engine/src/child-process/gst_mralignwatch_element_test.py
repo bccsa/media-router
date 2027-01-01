@@ -37,8 +37,8 @@ the pace as of the arrival); (19) its own process frozen 2 s or 5 s (a test cloc
 the task first after it: no absence, nothing stale, the pace unchanged; 800 ms under a long W; a
 300 ms stop a freeze, 200 ms not; (19b) a 500 ms common stall that holds an input of W 100 ms
 while one of W 800 ms is still under its W: the held input's backlog moves no pace (B-243);
-(19e) every input of a mixer silent: gapped on time from W; (19i) one that reported a hole from
-40 ms before; (19f) their backlog moves no pace; (19g) the holes an input reports lengthen no W;
+(19e) every input of a mixer silent: gapped on time from W; (19i) not before, after a hole it
+reported too; (19f) their backlog moves no pace; (19g) the holes an input reports lengthen no W;
 (19h) nor do an outage's end its absence; (19c) a backlog long due queued while the task posts:
 no freeze, its own or another member's (B-243); (19d) a real 800 ms stop while the task posts: a
 freeze, the pace unchanged; a gap push held downstream 400 ms, the input absent: none. And the
@@ -2954,15 +2954,15 @@ for late, n in ((750, 1), (20, 1), (20, 2)):
           and eos and not r.errors)
     r.stop()
 
-# (19i) The edge, to the millisecond. A mixer waits for a silent input to its W, 100 ms, and for one
-# that has reported a hole 40 ms less: that wait is a pause in every stage after the mixer, which
-# must not come near the W of an input there (back 1 ms after it, the pause's content is stale).
+# (19i) The edge, to the millisecond. A mixer waits for a silent input to its W, 100 ms: what comes
+# before that is only late and is kept whole, also when the input reported a hole before (#920).
 if GstCheck is not None:
     print("\n--- audiomixer: (19i) a pause just under and just over what is waited for ---")
     for n, holed, back, want in ((1, False, 99, [None]), (1, False, 101, [100]),
-                                 (1, True, 59, [None]), (1, True, 61, [60]),
+                                 (1, True, 70, [None]), (1, True, 99, [None]), (1, True, 101, [100]),
                                  (2, False, 99, [None, None]), (2, False, 101, [100, 100]),
-                                 (2, True, 61, [60, None]), (2, True, 101, [60, 100])):
+                                 (2, True, 70, [None, None]), (2, True, 99, [None, None]),
+                                 (2, True, 101, [100, 100])):
         got = _pause(back, n, holed)
         check(f"{n} input(s){', the first with a hole before' if holed else ''}, back {back} ms after "
               f"the last arrival: absent after {want} ms, nothing stale but there (got {got})",
