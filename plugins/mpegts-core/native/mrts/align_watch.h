@@ -27,7 +27,9 @@ class ArrivalRhythm {
     static constexpr int MIN_ARRIVALS = 10;
     static constexpr int64_t TOGETHER_NS = 5000000;   // 5 ms: under any rhythm carried (10 ms)
 
-    void arrive(int64_t now_ns);
+    // `hole_ns`: content the input reported lost before it (a GAP), no rhythm of its own: lost
+    // content must not lengthen W.
+    void arrive(int64_t now_ns, int64_t hole_ns = 0);
     // An arrival after its aligner held upstream: the wait was ours, not the input's rhythm, so
     // no gap is taken (B-204); within TOGETHER_NS of its delivery's first it joins it (B-244).
     void resume(int64_t now_ns);
@@ -47,15 +49,24 @@ class ArrivalRhythm {
 };
 
 // The pace of one aggregator's inputs (part 4.3 job 3), under PaceRegistry's lock but `snapshot`:
-// its target is the most any member showed over the last `fall_after`, at least 0 and never over
-// PACE_CEILING_NS; the pace steps to it before the group runs, then slews to a gapped member's
-// rise (B-80), falls in skips (B-82).
+// its target is the most any member needs, at least 0 and never over PACE_CEILING_NS: the most it
+// showed over the last `fall_after`, but over its level now by its swing only (B-272); the pace
+// steps to it before the group runs, then slews to a gapped member's rise (B-80), falls in skips
+// (B-82).
 //
 // A member's lateness: the median over wall time of its last second, each stretch between two
 // arrivals at its midpoint, leaving out those over which it fell (a backlog draining, at any
 // speed). It goes into the pace only while a third of the window counts and it is not falling.
 // Steadily past the ceiling either way, the member is re-anchored (B-205): its `anchor` moves its
 // content to the present, its aligner times what it sends past it, and its peaks leave the window.
+//
+// Its level (B-272): the most its needs stay at or over for LEVEL_NS. A peak held for less, a late
+// cue's too (no need), is a spike over it, which its window holds; what the level itself held goes
+// once it is under it for STEP_NS (its ingest switched or relocked, an aligner upstream fell), the
+// spikes' height over it staying.
+// Absent for GONE_NS, a member needs nothing, back for a gap now and then or not (an ingest's
+// markers over an outage: no need counts). One that comes back up within its window is waited
+// for twice as long as it was down, for PATIENCE_NS, so one that keeps leaving moves no pace.
 class PaceGroup {
   public:
     using Member = uint64_t;
@@ -69,10 +80,11 @@ class PaceGroup {
         bool started = false;
         int64_t pace_at(int64_t now_ns) const;
     };
-    // A skip down that a call applied: its member reports it (B-82). After observe or raise, the
-    // member's anchor; `reanchored`: this call moved it (B-205).
+    // A skip down that a call applied: its member reports it (B-82), with how long no member needed
+    // more. After observe or raise, the member's anchor; `reanchored`: this call moved it (B-205).
     struct Event {
         int64_t fell_ns = 0;
+        int64_t after_ns = 0;
         int64_t anchor_ns = 0;
         bool reanchored = false;
     };
@@ -103,6 +115,16 @@ class PaceGroup {
     static constexpr int64_t FALL_MIN_NS = 10000000;
     static constexpr int64_t FALL_MAX_NS = 1000000000;
     static constexpr int64_t FALL_SPACING_NS = 2000000000;
+    // The level (B-272): a spike's most, over what the longest common stall shows (4 s and the
+    // median's half second) and under an ingest's delay step (10 s until it relocks); the least a
+    // step down gives back early; a step down's and an absence's least; how long a member that
+    // came back up is waited for longer. Its needs are kept by slots of SLOT_NS.
+    static constexpr int64_t SLOT_NS = 2LL * 1000000000LL;
+    static constexpr int64_t LEVEL_NS = 6LL * 1000000000LL;
+    static constexpr int64_t LEVEL_FALL_NS = 25000000;
+    static constexpr int64_t STEP_NS = 60LL * 1000000000LL;
+    static constexpr int64_t GONE_NS = 60LL * 1000000000LL;
+    static constexpr int64_t PATIENCE_NS = 1800LL * 1000000000LL;
     // A member's task waking this late is our own process standing still (a stop, a starved box):
     // what then comes in is a burst, no lateness of the inputs' (p4-20).
     static constexpr int64_t FREEZE_NS = 250000000;
@@ -155,14 +177,18 @@ class PaceGroup {
     enum class Quiet { no, held, absent };
     // An arrival of a member counting toward a common stall, its W as last taken; a silence over
     // half that W starts a new run. True: the process or the group's feed stood still since its
-    // last arrival (an overdue task, all silent past W, a thaw): a burst follows.
+    // last arrival (an overdue task, all silent past W, a thaw): a burst follows. After that, or
+    // its own silence past its W, no stretch reaches back: a hole or a hold is no lateness.
     bool hear(Member m, int64_t now_ns, int64_t limit_ns);
     // A member's task woke overdue past FREEZE_NS at `now_ns`.
     void thaw(int64_t now_ns);
     // Where the member's task publishes the time it sleeps to, NONE awake: lock-free (p4-20).
     std::shared_ptr<std::atomic<int64_t>> sleeper(Member m) const;
-    // The member no longer counts (absent, ended) until it is heard again.
-    void mute(Member m);
+    // The member no longer counts (absent, ended) until it is heard again; no need of it counting
+    // for GONE_NS, its peaks go (B-272).
+    void mute(Member m, int64_t now_ns = -1);
+    // What the member needed until now counts no more, as if it left; it stays, its anchor too (#919).
+    void forget(Member m, int64_t now_ns = -1);
     // The member silent since `last_ns` against its W `limit_ns`; one not heard since it joined or
     // was muted is absent at W.
     Quiet quiet(Member m, int64_t last_ns, int64_t limit_ns, int64_t now_ns) const;
@@ -184,6 +210,10 @@ class PaceGroup {
             return mid != o.mid ? mid < o.mid : len != o.len ? len < o.len : end < o.end;
         }
     };
+    // The least and the most a member needed over SLOT_NS (B-272); slots without a need are none.
+    struct Slot {
+        int64_t at, lo, hi;
+    };
     struct State {
         bool has_last = false;
         int64_t last_at = 0, last_lateness = 0;
@@ -196,6 +226,11 @@ class PaceGroup {
         bool has_need = false;
         int64_t need = 0;    // the last level that counted
         int64_t peaks[BUCKETS] = {NONE, NONE, NONE};   // the window's, oldest first
+        std::deque<Slot> slots;   // ...and what it needed over it, oldest first (B-272)
+        int64_t gone_at = NONE;   // absent since, no need counted after it
+        // Since when it had not needed what its step down or absence last gave back; half of that.
+        int64_t left_at = NONE, left = 0;
+        int64_t patience = 0, patience_at = 0;   // twice the longest it was down and came back
         int64_t anchor = 0;
         // Its arrivals for a common stall (p4-20): the last, its run's first and its W; NONE muted.
         int64_t heard = NONE, flow_from = NONE, limit = 0;
@@ -211,10 +246,26 @@ class PaceGroup {
     static void move_anchor(State& s, int64_t raw, int64_t a);
     // The group's clock moved to `now_ns`; the time a call works at, -1 before any.
     int64_t advance(int64_t now_ns);
+    // The buckets due, and the members absent for GONE_NS.
     void rotate();
     // A value into the member's open bucket; none over the ceiling.
     void enter(State& s, int64_t v);
+    // A need that counted, at `t`: into the bucket and its slot; a new slot may lower the target.
+    void follow(State& s, int64_t v, int64_t t);
+    // A seed or a late cue: as a need, but no level.
+    void spike(State& s, int64_t v, int64_t t);
+    static Slot& slot_at(State& s, int64_t t);
+    // The target lowered by LEVEL_FALL_NS or more for `s`, which had not needed it since `since`.
+    void give_back(State& s, int64_t since, int64_t after);
+    // `least`, or longer for one that came back up.
+    int64_t wait(const State& s, int64_t least) const;
+    // What the member's window holds the pace at: its peak, less what its level fell since.
+    int64_t held(const State& s) const;
+    static void forget_window(State& s);
     int64_t window_target() const;
+    // The target down to the window's, no member having needed more for `after`; < 0: a member
+    // left, which reports nothing. Never up: only a need raises it.
+    void lower(int64_t after);
     // After a call moved the target from `was` while the pace was `cur`: a rise steps to `floor`
     // and slews on from there, a target at or under cur ends the rise and falls by the rule
     // (`skip` false: not now).
@@ -232,6 +283,7 @@ class PaceGroup {
     int64_t clock_ = 0, next_rotation_ = 0;
     int64_t next_skip_ = NONE;
     bool quiet_ = false;   // the fall under way is for a member that left: its skips report nothing
+    int64_t after_ = 0;    // ...else how long no member needed more
     int64_t froze_to_ = NONE;   // when the process was last seen to have stood still (p4-20)
     // The snapshot: odd `seq_` while it is written.
     std::atomic<uint32_t> seq_{0};
@@ -276,10 +328,11 @@ class PaceRegistry {
     void raise(const Membership& m, int64_t pace_ns, int64_t now_ns = -1,
                PaceGroup::Event* ev = nullptr);
     void tick(const Membership& m, int64_t now_ns, PaceGroup::Event* ev = nullptr);
-    // PaceGroup's hear, thaw, mute and quiet; a member not joined is absent at W.
+    // PaceGroup's hear, thaw, mute, forget and quiet; a member not joined is absent at W.
     bool hear(const Membership& m, int64_t now_ns, int64_t limit_ns);
     void thaw(const Membership& m, int64_t now_ns);
-    void mute(const Membership& m);
+    void mute(const Membership& m, int64_t now_ns = -1);
+    void forget(const Membership& m, int64_t now_ns = -1);
     PaceGroup::Quiet quiet(const Membership& m, int64_t last_ns, int64_t limit_ns,
                            int64_t now_ns) const;
     // The member pushed something timed: whoever joins its group from now on is `late`.

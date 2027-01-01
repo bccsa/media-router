@@ -2208,10 +2208,49 @@ work items.
   Once every member has been steady 10 ms or more under the pace for
   fall-after, the pace falls to the target in one skip of at most 1 s, skips
   2 s apart; a leave falls the same way at once. A fall is a burst of
-  continuous content: nothing is lost or repeated. An absent input's last
-  level holds the pace for fall-after, a seeded member that never delivers
-  goes the same way, and a chain of n aligners recovers in about
-  n × fall-after. "Pace" and "Waiting for" show it (below).
+  continuous content: nothing is lost or repeated. A seeded member that never
+  delivers goes the same way, and a spike raised along a chain of n aligners
+  is given back in about n × fall-after. "Pace" and "Waiting for" show it
+  (below).
+- **A level that fell is given back sooner** (B-272). `fall-after` protects
+  against the next spike, and a member that stepped down for good has none
+  coming. A member's level is the most its lateness stays at or over for 6 s
+  (6 to 8 s, by where it falls); a peak held for less, a late cue's too, is a
+  spike over it, and keeps its window. Once the level is 25 ms or more under
+  what it was for 60 s (an ingest switched from trust to restamp or relocked
+  after a delay step, an aligner upstream fell), the pace gives back the
+  difference; an input absent for 60 s, gap markers aside, needs nothing. Each
+  aligner of a chain so follows the one before it by about a minute, not by
+  its own window. A pace that rises again is a pause in the output, so an
+  input that comes back up within its window after a give-back is waited for
+  twice as long as it was down, for 30 minutes: one that keeps leaving moves
+  the pace once or a few times, then no more.
+- **A late interpretation feed plays late** (`plays-late`, #919, the owner's
+  rule of 2026-12-30). On a feed in Restamp mode late audio is late content:
+  the others do not wait for it. In Trust mode they do, its lip sync being the
+  point. A flagged input (toward an audio aggregator, not sparse) therefore
+  asks nothing of the pace:
+  1. *Placed.* Data whose time is past goes at the end of what is queued or
+     out, moved by `lag`, and plays at once; nothing of it is dropped. `lag`
+     does not come down by itself: a hole in the content takes it down, no
+     further than to what is due now, 5 ms of it kept for the fades (B-83).
+  2. *Filled.* With nothing queued 60 ms past its due time, or with its next
+     data past a hole, it gets its silence when that is due. 60 ms is over the
+     jitter of a feed on time and under every W, so the mixer waits for no
+     flagged input longer than that.
+  3. *A break is given back once.* A silence on the wire of W or 500 ms, the
+     shorter, is a break, and what it held up comes as a backlog. Once the link
+     was calm for 1 s and the queue has stopped filling, whole buffers leave
+     the head of the queue, counted as stale, with a 5 ms hole for the fades.
+     Given back is only what the break added (150 ms or more): lateness the
+     feed had by itself (`lag_own`) stays, until a hole in its content.
+  4. *Past 4 s late*, the pace ceiling, it takes the path of any input: gapped,
+     then re-anchored (B-205).
+  A feed that stutters thus no longer makes the programme late, at the first
+  mixer or after it; before, its lateness, up to 4 s, went into that one's pace,
+  and each stage after it kept that for its own fall-after. Set while the
+  element runs, the flag takes back at once what the input had asked of the
+  pace.
 - **A rejoin.** When data returns after an absence, buffers ending before
   the emitted horizon are discarded and counted (`stale-buffers`,
   `stale-time`): the only discard after ingest (R21).
@@ -2494,15 +2533,33 @@ and no pace rise after a 7 s pause.
   holds the pace for fall-after unless the member shows more, so a
   consumer built during a producer's transient keeps it 180–270 s, not for
   its life (B-71, B-82).
+- **Which inputs play late** (#919). `playsLate()` (`routing/latePlay.ts`)
+  says it per edge: the sink is a programme mixer (it has the hook
+  `latePlayWatch`: n1-mixer-302m and audio-mixer), and the way back is one
+  module after the other, each fed by one module over a bus edge, with no other
+  such mixer between, to a network ingest whose `audioOnlyRestamp()` is true:
+  Restamp mode, and tables that list audio and no stream type the restamp knows
+  as video. The restamp says so the moment it has the PMT of every program, or
+  one that lists video (`content` in its `psi-change` event), before any of the sound goes out, and
+  the mixers are told within 50 ms: a feed late from its first sound would
+  otherwise be waited for first. The last run's answer stands until the new
+  one's tables came; a program listed with no PMT leaves the feed waited for.
+  Everything else is waited for as before: a feed with its picture, a
+  Trust feed, a capture, a mix, and every stage after the first mixer.
+  `getModuleBusSources` gives `playsLate` for the launch text, in place of a
+  seed, and `LatePlayLoop` keeps the running elements to it, every 2 s, when
+  a mixer started and when an ingest's tables changed.
 - **Rows.** The engine consumes `mralignwatch:<element>` before
   `onPluginEvent`, as it does `mrlateness`. Per input (`timing-in-<n>`):
   State (waiting, present or absent), Silence limit (ms), Absences and
   Discarded on rejoin (ms; the watch's `stale-time`, which also counts a late
-  joiner's trim); a dark input keeps its row without a lateness. In
+  joiner's trim and what a break added to an input that plays late), and for
+  an input that plays late Plays late by (ms; `late-by`, #919); a dark input
+  keeps its row without a lateness. In
   `timing`: Pace (ms), the largest added latency of any aligner over its
   fastest present member, and Waiting for, the slowest present member of
   the aligner that adds the most (since B-245 no absent input: it is gapped,
-  not waited for). When Waiting for
+  not waited for; nor one that plays late). When Waiting for
   is shown, Phase 0's Slowest input is not. A watch whose `input` is a bus
   connection id joins that edge's tap row; `GstPluginBase.alignerInputOf()`
   is the hook for any other label.
@@ -2516,8 +2573,8 @@ and no pace rise after a 7 s pause.
   queue, never of lateness. Log events: "Input <label> back after <ms> ms
   absent[; <ms> ms discarded as stale]" (only absent → present: a late
   joiner's trim, a flush or a runner respawn is no rejoin), the late cue
-  above, and "Pace fell by <ms> ms: every input steady for <fall-after>"
-  at each `pace-fell` (B-82).
+  above, and "Pace fell by <ms> ms: no input needed it for <time>"
+  at each `pace-fell` (B-82, B-272).
 - **Row rules** (B-93). An input keeps the number it got when first seen
   in a run, and one wired later takes the next, so no other input changes
   number. A watch whose edge left the router's list keeps its row while
@@ -4207,7 +4264,8 @@ stale. The owner answered Q-A on 2026-11-15, "carry it", and as built:
   another member that counts (present, not sparse) arrived more than W/2
   after its last arrival and has flowed for a whole W since its run began
   (`PaceGroup::quiet`); with every member quiet it is held, no absence and no
-  gap, up to `PACE_CEILING_NS` (4 s), then absent and gapped as before. An
+  gap, up to `PACE_CEILING_NS` (4 s), then absent and gapped as before (a
+  muxer only since the amendment of 2026-12-30, at the end). An
   input that has not arrived since it joined or since it was absent stalled
   nothing and is absent at W as before.
 - **The burst moves no pace.** After a freeze or a common stall (every
@@ -4569,3 +4627,80 @@ follow the ramp. Its lock then reads under its 2 ppm release floor, so it
 stays engaged after the ramp, at #876's CPU cost. The receiver must release
 it first. And 60 ppm is twice MPEG's ±30 ppm, which a hardware decoder may
 refuse.
+
+## Amendment (2026-12-30): a mixer gaps a common stall on time; no pace from a hole
+
+Amends "A whole-programme stall is a delay through a muxer" (p4-20, B-243)
+above, for audio aggregators, and B-80's lateness and B-244's W for all.
+
+**What was wrong.** p4-20 held every aggregator whose inputs all went silent,
+a mixer with one flowing input included, for up to 4 s. A muxer sends nothing
+for that time and then what came, at its own time stamps. A mixer cannot: its
+output has no holes, so after the hold it renders the lost time as silence, at
+once and that late. In the field one interpretation feed, 57 s of holes in 5
+minutes, went through a mixer of its own, and every aligner after that mixer
+(five in a row) read the late silence as lateness or as a rejoin's stale
+backlog: the pace rose 1.1 s in a replay (1.3 s in the field) with the feed
+itself never later than before, and the stages discarded programme audio.
+
+**The choice.**
+
+- **A mixer is never held.** Toward an audio aggregator an input silent for W
+  is absent, the others quiet too or not, and is gapped at the pace. A freeze
+  of its own process is held as before. A task that woke over 20 ms late
+  (`WAKE_LATE_NS`), so by a stop too short to count as a freeze, looks again
+  one tick on, since what it missed may be about to come in.
+- **A muxer still holds** (Q-A, "carry it"): it leaves no late silence, and
+  its video and audio stop together.
+- **No stretch reaches back over a stall.** An arrival after a freeze, a
+  common stall or the member's own silence past W starts its lateness afresh
+  (`PaceGroup::hear`). p4-20 kept that stretch out only while the burst was
+  observed held, and a burst up to twice the pace late ended at its first
+  arrival: with a pace of 750 ms every stall up to 750 ms counted, half its
+  length at once. A lateness that lasts still sets the pace, from what follows.
+- **A reported hole is no rhythm.** The length of a GAP comes off the wait
+  before it, so a flaky feed's losses do not raise its W (3 × p95, up to 2 s)
+  and with it each stop of the mixer.
+- **Only data ends an absence.** While its feed is out, an ingest reports the
+  hole every 250 ms (a GAP). Each was a return, absent again W later, which a
+  mixer's only input would now have kept up for as long as its feed is out. The
+  reports move its gaps' horizon as before, so its first data is placed as it was.
+
+**What it costs.** Where a mixer's only flowing input is held up upstream, not
+lost, for longer than W (a stalled module), its backlog is now stale at the
+mixer instead of carried late; so it already was in every mixer with a second
+input flowing. And as that mixer goes on, the stages after it see no common
+stall any more: their other inputs are absent at W and lose what of the stall
+is over the pace. On the drift bench (one feed 750 ms late, the programme on
+time, the group at 780 ms) every input stopped together for 0.5, 1 and 3 s and
+came back whole: 0, 236 and 2236 ms of programme lost and 76 video frames,
+against 0, 0 and 1616 ms and 47 before, there with 0.6 s more delay for good
+(the first two stops had raised the pace). The process itself stopped as long:
+nothing of the programme's sound lost. An input that comes back later for good
+is gapped until the pace reaches it (B-80), where a lone input was waited for.
+
+**Known shortcoming, accepted.** A short stop of everything before a mixer costs
+programme, where p4-20 carried it. On the bench every process before one mixer
+was stopped for 60 to 300 ms, 16 times, with nothing lost by a network. With the
+programme in 10 ms deliveries each stop of 100 ms or more was lost whole,
+2367 ms in all, against 0 before; in 80 ms deliveries one stop of the 16 cost
+316 ms, against 0. Before, 150 ms more delay stayed instead. A stop of one stage
+alone (the N-1 mixer, the ducker, the mixer itself) costs about the same with
+either version. In 6 h of one x86 gateway's log none of its 95 to 99 audio
+inputs was absent; a Pi was not measured. A mixer that still holds while two or
+more flowing inputs stop together would carry such a stop and still not wait
+for a single feed; that is not designed.
+
+**Not done: absent sooner after a hole.** The mixer's wait for a silent input
+is a pause in every stage after it, and with a W of 100 ms at each of them it
+can end a millisecond after the next stage's own W, which then drops up to
+0.1 s of programme: seen once in about 165 holes on the bench, with the
+programme in 10 ms deliveries. An input absent 40 ms sooner for an hour after a
+hole kept a feed in 20 ms packets clear of that from its second hole on, but cut
+every delivery pause of 60 to 100 ms with nothing lost: audio that is only late.
+For an interpretation feed on Restamp without a picture, into an N-1 or an audio
+mixer, the wait is shorter: the mixer fills it 60 ms after its time
+(`plays-late`, #919), a pause of about 80 ms behind that mixer with 20 ms
+buffers and under 70 ms at the stages after it (34 recorded holes). The full
+wait of W is left for every other input: a Trust feed, a feed with a picture, a
+capture, and a Restamp voice wired straight into a ducker or a device output.

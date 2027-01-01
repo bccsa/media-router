@@ -319,6 +319,10 @@ check(f"a buffer leaves as a buffer, or with its markers as one list ({h.lists} 
       h.lists == _with_gaps and all(any(i[3] & int(Gst.BufferFlags.GAP) for i in x)
                                     for k, x in h.out if k == "list"))
 _ev = h.messages("mrtsrestamp-event")
+_content = [(e["kind"], e["reason"], e.get("content")) for e in _ev]
+check(f"a PMT says what the stream carries (`content`), the PAT before it and other events do not ({_content[:3]})",
+      _content[0] == ("psi-change", "pat", None) and ("psi-change", "pmt", "video") in _content
+      and all(c is None for k, _r, c in _content if k != "psi-change"))
 check(f"mrtsrestamp-event: the core's events, every field ({len(_ev)} of {len(ref_events(REF))})",
       _ev == ref_events(REF) and len(_ev) >= 8)
 _kinds = sorted({e["kind"] for e in _ev})

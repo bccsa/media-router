@@ -494,7 +494,7 @@ void RestampCore::update_programs(const std::vector<std::pair<int, int>>& pat) {
     }
     std::fill(pmt_ref_.begin(), pmt_ref_.end(), 0);
     for (auto& g : progs_) pmt_ref_[g->pmt_pid & 0x1FFF]++;
-    events_.push_back(make_event(Event::Kind::psi_change, -1, -1, "pat", arrival_h_, 0));
+    psi_changed(-1, "pat");
 }
 
 RestampCore::Pid* RestampCore::pid_entry(int pid, Program& g) {
@@ -547,8 +547,7 @@ void RestampCore::rebuild(Program& g) {
         pull_events(g);
     }
     update_pcr_shift(g);
-    events_.push_back(make_event(Event::Kind::psi_change, g.number, -1, pcr_moved ? "pcr-pid" : "pmt",
-                                 arrival_h_, 0));
+    psi_changed(g.number, pcr_moved ? "pcr-pid" : "pmt");
     record_psi(g);
 }
 
@@ -1174,6 +1173,27 @@ void RestampCore::flush() {
         g->held.clear();
         if (g->wait == Program::Wait::waiting) g->wait = Program::Wait::armed;
     }
+}
+
+void RestampCore::psi_changed(int program, const char* reason) {
+    events_.push_back(make_event(Event::Kind::psi_change, program, -1, reason, arrival_h_, 0));
+    if (const auto c = content()) events_.back().content = class_name(*c);
+}
+
+std::optional<StreamClass> RestampCore::content() const {
+    if (progs_.empty()) return std::nullopt;
+    StreamClass c = StreamClass::other;
+    bool all = true;
+    for (const auto& g : progs_) {
+        all = all && g->psi.pmt();
+        for (int pid : g->es) {
+            const StreamClass k = pids_[pid] ? pids_[pid]->cls : StreamClass::other;
+            if (k == StreamClass::video) return k;
+            if (c == StreamClass::other) c = k;
+        }
+    }
+    if (!all) return std::nullopt;
+    return c;
 }
 
 RestampCore::Stats RestampCore::stats() {

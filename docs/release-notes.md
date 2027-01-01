@@ -7,6 +7,62 @@ what to expect, what to do. Engineering detail is in `docs/adr/`.
 
 Draft: Phase 5 is being built. Lines are added as its parts land.
 
+**A feed that drops out no longer makes the programme later**
+
+- **An audio mixer whose only live input dropped out** (a mix-minus input with
+  one source, a bad link) stopped its output for the length of the hole, up to
+  4 s, then sent the hole on as late silence. The mixers and muxers after it
+  added delay for it, for minutes, and discarded good audio as stale. The mixer
+  now plays silence on time after a fraction of a second, as it already did
+  while another input was live.
+- **In exchange**, what such an input was only holding up (a stalled module
+  before the mixer, nothing lost) is discarded when it comes, where the mixer
+  used to pass it on late: after 0.1 s or more. A muxer whose every input stops
+  still waits up to 4 s and loses nothing.
+- **Known shortcoming: a short stop of everything before a mixer cuts the
+  programme.** When all modules that feed a mixer stop together for 0.1 s or
+  longer and then deliver everything late (a box too busy for a moment), the
+  programme loses the part of that stop its delay does not cover, once. Before,
+  nothing was lost, but the programme stayed later afterwards. In 6 hours on
+  one gateway it did not happen; it was not measured on a Raspberry Pi. If the
+  programme has short cuts while no link reports a loss, look at the box's CPU
+  load first.
+- **A muxer with a large delay** no longer adds more after a stall that is
+  short against that delay.
+
+**A late interpreter no longer makes the programme late**
+
+- **A feed in Restamp mode that stutters or falls behind plays late**, and the
+  mix goes on without waiting for it. Before, the first mixer waited for it, up
+  to 4 s, and every mixer, muxer and output after it took that delay over and
+  kept it for minutes.
+- **Nothing that is only late is dropped, up to 4 s;** later than that, some of
+  the voice is lost. After a break on the link the voice
+  plays on from where it broke off; about a second after the link is steady
+  again, what the break had held up is discarded, once, and the voice is back
+  where it was. It is counted under **Discarded on rejoin**. A feed that fell
+  behind by itself stays that late, also when it arrives on time again, until
+  its sound has a gap. Restarting its input brings it back at once.
+- **Which feeds**: audio without a picture, in Restamp mode, straight into an
+  N-1 Audio Mixer (302M) or an Audio Mixer, also through a transcoder or Audio
+  Processing. A feed that carries its picture, and a feed in Trust mode, keep
+  their lip sync: there the mix waits, as before. There is no setting for it.
+- **The timing popup** shows **Plays late by** on such an input, and no longer
+  names it under **Waiting for**.
+
+**Delay that an input no longer needs goes in minutes, not a quarter of an hour**
+
+- **A mixer or muxer waits for its latest input.** When that input came back on
+  time (its receiver switched from trust to restamp, a delay step on its link
+  passed) or stopped for good, the wait stayed for 3 to 4.5 minutes, and each
+  mixer after it added its own: a quarter of an hour through five. It now goes
+  about a minute after an input is steady again or stopped, and about a minute
+  later at each stage after that: about five minutes through five. The log
+  says "Pace fell by … ms: no input needed it for 1 min".
+- **Short bursts** (under about 6 seconds) keep their 3 to 4.5 minutes, so an
+  input with regular bursts is not cut short. One that keeps dropping out or
+  stepping for longer lowers the delay once or a few times, then keeps it.
+
 **Mixer inputs behind an Audio Transcoder no longer resample twice**
 
 - **An Audio Mixer input** fed by an Audio Transcoder's PCM (302M) output of a

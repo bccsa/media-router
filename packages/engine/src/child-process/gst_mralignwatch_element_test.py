@@ -29,19 +29,24 @@ pace from what follows it (an upstream aligner's start, WI-P2-8 B2), (14) inputs
 output still report each second; (15) at most one task pass per arrival while data flows,
 whatever the tick, an input held behind the pace too, and (16) an absent input's gap pieces the
 mixer's block at least (B-79); (17) the pace falls by itself once every input is steady under it
-for fall-after, in one skip, content continuous (B-82), (17b) into mpegtsmux; (18) a fall wakes
+for fall-after, in one skip, content continuous (B-82), (17b) into mpegtsmux; (17c) with the
+default fall-after an input on time again after 12 s late is waited for 60 s more, (17d) one gone
+for good 60 s, both content continuous (B-272); (18) a fall wakes
 an input held behind the pace at its next arrival, not at its old release (the armed check reads
 the pace as of the arrival); (19) its own process frozen 2 s or 5 s (a test clock jumped), the chain or
 the task first after it: no absence, nothing stale, the pace unchanged; 800 ms under a long W; a
 300 ms stop a freeze, 200 ms not; (19b) a 500 ms common stall that holds an input of W 100 ms
-while one of W 800 ms is still under its W: the held input's backlog moves no pace (B-243); (19c) a backlog
-long due queued while the task posts: no freeze, its own or another member's (B-243); (19d) a
-real 800 ms stop while the task posts: a freeze, the pace unchanged; a gap push held downstream
-400 ms, the input absent: none. And the PCM edges toward audiomixer (B-83), to the
-sample: (F1) an absence fades out, (F2) a rejoin fades in from the horizon, (F3) a forwarded GAP's two edges,
-(F4) a joiner's entry, (F5) the fade before a forwarded EOS, (F7) a hole in the data, (F8) the
-formats and channel counts, (F9) a fade-in over short buffers, (F10) a tail under 1 ms, (F11) no
-fade after a discard with sound before; (F6) nothing fades toward mpegtsmux.
+while one of W 800 ms is still under its W: the held input's backlog moves no pace (B-243);
+(19e) every input of a mixer silent: gapped on time from W; (19i) not before, after a hole it
+reported too; (19f) their backlog moves no pace; (19g) the holes an input reports lengthen no W;
+(19h) nor do an outage's end its absence; (19c) a backlog long due queued while the task posts:
+no freeze, its own or another member's (B-243); (19d) a real 800 ms stop while the task posts: a
+freeze, the pace unchanged; a gap push held downstream 400 ms, the input absent: none. And the
+PCM edges toward audiomixer (B-83), to the sample: (F1) an absence fades out, (F2) a rejoin
+fades in from the horizon, (F3) a forwarded GAP's two edges, (F4) a joiner's entry, (F5) the
+fade before a forwarded EOS, (F7) a hole in the data, (F8) the formats and channel counts, (F9)
+a fade-in over short buffers, (F10) a tail under 1 ms, (F11) no fade after a discard with sound
+before; (F6) nothing fades toward mpegtsmux.
 Skips (exit 0) without GStreamer, the elements or the built plugin.
 
 Known load-sensitive checks (real-time feeds against wall-clock bounds; on the 4-core dev Pi each
@@ -1540,6 +1545,51 @@ for kind in KINDS:
     check(f"{kind}: EOS, no error", eos and not r.errors)
     r.stop()
 
+# B-272: with the default fall-after (180 s). Input 1 300 ms late for 12 s, then on time for good:
+# its level fell, so the pace falls 60 s later (the slot it began in, and half a second to count).
+# Input 1 300 ms late for 5 s, then never again: the pace falls 60 s after its absence.
+print("\n--- (17c) audiomixer: an input's step down, (17d) mpegtsmux: an input gone for good ---")
+N17C, N17D = 7900, 6800
+rc, rd = Rig("audiomixer", [{}, {}]), Rig("mpegtsmux", [{}, {}])
+_runs = [threading.Thread(target=rc.run, args=({
+             0: [("rt", 0, N17C, 0), ("eos",)],
+             1: [("rt", 0, 1200, 300), ("rt", 1200, N17C, 0), ("eos",)]},)),
+         threading.Thread(target=rd.run, args=({
+             0: [("rt", 0, N17D, 0)], 1: [("rt", 0, 500, 300)]},))]
+for _t in _runs:
+    _t.start()
+for _t in _runs:
+    _t.join()
+eos = rc.wait(lambda: rc.eos_at is not None)
+gone = next((t for t, s in rd.states(1) if s == "absent"), None)
+for r, what, since, wait_s, slot_s in ((rc, "step down", rc.at(12290), 60, 4),
+                                       (rd, "gone", gone, 60, 0)):
+    with r.lock:
+        fell = [(t, f) for t, _src, f in r.msgs if f["reason"] == "pace-fell"]
+        before = [f["pace"] for t, src, f in r.msgs if src == "aw0" and f["reason"] == "interval"
+                  and r.at(1600) <= t < (fell[0][0] if fell else r.now()) - 200 * MS]
+    check(f"{what}: the pace holds input 1's 300 ms until it falls ({len(before)} reports, "
+          f"{in_ms(min(before, default=None))} to {in_ms(max(before, default=None))} ms)",
+          len(before) >= 3 and all(abs(p - 300 * MS) <= SLACK for p in before))
+    got = [(in_ms(t - since), in_ms(f["fell"]), f["fall-after"] // S) for t, f in fell]
+    check(f"{what}: one fall, of about 300 ms, {wait_s} to {wait_s + slot_s} s after input 1 "
+          f"needed no more (ms after, ms, its fall-after in s: {got})",
+          len(got) == 1 and 250 <= got[0][1] <= 310 and got[0][2] == wait_s
+          and wait_s * 1000 - 100 <= got[0][0] <= (wait_s + slot_s + 1) * 1000)
+    check(f"{what}: the pace after it at most 20 ms (got {in_ms(r.prop(0, 'pace'))} ms)",
+          r.prop(0, "pace") <= 20 * MS)
+    check(f"{what}: nothing stale", [r.prop(i, "stale-buffers") for i in (0, 1)] == [0, 0])
+check(f"step down: the mix continuous, both inputs throughout (got {rc.spans(N17C * 10)[:3]})",
+      rc.spans(N17C * 10) == [(0, N17C * 10, VAL[0] + VAL[1])])
+rd.wait(lambda: (rd.reach() or 0) >= (N17D - 5) * 10)
+_pes = rd.pes().get(PID0, [])
+check(f"gone: input 0's {len(_pes)} PES in order at their PTS, intact, across the fall; input 1's",
+      len(_pes) >= N17D - 5 and rd.pes_ok(1, range(500))
+      and _pes == [(pts90(rd.at(k * 10)), payload(0, k)) for k in range(len(_pes))])
+check("step down, gone: EOS, no error", eos and not rc.errors and not rd.errors)
+rc.stop()
+rd.stop()
+
 print("\n--- audiomixer: (18) a fall wakes an input held behind the pace at its next arrival ---")
 # 400 ms buffers: input 0 5 ms late, held 200 ms behind input 1's 205 ms, so its task sleeps to
 # its next buffer's release (B-79). Input 1 leaves while it sleeps: the pace falls to 5 ms at once
@@ -2685,12 +2735,12 @@ r.stop()
 # (19) Our own process standing still (p4-20). The least invasive freeze in one process: the
 # pipeline on a GstTestClock, its time jumped while nothing pushes and no clock wait is released,
 # so neither the src task nor the chain runs over the jump; then one or the other runs first.
-def _freeze(jump_ms, first, floor_ms=100, late_ms=30, before_s=3, after_s=3):
-    """One input 30 ms late every 10 ms into mpegtsmux; the clock jumped `jump_ms` at `before_s`
+def _freeze(jump_ms, first, floor_ms=100, late_ms=30, before_s=3, after_s=3, kind="mpegtsmux"):
+    """One input 30 ms late every 10 ms into `kind`; the clock jumped `jump_ms` at `before_s`
     with the backlog pushed `first` ("chain") or after the task's release ("task"). -> props."""
     clock = GstCheck.TestClock.new_with_start_time(0)
     pipe = Gst.parse_launch(f"mralignwatch name=aw aligner=frz input=in0 silence-floor={floor_ms * MS} "
-                            "! mpegtsmux latency=0 ! fakesink sync=false async=false")
+                            f"! {AGG[kind]} ! fakesink sync=false async=false")
     pipe.use_clock(clock)
     pipe.set_start_time(NONE)
     pipe.set_base_time(0)
@@ -2701,7 +2751,7 @@ def _freeze(jump_ms, first, floor_ms=100, late_ms=30, before_s=3, after_s=3):
     pipe.set_state(Gst.State.PLAYING)
     pipe.get_state(5 * S)
     src.push_event(Gst.Event.new_stream_start("frz"))
-    src.push_event(Gst.Event.new_caps(Gst.Caps.from_string(CAPS["mpegtsmux"])))
+    src.push_event(Gst.Event.new_caps(Gst.Caps.from_string(CAPS[kind])))
     seg = Gst.Segment()
     seg.init(Gst.Format.TIME)
     src.push_event(Gst.Event.new_segment(seg))
@@ -2723,7 +2773,7 @@ def _freeze(jump_ms, first, floor_ms=100, late_ms=30, before_s=3, after_s=3):
     def push_due(now):
         nonlocal k
         while 200 * MS + k * 10 * MS + late_ms * MS <= now:
-            b = Gst.Buffer.new_wrapped(payload(0, k))
+            b = Gst.Buffer.new_wrapped(payload(0, k) if kind == "mpegtsmux" else bytes(4 * BLOCK))
             b.pts = b.dts = 200 * MS + k * 10 * MS
             b.duration = 10 * MS
             src.push(b)
@@ -2755,6 +2805,66 @@ def _freeze(jump_ms, first, floor_ms=100, late_ms=30, before_s=3, after_s=3):
         pipe.set_state(Gst.State.NULL)
 
 
+def _pause(back_ms, n, holed):
+    """`n` inputs of one mixer, 30 ms late every 10 ms, the first with a hole it reports at 0.5 s
+    if `holed`, all quiet from 1 s and back with what they held `back_ms` after their last arrival,
+    on a test clock moved a millisecond at a time. -> [(absent after ms or None, stale buffers)]."""
+    clock = GstCheck.TestClock.new_with_start_time(0)
+    pipe = Gst.parse_launch(f"{AGG['audiomixer']} name=mix ! fakesink sync=false async=false " + " ".join(
+        f"mralignwatch name=aw{i} aligner=pse input=in{i} ! mix." for i in range(n)))
+    pipe.use_clock(clock)
+    pipe.set_start_time(NONE)
+    pipe.set_base_time(0)
+    aws = [pipe.get_by_name(f"aw{i}") for i in range(n)]
+    srcs = [Gst.Pad.new(f"src{i}", Gst.PadDirection.SRC) for i in range(n)]
+    for src, aw in zip(srcs, aws):
+        src.set_active(True)
+        src.link(aw.get_static_pad("sink"))
+    pipe.set_state(Gst.State.PLAYING)
+    pipe.get_state(5 * S)
+    seg = Gst.Segment()
+    seg.init(Gst.Format.TIME)
+    for i, src in enumerate(srcs):
+        for ev in (Gst.Event.new_stream_start(f"pse{i}"),
+                   Gst.Event.new_caps(Gst.Caps.from_string(CAPS["audiomixer"])), Gst.Event.new_segment(seg)):
+            src.push_event(ev)
+
+    def release(now):
+        while True:   # every wait due by `now`, each once all the tasks sleep on the clock again
+            give_up = time.monotonic() + 2
+            while clock.peek_id_count() < n and time.monotonic() < give_up:
+                time.sleep(0.0002)
+            t = clock.get_next_entry_time()
+            if t == NONE or t > now:
+                return
+            clock.crank()
+
+    gone = [None] * n
+    try:
+        k, last, back = 0, 1000, 1000 + back_ms
+        for now in range(30, back + 1000):
+            clock.set_time(now * MS)
+            while k * 10 + 30 <= now and not last < now < back:
+                b = Gst.Buffer.new_wrapped(bytes(4 * BLOCK))
+                b.pts = b.dts = k * 10 * MS
+                b.duration = 10 * MS
+                for i, src in enumerate(srcs):
+                    if holed and i == 0 and k == 50:
+                        src.push_event(Gst.Event.new_gap(b.pts, b.duration))
+                    else:
+                        src.push(b.copy())
+                k += 1
+            release(now * MS)
+            for i, aw in enumerate(aws):
+                if gone[i] is None and last < now and aw.get_property("absences"):
+                    gone[i] = now - last
+        return [(g, aw.get_property("stale-buffers")) for g, aw in zip(gone, aws)]
+    finally:
+        for src in srcs:
+            src.set_active(False)
+        pipe.set_state(Gst.State.NULL)
+
+
 try:
     gi.require_version("GstCheck", "1.0")
     from gi.repository import GstCheck  # noqa: E402
@@ -2775,6 +2885,14 @@ else:
     check(f"freeze 800 ms under a W of 1.5 s: no absence ({short['absences']}), the pace unchanged "
           f"({in_ms(short['pre'])} -> {in_ms(short['post'])} ms)",
           short["absences"] == 0 and short["post"] <= short["pre"] + 2 * MS)
+    # Toward a mixer too, where a common silence is not held; and a stop past W under FREEZE_NS: the
+    # late wake looks again a tick on, so what waited at the door is kept.
+    for jump, first in ((2000, "chain"), (2000, "task"), (150, "chain"), (150, "task")):
+        f = _freeze(jump, first, kind="audiomixer")
+        check(f"freeze {jump} ms into a mixer, the {first} first after it: no absence ({f['absences']}), "
+              f"0 stale ({f['stale']}), no gap ({f['gaps']}), the pace unchanged "
+              f"({in_ms(f['pre'])} -> {in_ms(f['post'])} ms)",
+              f["absences"] == 0 and f["stale"] == 0 and f["gaps"] == 0 and f["post"] <= f["pre"] + 2 * MS)
     # The 250 ms boundary: the element's own word for it (the task's wake against its deadline).
     woke = []
 
@@ -2812,6 +2930,118 @@ check(f"common stall 500 ms, W 100 / 800 ms: no absence ({[r.prop(i, 'absences')
       all(r.prop(i, k) == 0 for i in (0, 1) for k in ("absences", "gaps", "stale-buffers"))
       and post <= pre + 2 * MS and r.pes_ok(0, range(900))
       and r.pes_ok(1, list(range(300)) + list(range(350, 900))) and eos and not r.errors)
+r.stop()
+
+# (19e) A mixer whose every input goes silent goes on by itself: it sends the hole on as silence at
+# its time, W late at its start, never as silence the hole's length late. A feed 750 ms late and
+# one on time, alone; two inputs that lose the same second (one link under both).
+print("\n--- audiomixer: (19e) every input silent: the mix goes on, on time ---")
+for late, n in ((750, 1), (20, 1), (20, 2)):
+    r = Rig("audiomixer", [{} for _ in range(n)])
+    poll = Poller(r, 0)
+    r.run({i: [("rt", 0, 300, late), ("rt", 400, 600, late), ("eos",)] for i in range(n)})
+    eos = r.wait(lambda: r.eos_at is not None)
+    reads = poll.stop()
+    pre = max(p for t, p in reads if r.at(2000) <= t < r.at(3000))
+    post = max(p for t, p in reads if t >= r.at(3000))
+    worst = out_late(r, 3000, 6000)
+    check(f"{n} input(s) {late} ms late, content 3..4 s lost: the mix at most W (100 ms) behind its "
+          f"pace over it (worst {in_ms(worst - pre)} ms), the pace unchanged ({in_ms(pre)} -> "
+          f"{in_ms(post)} ms), absent once each, at most 2 blocks stale at the rejoin "
+          f"({[r.prop(i, 'stale-buffers') for i in range(n)]}); EOS, no error",
+          worst - pre <= 100 * MS + SLACK and post <= pre + 2 * MS
+          and all(r.prop(i, "absences") == 1 and r.prop(i, "stale-buffers") <= 2 for i in range(n))
+          and eos and not r.errors)
+    r.stop()
+
+# (19i) The edge, to the millisecond. A mixer waits for a silent input to its W, 100 ms: what comes
+# before that is only late and is kept whole, also when the input reported a hole before (#920).
+if GstCheck is not None:
+    print("\n--- audiomixer: (19i) a pause just under and just over what is waited for ---")
+    for n, holed, back, want in ((1, False, 99, [None]), (1, False, 101, [100]),
+                                 (1, True, 70, [None]), (1, True, 99, [None]), (1, True, 101, [100]),
+                                 (2, False, 99, [None, None]), (2, False, 101, [100, 100]),
+                                 (2, True, 70, [None, None]), (2, True, 99, [None, None]),
+                                 (2, True, 101, [100, 100])):
+        got = _pause(back, n, holed)
+        check(f"{n} input(s){', the first with a hole before' if holed else ''}, back {back} ms after "
+              f"the last arrival: absent after {want} ms, nothing stale but there (got {got})",
+              [g for g, _ in got] == want and all((g is not None) == (stale > 0) for g, stale in got))
+
+# (19f) A backlog after the hole: toward a mixer stale where it comes in, its time gone out as
+# silence; toward mpegtsmux carried late (Q-A). It moves no pace, also when it is under twice the
+# pace late and its burst so over at its first arrival.
+print("\n--- (19f) every input silent, then its backlog: no pace moves ---")
+for kind in KINDS:
+    r = Rig(kind, [{}])
+    poll = Poller(r, 0)
+    r.run({0: [("rt", 0, 300, 750), ("at", 4350), ("now", 300, 360), ("rt", 360, 700, 750), ("eos",)]})
+    eos = r.wait(lambda: r.eos_at is not None)
+    reads = poll.stop()
+    pre = max(p for t, p in reads if r.at(2500) <= t < r.at(3500))
+    post = max(p for t, p in reads if t >= r.at(3500))
+    stale, gone = r.prop(0, "stale-buffers"), r.prop(0, "absences")
+    if r.mux:
+        ok = gone == 0 and stale == 0 and r.pes_ok(0, range(700))
+        what = f"every PES out, no absence ({gone}), 0 stale ({stale})"
+    else:
+        worst = out_late(r, 3700, 7000)
+        ok = gone == 1 and 40 <= stale <= 62 and worst - pre <= SLACK
+        what = (f"absent at W ({gone}), the backlog stale ({stale} blocks), the mix on time after it "
+                f"(worst {in_ms(worst - pre)} ms behind its pace)")
+    check(f"{kind}: 750 ms late, 600 ms of it held up and sent at once: the pace unchanged "
+          f"({in_ms(pre)} -> {in_ms(post)} ms); {what}; EOS, no error",
+          post <= pre + 2 * MS and ok and eos and not r.errors)
+    r.stop()
+
+# (19g) W is the input's rhythm, not its losses: a hole it reports (a GAP) comes off the wait before
+# it. 12 holes of 60 ms in 164 deliveries, each wait under W.
+print("\n--- audiomixer: (19g) the holes an input reports lengthen no W ---")
+r = Rig("audiomixer", [{}])
+steps, k = [], 0
+for _ in range(12):
+    steps += [("rt", k, k + 12, 20), ("at", (k + 18) * 10 + 20),
+              ("call", lambda a=k + 12: r.srcs[0].send_event(Gst.Event.new_gap(r.at(a * 10), 60 * MS)))]
+    k += 18
+r.run({0: steps + [("rt", k, k + 20, 20)]})
+w = r.prop(0, "silence-limit")
+check(f"12 reported holes of 60 ms: W still its 100 ms floor (got {in_ms(w)} ms)", w == 100 * MS)
+r.stop()
+
+# (19h) An ingest whose feed is out reports the hole so far every 250 ms (a GAP): no return, the
+# input stays absent until data comes, alone in the mixer or beside a flowing one. One that never
+# had data is absent once, W after its tenth report (W is 2 s before), and the mix waits no more.
+print("\n--- audiomixer: (19h) an outage's markers end no absence ---")
+def outage(r, frm_ms, n):
+    """`n` such markers for the content from `frm_ms`, 20 ms after each one's end."""
+    return [s for a in range(frm_ms, frm_ms + n * 250, 250) for s in (
+        ("at", a + 270), ("call", lambda a=a: r.srcs[0].send_event(Gst.Event.new_gap(r.at(a), 250 * MS))))]
+
+
+for n, data in ((1, True), (2, True), (2, False)):
+    r = Rig("audiomixer", [{} for _ in range(n)])
+    feed = [("rt", 0, 100, 20)] + outage(r, 1000, 8) + [("rt", 300, 500, 20)] if data else outage(r, 0, 19)
+    r.run({0: feed + [("eos",)], **{i: [("rt", 0, 500, 20), ("eos",)] for i in range(1, n)}})
+    eos = r.wait(lambda: r.eos_at is not None)
+    seen = [s for t, s in r.states(0) if t >= r.at(1000)] if data else [s for _t, s in r.states(0)][-1:]
+    gone = r.prop(0, "absences")
+    worst = out_late(r, 1000 if data else 2800, 4500)
+    pace = r.prop(0, "pace")
+    stale = r.prop(0, "stale-buffers")
+    check(f"{n} input(s), one {'out for 2 s' if data else 'never with data'}, the hole reported every "
+          f"250 ms: absent once ({gone}), back at its data only (states {seen}), {stale} of it stale; the "
+          f"mix at most W behind its pace (worst {in_ms(worst - pace)} ms, pace {in_ms(pace)} ms), EOS, "
+          "no error", gone == 1 and stale <= 2 and seen == (["absent", "present"] if data else ["absent"])
+          and worst - pace <= 100 * MS + SLACK and eos and not r.errors)
+    r.stop()
+# Nor a stall's end: back 300 ms later than it was, it loses its first 2 x 300 + 500 ms (B-80), no more.
+r = Rig("audiomixer", [{}])
+r.run({0: [("rt", 0, 100, 20)] + outage(r, 1000, 8) + [("rt", 300, 800, 320), ("eos",)]})
+eos = r.wait(lambda: r.eos_at is not None)
+stale = r.prop(0, "stale-time")
+check(f"... and back 300 ms later for good: {in_ms(stale)} ms of it stale (1.1 s and the fade), the pace "
+      f"{in_ms(r.prop(0, 'pace'))} ms, EOS, no error",
+      stale <= 1100 * MS + SLACK and r.prop(0, "pace") >= 310 * MS and eos and not r.errors)
 r.stop()
 
 # (19c) A backlog long due, queued while the task posts its report: the task's next wait is

@@ -23,6 +23,9 @@ const MAX_RESTARTS = 10;
  */
 const GST_RUNNER_KILL_TIMEOUT_MS = 9000;
 
+/** See `GstChildProcess.graph`. */
+let graphs = 0;
+
 /**
  * Rollback switch: `MR_GST_RUNNER_FORK=1` puts every runner back behind a
  * forked `gst-runner.js` shim (one extra node process per module — ~60 MB RSS
@@ -74,6 +77,9 @@ export class GstChildProcess extends EventEmitter {
     private running = false;
     /** When the runner launched the current Python pipeline (see `pipelineLaunchedAt`). */
     private launchedAt: number | undefined;
+    /** Another with every PLAYING and every live input added, and none alike in the process: what
+     *  was set on an element before may be gone from it (#919). */
+    graph = ++graphs;
     /** A relaunch is under way (`pipelineStarting` until its PLAYING): nobody answers asks. */
     private relaunching = false;
     /** The module's last throughput read per element (see `rateSinceLastRead`). */
@@ -177,6 +183,7 @@ export class GstChildProcess extends EventEmitter {
             if (state === 'playing') {
                 this.running = true;
                 this.relaunching = false;
+                this.graph = ++graphs;
                 this.startStabilityTimer();
                 // Replay live property changes BEFORE announcing PLAYING —
                 // Python executes commands in order, so anything a listener
@@ -384,6 +391,7 @@ export class GstChildProcess extends EventEmitter {
             5000,
         );
         throwIfRpcError(result, `busInputAdd(${branch.name})`);
+        this.graph = ++graphs;
     }
 
     /** Remove the input branch bin from the running aggregator

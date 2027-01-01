@@ -11,6 +11,7 @@ import {
     RESTAMP_PID,
     RESTAMP_STATS,
     RESTAMP_TRUST,
+    timingModeValue,
     type RestampMode,
 } from './ingestTiming.js';
 import { IngestClock, str } from './ingestTimingState.js';
@@ -47,6 +48,8 @@ export interface IngestTimingHost {
     warn(text: string): void;
     /** Withdraw it, leaving any other health text alone. */
     clearWarning(): void;
+    /** A network ingest's `audioOnlyRestamp` may have changed (#919). */
+    contentChanged?(): void;
     /** The element events, as JSON lines in the module's log (part 10). */
     log(level: 'info' | 'warn', obj: Record<string, unknown>, msg: string): void;
 }
@@ -76,6 +79,8 @@ export class IngestTimingReporter {
     private lSource = '';
     /** The last MPTS disagreement logged, so each change is logged once. */
     private disagreeLogged = '';
+    /** The stopped runs' last answer (#919). */
+    private wasAudioOnly = false;
 
     constructor(
         private readonly host: IngestTimingHost,
@@ -93,7 +98,9 @@ export class IngestTimingReporter {
                 `${RESTAMP_EVENT}:${restamp}`,
                 (p, now) => {
                     this.logEvent(RESTAMP_EVENT, p);
+                    const was = this.clock.audioOnly;
                     this.clock.event(p, now);
+                    if (this.clock.audioOnly !== was) this.host.contentChanged?.();
                 },
             ],
             [`${ASRC_STATS}:${asrc}`, (p, now) => this.clock.asrcStats(p, now)],
@@ -120,6 +127,12 @@ export class IngestTimingReporter {
         return this.clock.trust.originKey();
     }
 
+    /** #919: a feed of sound alone in Restamp mode as set (not a Trust one that fell back): nothing
+     *  is lip-synced to it. The last run's answer stands until this one's tables came. */
+    audioOnlyRestamp(timingMode: unknown): boolean {
+        return timingModeValue(timingMode) === 0 && (this.clock.audioOnly ?? this.wasAudioOnly);
+    }
+
     /** From the module's start: publish every stats interval. */
     start(): void {
         if (this.timer) clearInterval(this.timer);
@@ -137,6 +150,7 @@ export class IngestTimingReporter {
         if (sections.length || badge || trustBadge || options.length) {
             this.publish({ ...EMPTY_VIEW, warnings: this.shown.warnings });
         }
+        this.wasAudioOnly = this.clock.audioOnly ?? this.wasAudioOnly;
         this.clock = new IngestClock();
         this.shown = EMPTY_VIEW;
         this.disagreeLogged = '';

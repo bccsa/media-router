@@ -74,6 +74,8 @@ export interface AudioMixSource {
     /** The producer's known output lateness at start (ms): its aligner's `seed-lateness`,
      *  a floor of the mixer's pace (house-clock plan WI-P2-13 fills it). */
     seedLatenessMs?: number;
+    /** What comes late of it plays late, the mixer's other inputs never waiting for it (#919). */
+    playsLate?: boolean;
 }
 
 /** The channel counts a SMPTE-302M stream can carry (and `avenc_s302m` accepts). */
@@ -273,13 +275,18 @@ function decode302m(
     return `${demux} ! avdec_s302m${asrc} ! audioconvert${matrix}`;
 }
 
+/** `name=` of the `mralignwatch` of one connection into `mixerName`. */
+export function alignWatchName(mixerName: string, connectionId: string): string {
+    return `${mixerName}_aw_${shortHash(connectionId)}`;
+}
+
 /** The input's watchdog (house-clock WI-P2-6): paced with the mixer's other inputs;
  *  silence past W, and EOS (`hold-on-eos`), make it absent and gapped, never a stall. */
 function alignWatch(mixerName: string, source: AudioMixSource): string {
     return (
-        `mralignwatch name=${mixerName}_aw_${shortHash(source.connectionId)}` +
+        `mralignwatch name=${alignWatchName(mixerName, source.connectionId)}` +
         ` aligner=${mixerName} input=${quoteGstString(source.connectionId)} hold-on-eos=true` +
-        seedClause(source.seedLatenessMs)
+        (source.playsLate ? ' plays-late=true' : seedClause(source.seedLatenessMs))
     );
 }
 

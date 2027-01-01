@@ -86,7 +86,8 @@ export interface ModuleServices extends EngineServices {
      *  writer's `timeline-id` at build. Absent in test harnesses. */
     timelineId?: () => string;
     /** A drain member published its first target (a start, a return): the engine refreshes its A/V
-     *  groups now (fix B). Absent in test harnesses. */
+     *  groups now (fix B). So does a network ingest that learned what its feed carries (#919).
+     *  Absent in test harnesses. */
     drainChanged?: () => void;
 }
 
@@ -197,6 +198,11 @@ export interface PluginModule {
     /** A network ingest's drain key (p5-20): its sender's timeline id while on the Trust timeline;
      *  undefined: the module is its own origin. */
     drainOriginKey?(): string | undefined;
+    /** A network ingest in Restamp mode that carries no video (#919, `playsLate`). */
+    audioOnlyRestamp?(): boolean;
+    /** A programme mixer (#919): the `mralignwatch` of one connected input. Such a module is where
+     *  a late interpretation feed plays late and the others do not wait for it (`playsLate`). */
+    latePlayWatch?(sinkPortId: string, connectionId: string): string | undefined;
     /** An egress writer's sender timeline id (p5-20), pushed every 2 s; a change goes out live. */
     applyTimelineId?(id: string): Promise<void>;
     /**

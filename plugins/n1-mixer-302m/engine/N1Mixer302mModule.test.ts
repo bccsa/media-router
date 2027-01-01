@@ -49,6 +49,24 @@ beforeEach(() => {
     N1Mixer302mModule.setS302mSupported(true);
 });
 
+describe('N1Mixer302mModule.latePlayWatch (#919)', () => {
+    it("names a fan-in's watch, which alone plays late: the matrix behind it gets sound on time", () => {
+        const { module } = makeModule([
+            mkSource('in-0', 0),
+            Object.assign(mkSource('in-1', 1), { playsLate: true }),
+        ]);
+        const desc = module.buildPipeline({ pairCount: 3, channels: 2 })!;
+        const fanIns = desc.liveInputs.map((l: any) => l.description as string);
+        const name = module.latePlayWatch('in-1', 'c-in-1-1');
+        expect(name).toMatch(/^inmix1_aw_[0-9a-f]{6}$/);
+        expect(fanIns.filter((t: string) => t.includes('plays-late'))).toEqual([
+            expect.stringMatching(new RegExp(`name=${name} .* plays-late=true$`)),
+        ]);
+        expect(desc.pipeline).not.toContain('plays-late');
+        expect(module.latePlayWatch('out-1', 'c-in-1-1')).toBeUndefined();
+    });
+});
+
 describe('N1Mixer302mModule.getLiveInputBranch (#787)', () => {
     it('a wired source on in-<i> gets a branch into that input fan-in', () => {
         const { module } = makeModule([mkSource('in-1', 0), mkSource('in-1', 1)]);

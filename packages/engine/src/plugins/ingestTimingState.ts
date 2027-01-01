@@ -128,6 +128,8 @@ const offSince = (v: number | undefined, limit: number, since: number | undefine
 export class IngestClock {
     readonly programs = new Map<number, ProgramClock>();
     readonly pids = new Map<number, PidClock>();
+    /** Sound and no video, by the stream's tables (#919); unset until they came. */
+    audioOnly: boolean | undefined;
     /** PID → its last `lead-clamp` event. */
     readonly leadClamps = new Map<number, number>();
     asrc: AsrcClock | undefined;
@@ -192,6 +194,8 @@ export class IngestClock {
         const pid = num(p, 'pid') ?? -1;
         const prog = this.program(num(p, 'program') ?? 0);
         prog.lastEvent = { at: now, kind, reason };
+        const content = str(p, 'content');
+        if (content) this.audioOnly = content === 'audio';
         if (kind === 'relock') prog.relockLog.push({ at: now, reason });
         // The degraded event names the reference PID whose PTS the timing then follows.
         if (kind === 'degraded') prog.refPid = pid >= 0 ? pid : undefined;

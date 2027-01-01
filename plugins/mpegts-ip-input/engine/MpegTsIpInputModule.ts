@@ -145,6 +145,11 @@ export class MpegTsIpInputModule extends GstPluginBase {
         return this.ingestTiming.drainOriginKey();
     }
 
+    /** #919: what comes late of it plays late, where it is first mixed. */
+    audioOnlyRestamp(): boolean {
+        return this.ingestTiming.audioOnlyRestamp(this.config[TIMING_MODE_KEY]);
+    }
+
     private async readJitterLatency(): Promise<void> {
         const ms = await this.getElementProperty(JITTER_BUFFER, 'latency');
         if (typeof ms !== 'number' || !Number.isFinite(ms) || this.jitterLatencyMs === null) return;
@@ -407,6 +412,7 @@ export class MpegTsIpInputModule extends GstPluginBase {
                 }
                 this.clockWarning = null;
             },
+            contentChanged: () => this.services?.drainChanged?.(),
             log: (level, obj, msg) => this.log[level](obj, msg),
         };
     }

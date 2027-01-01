@@ -45,6 +45,18 @@ describe('AudioMixerModule.buildPipeline', () => {
         expect(setHealth).toHaveBeenCalledWith('warning', expect.stringContaining('No sources'));
     });
 
+    it('names the watch of each Audio In edge, for the engine to set what plays late (#919)', () => {
+        const { module } = makeModule(2);
+        module.services.mediaRouter.getModuleBusSources()[1].playsLate = true;
+        const text = launched(module.buildPipeline({}));
+        expect(text).toContain(`mralignwatch name=${module.latePlayWatch('audio-in', 'c-0')} `);
+        expect(text).toMatch(
+            new RegExp(`name=${module.latePlayWatch('audio-in', 'c-1')} [^!]* plays-late=true`),
+        );
+        expect(text.match(/plays-late/g)).toHaveLength(1);
+        expect(module.latePlayWatch('audio-out', 'c-0')).toBeUndefined();
+    });
+
     it('sums all wired sources into one 302M output on the allocated bus channel', () => {
         const { module } = makeModule(3);
         const desc = module.buildPipeline({});

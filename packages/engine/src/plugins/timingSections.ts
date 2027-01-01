@@ -69,6 +69,9 @@ function inputRows(input: ModuleTimingInput): Row[] {
     if (input.staleMs !== undefined) {
         rows.push(['staleMs', 'Discarded on rejoin', ms(input.staleMs), 'ms']);
     }
+    if (input.lateByMs !== undefined) {
+        rows.push(['lateByMs', 'Plays late by', ms(input.lateByMs), 'ms']);
+    }
     if (input.demux) {
         rows.push(
             ['demuxPesPerS', 'Demux rate', Math.round(input.demux.pesPerS), 'PES/s'],
@@ -255,6 +258,7 @@ function values(s: ModuleTimingSummary): Map<string, number | string> {
         put(`${i.tap}.w`, i.silenceLimitMs);
         put(`${i.tap}.absences`, i.absences); // a count: each new absence moves it by 1
         put(`${i.tap}.stale`, i.staleMs);
+        put(`${i.tap}.lateBy`, i.lateByMs);
         put(`${i.tap}.pesPerS`, i.demux?.pesPerS);
         put(`${i.tap}.gaps`, i.demux?.gaps);
         put(`${i.tap}.ccLost`, i.demux?.ccLost);

@@ -293,6 +293,21 @@ describe('timingPublication: aligner modules (WI-P2-13)', () => {
         expect(p0.data.timing).not.toHaveProperty('waitingFor');
     });
 
+    it('Plays late by, on an input that plays late alone (#919)', () => {
+        const [a, b] = mixer.inputs;
+        const pub = timingPublication({ ...mixer, inputs: [a, { ...b, lateByMs: 320.4 }] });
+        expect(pub.sections.find((x) => x.id === 'timing-in-2')!.fields).toContainEqual({
+            key: 'lateByMs',
+            label: 'Plays late by',
+            unit: 'ms',
+        });
+        expect(pub.data['timing-in-2'].lateByMs).toBe(320);
+        expect(pub.data['timing-in-1']).not.toHaveProperty('lateByMs');
+        const at = (lateByMs: number) => ({ ...mixer, inputs: [a, { ...b, lateByMs }] });
+        expect(timingChanged(at(320), at(321))).toBe(true);
+        expect(timingChanged(at(320), at(320.4))).toBe(false);
+    });
+
     it('State, Silence limit, Absences and Discarded on rejoin per input, with units', () => {
         const pub = timingPublication(mixer);
         expect(pub.sections.find((x) => x.id === 'timing-in-2')!.fields).toEqual([

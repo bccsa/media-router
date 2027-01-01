@@ -16,6 +16,7 @@ export {
     liveDemuxName,
     liveInputBranchFor,
     liveMixInputBranch,
+    alignWatchName,
     mixInputBranchName,
     mixInputDemuxes,
     normalize302mChannels,
