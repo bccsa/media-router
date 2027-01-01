@@ -7,6 +7,29 @@ what to expect, what to do. Engineering detail is in `docs/adr/`.
 
 Draft: Phase 5 is being built. Lines are added as its parts land.
 
+**A feed that drops out no longer makes the programme later**
+
+- **An audio mixer whose only live input dropped out** (a mix-minus input with
+  one source, a bad link) stopped its output for the length of the hole, up to
+  4 s, then sent the hole on as late silence. The mixers and muxers after it
+  added delay for it, for minutes, and discarded good audio as stale. The mixer
+  now plays silence on time after a fraction of a second, as it already did
+  while another input was live.
+- **In exchange**, what such an input was only holding up (a stalled module
+  before the mixer, nothing lost) is discarded when it comes, where the mixer
+  used to pass it on late: after 0.1 s or more. A muxer whose every input stops
+  still waits up to 4 s and loses nothing.
+- **Known shortcoming: a short stop of everything before a mixer cuts the
+  programme.** When all modules that feed a mixer stop together for 0.1 s or
+  longer and then deliver everything late (a box too busy for a moment), the
+  programme loses the part of that stop its delay does not cover, once. Before,
+  nothing was lost, but the programme stayed later afterwards. In 6 hours on
+  one gateway it did not happen; it was not measured on a Raspberry Pi. If the
+  programme has short cuts while no link reports a loss, look at the box's CPU
+  load first.
+- **A muxer with a large delay** no longer adds more after a stall that is
+  short against that delay.
+
 **Mixer inputs behind an Audio Transcoder no longer resample twice**
 
 - **An Audio Mixer input** fed by an Audio Transcoder's PCM (302M) output of a

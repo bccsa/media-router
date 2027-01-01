@@ -3,7 +3,8 @@
 // lateness over wall time that a backlog's drain does not move, as the sort before a1b found it),
 // the pace read lock-free (B-79), the slew (B-80), stale arrivals (B-81), the fall (B-82), the
 // ceiling and held arrivals (B-204), the re-anchor (B-205), a freeze's burst and the common stall
-// (p4-20), a join into a running group and the gap stretches or pieces an absent input gets.
+// (p4-20), a silence past W that no stretch reaches back over and the holes the rhythm leaves
+// out, a join into a running group and the gap stretches or pieces an absent input gets.
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -73,6 +74,27 @@ void test_rhythm_bursts() {
     ArrivalRhythm::Config c = defaults();
     c.floor_ns = 5 * S;   // a floor above the ceiling: the ceiling still bounds W
     CHECK("the ceiling bounds W even under a floor set above it", slow.limit_ns(c) == 2 * S);
+}
+
+void test_rhythm_holes() {
+    // 20 ms deliveries, 12 of 200 after 300 ms of lost content: W is the rhythm's, not the losses'.
+    // Unreported, the same waits are the input's own rhythm, as before.
+    ArrivalRhythm told, untold;
+    int64_t t = 0;
+    for (int i = 0; i < 400; i++) {
+        const int64_t hole = i % 16 == 0 && i > 0 ? 300 * MS : 0;
+        t += 20 * MS + hole;
+        told.arrive(t, hole);
+        untold.arrive(t);
+    }
+    CHECK("holes: 12 reported holes of 300 ms in the window: W stays at its floor",
+          told.limit_ns(defaults()) == 100 * MS && told.p95_ns() == 20 * MS);
+    CHECK("holes: ... unreported waits of that length count (3 x 320 ms)",
+          untold.limit_ns(defaults()) == 960 * MS);
+    ArrivalRhythm late;
+    for (int i = 0; i < 20; i++) late.arrive(i * 20 * MS, 5 * S);
+    CHECK("holes: one longer than the wait before it leaves a gap of 0, never less",
+          late.p95_ns() == 0);
 }
 
 void test_rhythm_window_and_rank() {
@@ -1795,6 +1817,63 @@ void test_common_stall() {
     }
 }
 
+// A member 750 ms late every 10 ms for 3 s, silent for `stall`, then its backlog at once and on at
+// 750 ms, each arrival heard and observed as the element does when its burst is already over: one
+// up to twice the pace late is (aw_burst_check). `other`: a second member flowing on time all along.
+void stall_backlog(PaceGroup& g, int64_t stall, bool other) {
+    const int64_t W = 100 * MS;
+    auto in = [&](PaceGroup::Member m, int64_t now, int64_t late) {
+        g.hear(m, now, W);
+        g.observe(m, now, late);
+    };
+    const int64_t end = 3 * S, back = end + stall;
+    for (int64_t t = 0; t < back + 3 * S; t += 10 * MS) {
+        if (other) in(2, t, 0);
+        if (t < end || t > back) in(1, t, 750 * MS);
+        if (t == back)
+            for (int64_t c = end; c <= back; c += 10 * MS) in(1, back, 750 * MS + back - c);
+    }
+}
+
+void test_stall_stretch() {
+    for (const bool other : {false, true}) {
+        PaceGroup g;
+        for (uint64_t m : {1, 2}) g.join(m, -1);
+        g.start();
+        stall_backlog(g, 600 * MS, other);
+        CHECK(other ? "stall stretch: ... nor with another member flowing meanwhile"
+                    : "stall stretch: 600 ms silent past W and its backlog set no pace (750 ms)",
+              g.target() == 750 * MS && g.pace() == 750 * MS);
+    }
+    // Under W it is lateness as before: a stretch, half its length over the rest.
+    PaceGroup u;
+    u.join(1, -1);
+    u.start();
+    int64_t t = 0;
+    for (; t < S; t += 90 * MS) {   // every 90 ms, on time: its rhythm
+        u.hear(1, t, 100 * MS);
+        u.observe(1, t, 0);
+    }
+    for (const int64_t to = t + 2 * S; t < to; t += 90 * MS) {   // then 300 ms late
+        u.hear(1, t, 100 * MS);
+        u.observe(1, t, 300 * MS);
+    }
+    CHECK("stall stretch: a lateness that lasts still sets the pace", u.pace() == 300 * MS);
+    // A silence past W that ends in a lateness that lasts: taken from what follows it.
+    PaceGroup v;
+    v.join(1, -1);
+    v.start();
+    for (t = 0; t < 2 * S; t += 10 * MS) {
+        v.hear(1, t, 100 * MS);
+        v.observe(1, t, 0);
+    }
+    for (t += 400 * MS; t < 4 * S; t += 10 * MS) {
+        v.hear(1, t, 100 * MS);
+        v.observe(1, t, 400 * MS);
+    }
+    CHECK("stall stretch: ... also one that begins with a silence past W", v.pace() == 400 * MS);
+}
+
 // --- gaps ----------------------------------------------------------------------------------
 
 void test_gaps() {
@@ -1873,6 +1952,7 @@ void test_pieces() {
 int main() {
     test_rhythm_cbr();
     test_rhythm_bursts();
+    test_rhythm_holes();
     test_rhythm_window_and_rank();
     test_rhythm_deliveries();
     test_pace_window();
@@ -1892,6 +1972,7 @@ int main() {
     test_held();
     test_freeze_burst();
     test_common_stall();
+    test_stall_stretch();
     test_gaps();
     test_pieces();
     return test_summary("align_watch");

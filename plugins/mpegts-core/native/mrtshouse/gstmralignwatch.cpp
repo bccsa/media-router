@@ -3,7 +3,8 @@
  * rejoins a running aggregator until it catches up (B-80); one steadily past the pace ceiling is
  * re-anchored, its running time moved by its anchor, and plays late (B-205); toward an audio
  * aggregator its PCM edges fade (B-83); a stall of every input together is held as delay up to
- * the pace ceiling, one of our own process however long, its burst moving no pace (p4-20);
+ * the pace ceiling (toward an audio aggregator gapped at W: a hold would leave it as late
+ * silence), one of our own process however long, its burst moving no pace (p4-20);
  * LATENCY non-live. A plain GstElement: lists stay lists, every push leaves from the src task,
  * in order. */
 #include <gst/audio/audio.h>
@@ -84,6 +85,9 @@ static const gint64 TAIL_MIN_NS = GST_MSECOND;
 /* A task wake this late is our own process standing still (a stop, a starved box): held, not
  * silence, and what comes after it is a burst (p4-20). */
 static const gint64 FREEZE_NS = mrts::PaceGroup::FREEZE_NS;
+/* Toward an audio aggregator a wake no later than this makes an input silent for W absent, the
+ * others quiet too or not; what a later one missed may be at the door: it looks again a tick on. */
+static const gint64 WAKE_LATE_NS = 20 * GST_MSECOND;
 /* A video input absent < REJOIN_SHORT_NS: for REJOIN_BACKLOG_NS of running time its stale arrivals
  * are a stall's in-flight backlog, no lateness of its own (MR-065, B-258); one window that kept
  * any out per REJOIN_REARM_NS, else B-81. */
@@ -614,9 +618,20 @@ static void aw_burst_check(Run& r, const Item& it, gint64 now) {
     if (now >= r.burst_until || caught_up || own) r.burst = false;
 }
 
-/* Under the lock: an arrival (data, or a GAP with `gap`) at `now`. */
-static void aw_arrival(GstMrAlignWatch* self, gint64 now, guint* pending, bool gap = false) {
+/* Under the lock: an arrival (data, or a GAP) at `now`. */
+static void aw_arrival(GstMrAlignWatch* self, gint64 now, guint* pending, const Item& it) {
     Run& r = *self->run;
+    if (aw_gap_item(it)) {
+        /* What an ingest reports while its feed is out (a hole every 250 ms) ends no absence and no
+         * stall, and is no rhythm. */
+        if (r.state == AwState::absent) {
+            r.rhythm.resume(now);
+            r.limit_stale = true;
+            r.backlog_until = 0;
+            r.backlog_armed = false;
+            return;
+        }
+    }
     if (r.stall_hold) aw_burst(r, now);   // the common stall it was held over ends
     r.stall_hold = false;
     /* Another member's task overdue, or a thaw since its last arrival: the process stood still. */
@@ -626,7 +641,7 @@ static void aw_arrival(GstMrAlignWatch* self, gint64 now, guint* pending, bool g
     if (r.held_upstream || r.resume_next)
         r.rhythm.resume(now);   // our hold is not its rhythm: W stays its own (B-204)
     else
-        r.rhythm.arrive(now);
+        r.rhythm.arrive(now, aw_gap_item(it) ? it.end - it.start : 0);
     r.resume_next = false;
     r.limit_stale = true;
     r.quiet_started = true;
@@ -639,7 +654,7 @@ static void aw_arrival(GstMrAlignWatch* self, gint64 now, guint* pending, bool g
         r.discont = true;   // a rejoin is placed by PTS
         /* Back from a short stall on data: its backlog window opens; any other rejoin closes an
          * open one (MR-065). */
-        if (r.backlog_armed && !gap && now - r.absent_at < REJOIN_SHORT_NS) {
+        if (r.backlog_armed && aw_data(it) && now - r.absent_at < REJOIN_SHORT_NS) {
             r.backlog_until = now + REJOIN_BACKLOG_NS;
             r.backlog_used = false;
         } else {
@@ -854,7 +869,7 @@ static GstFlowReturn aw_take_data(GstMrAlignWatch* self, GstMiniObject* obj, boo
         it.arrived = now;
         if (it.timed) it.lateness = now - it.start;
         aw_thaw(self, now);
-        aw_arrival(self, now, &pending);
+        aw_arrival(self, now, &pending, it);
         aw_burst_check(r, it, now);
     } else if (r.state != AwState::present) {
         r.state = AwState::present;
@@ -1051,7 +1066,7 @@ static gboolean aw_take_event(GstMrAlignWatch* self, GstEvent* event) {
             if (clocked) {
                 it.arrived = now;
                 aw_thaw(self, now);
-                aw_arrival(self, now, &pending, true);
+                aw_arrival(self, now, &pending, it);
                 aw_burst_check(r, it, now);
             }
             if (r.sparse) {
@@ -1065,6 +1080,7 @@ static gboolean aw_take_event(GstMrAlignWatch* self, GstEvent* event) {
                 r.catching_up = true;
             /* Observed even if all of it went by already, though its release clips it away. */
             if (clocked && it.timed) aw_observe(self, now, it.lateness, &pending, &it);
+            if (r.state == AwState::absent) r.pace_run = false;   // no stretch from it to the return
             pace = aw_pace(self, clocked, now, &pending);
             break;
         }
@@ -1810,10 +1826,14 @@ static bool aw_watch(GstMrAlignWatch* self, gint64 now, guint* pending,
     if (aw_silence_counts(r)) {
         const gint64 silent = now - r.quiet_from - aw_held(r, now);
         const gint64 w = silent >= aw_limit_floor(self) ? aw_limit(self) : G_MAXINT64;
-        /* Every other input quiet with it: a common stall, held up to the ceiling (Q-A). */
+        /* Every other input quiet with it: a common stall, held up to the ceiling (Q-A). Not
+         * toward an audio aggregator: its output has no holes, so it would send the hold on as
+         * silence that late, for the stages after it to drop as stale or take into their pace. */
+        const bool gap_now = aw_paced_gaps(r) && now - r.due_at <= WAKE_LATE_NS;
         const mrts::PaceGroup::Quiet q =
-            silent >= w ? PaceRegistry::global().quiet(r.member, now - silent, w, now)
-                        : mrts::PaceGroup::Quiet::no;
+            silent < w ? mrts::PaceGroup::Quiet::no
+            : gap_now  ? mrts::PaceGroup::Quiet::absent
+                       : PaceRegistry::global().quiet(r.member, now - silent, w, now);
         if (q == mrts::PaceGroup::Quiet::held && !r.stall_hold) {
             r.stall_hold = true;
             GST_INFO_OBJECT(self, "input %s silent %" G_GINT64_FORMAT " ms with every input: held",
