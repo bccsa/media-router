@@ -29,7 +29,7 @@ export interface AlignerReport {
     state: AlignerInputState;
     latenessMs: number;
     paceMs: number;
-    /** Where the pace is going (B-80, B-82): the most an input showed over fall-after. */
+    /** Where the pace is going (B-80, B-82): the most an input needs (B-272). */
     paceTargetMs?: number;
     silenceLimitMs: number;
     absences: number;
@@ -39,7 +39,7 @@ export interface AlignerReport {
     levelBytes: number;
     /** `reason=late-cue`: how late the cue came. */
     cueLatenessMs?: number;
-    /** `reason=pace-fell`: by how much, and the window every input was steady under it. */
+    /** `reason=pace-fell`: by how much, and how long no input had needed more. */
     fellMs?: number;
     fallAfterMs?: number;
     /** What the input is re-anchored by, steadily past the pace ceiling: later when > 0 (B-205). */

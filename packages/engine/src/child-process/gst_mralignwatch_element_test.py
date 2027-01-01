@@ -29,7 +29,9 @@ pace from what follows it (an upstream aligner's start, WI-P2-8 B2), (14) inputs
 output still report each second; (15) at most one task pass per arrival while data flows,
 whatever the tick, an input held behind the pace too, and (16) an absent input's gap pieces the
 mixer's block at least (B-79); (17) the pace falls by itself once every input is steady under it
-for fall-after, in one skip, content continuous (B-82), (17b) into mpegtsmux; (18) a fall wakes
+for fall-after, in one skip, content continuous (B-82), (17b) into mpegtsmux; (17c) with the
+default fall-after an input on time again after 12 s late is waited for 60 s more, (17d) one gone
+for good 60 s, both content continuous (B-272); (18) a fall wakes
 an input held behind the pace at its next arrival, not at its old release (the armed check reads
 the pace as of the arrival); (19) its own process frozen 2 s or 5 s (a test clock jumped), the chain or
 the task first after it: no absence, nothing stale, the pace unchanged; 800 ms under a long W; a
@@ -1542,6 +1544,51 @@ for kind in KINDS:
               t_out is not None and t_out - at <= 30 * MS + SLACK)
     check(f"{kind}: EOS, no error", eos and not r.errors)
     r.stop()
+
+# B-272: with the default fall-after (180 s). Input 1 300 ms late for 12 s, then on time for good:
+# its level fell, so the pace falls 60 s later (the slot it began in, and half a second to count).
+# Input 1 300 ms late for 5 s, then never again: the pace falls 60 s after its absence.
+print("\n--- (17c) audiomixer: an input's step down, (17d) mpegtsmux: an input gone for good ---")
+N17C, N17D = 7900, 6800
+rc, rd = Rig("audiomixer", [{}, {}]), Rig("mpegtsmux", [{}, {}])
+_runs = [threading.Thread(target=rc.run, args=({
+             0: [("rt", 0, N17C, 0), ("eos",)],
+             1: [("rt", 0, 1200, 300), ("rt", 1200, N17C, 0), ("eos",)]},)),
+         threading.Thread(target=rd.run, args=({
+             0: [("rt", 0, N17D, 0)], 1: [("rt", 0, 500, 300)]},))]
+for _t in _runs:
+    _t.start()
+for _t in _runs:
+    _t.join()
+eos = rc.wait(lambda: rc.eos_at is not None)
+gone = next((t for t, s in rd.states(1) if s == "absent"), None)
+for r, what, since, wait_s, slot_s in ((rc, "step down", rc.at(12290), 60, 4),
+                                       (rd, "gone", gone, 60, 0)):
+    with r.lock:
+        fell = [(t, f) for t, _src, f in r.msgs if f["reason"] == "pace-fell"]
+        before = [f["pace"] for t, src, f in r.msgs if src == "aw0" and f["reason"] == "interval"
+                  and r.at(1600) <= t < (fell[0][0] if fell else r.now()) - 200 * MS]
+    check(f"{what}: the pace holds input 1's 300 ms until it falls ({len(before)} reports, "
+          f"{in_ms(min(before, default=None))} to {in_ms(max(before, default=None))} ms)",
+          len(before) >= 3 and all(abs(p - 300 * MS) <= SLACK for p in before))
+    got = [(in_ms(t - since), in_ms(f["fell"]), f["fall-after"] // S) for t, f in fell]
+    check(f"{what}: one fall, of about 300 ms, {wait_s} to {wait_s + slot_s} s after input 1 "
+          f"needed no more (ms after, ms, its fall-after in s: {got})",
+          len(got) == 1 and 250 <= got[0][1] <= 310 and got[0][2] == wait_s
+          and wait_s * 1000 - 100 <= got[0][0] <= (wait_s + slot_s + 1) * 1000)
+    check(f"{what}: the pace after it at most 20 ms (got {in_ms(r.prop(0, 'pace'))} ms)",
+          r.prop(0, "pace") <= 20 * MS)
+    check(f"{what}: nothing stale", [r.prop(i, "stale-buffers") for i in (0, 1)] == [0, 0])
+check(f"step down: the mix continuous, both inputs throughout (got {rc.spans(N17C * 10)[:3]})",
+      rc.spans(N17C * 10) == [(0, N17C * 10, VAL[0] + VAL[1])])
+rd.wait(lambda: (rd.reach() or 0) >= (N17D - 5) * 10)
+_pes = rd.pes().get(PID0, [])
+check(f"gone: input 0's {len(_pes)} PES in order at their PTS, intact, across the fall; input 1's",
+      len(_pes) >= N17D - 5 and rd.pes_ok(1, range(500))
+      and _pes == [(pts90(rd.at(k * 10)), payload(0, k)) for k in range(len(_pes))])
+check("step down, gone: EOS, no error", eos and not rc.errors and not rd.errors)
+rc.stop()
+rd.stop()
 
 print("\n--- audiomixer: (18) a fall wakes an input held behind the pace at its next arrival ---")
 # 400 ms buffers: input 0 5 ms late, held 200 ms behind input 1's 205 ms, so its task sleeps to

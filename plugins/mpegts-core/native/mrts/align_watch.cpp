@@ -68,6 +68,9 @@ int64_t PaceGroup::next_at() const {
     if (!has_clock_) return 0;   // the first time a member has starts the clock
     int64_t at = next_rotation_;
     if (started_ && target_ <= base_ - FALL_MIN_NS) at = std::min(at, next_skip_);
+    for (const auto& kv : members_)
+        if (kv.second.gone_at != NONE)
+            at = std::min(at, kv.second.gone_at + wait(kv.second, GONE_NS));
     return at;
 }
 
@@ -134,7 +137,17 @@ int64_t PaceGroup::advance(int64_t now_ns) {
 // Each due rotation drops every member's oldest bucket and opens a new one; a value so ages
 // out two to three buckets after it came.
 void PaceGroup::rotate() {
-    if (!has_clock_ || clock_ < next_rotation_) return;
+    if (!has_clock_) return;
+    for (auto& kv : members_) {
+        State& s = kv.second;
+        if (s.gone_at == NONE) continue;
+        const int64_t after = wait(s, GONE_NS);
+        if (clock_ - s.gone_at < after) continue;
+        forget_window(s);
+        give_back(s, s.gone_at, after);
+        s.gone_at = NONE;
+    }
+    if (clock_ < next_rotation_) return;
     const int64_t n = (clock_ - next_rotation_) / bucket_ns_ + 1;
     next_rotation_ += n * bucket_ns_;
     for (auto& kv : members_) {
@@ -144,9 +157,15 @@ void PaceGroup::rotate() {
             p[BUCKETS - 1] = NONE;
         }
     }
-    const int64_t was = target_;
-    target_ = window_target();
-    if (target_ < was) quiet_ = false;   // the window's own fall: reported
+    lower(fall_after_ns_);
+}
+
+void PaceGroup::lower(int64_t after) {
+    const int64_t t = window_target();
+    if (t >= target_) return;
+    target_ = t;
+    quiet_ = after < 0;
+    after_ = after;
 }
 
 void PaceGroup::enter(State& s, int64_t v) {
@@ -156,10 +175,91 @@ void PaceGroup::enter(State& s, int64_t v) {
     target_ = std::max(target_, v);
 }
 
+// The slot at `t`, a new one with nothing in it if the last is over.
+PaceGroup::Slot& PaceGroup::slot_at(State& s, int64_t t) {
+    if (!s.slots.empty() && s.slots.back().at < 0) s.slots.back().at = t;   // before the clock
+    if (s.slots.empty() || t - s.slots.back().at >= SLOT_NS)
+        s.slots.push_back(Slot{t, PACE_CEILING_NS, NONE});
+    return s.slots.back();
+}
+
+void PaceGroup::spike(State& s, int64_t v, int64_t t) {
+    Slot& c = slot_at(s, t);
+    c.hi = std::max(c.hi, v);
+    enter(s, v);
+}
+
+void PaceGroup::follow(State& s, int64_t v, int64_t t) {
+    // Until its window is past what came before the absence, that may count once more.
+    if (s.gone_at != NONE && t - s.gone_at >= WINDOW_NS) s.gone_at = NONE;
+    // The pace has to come back up for half of what it gave back: that was too soon.
+    if (s.left_at != NONE && v > std::max(target_ + FALL_MIN_NS, s.left)) {
+        const int64_t down = t - s.left_at;
+        if (down < BUCKETS * bucket_ns_) {
+            s.patience = std::max(wait(s, 0), 2 * down);
+            s.patience_at = t;
+        }
+        s.left_at = NONE;
+    }
+    Slot& c = slot_at(s, t);
+    const bool opened = c.hi == NONE;
+    c.lo = std::min(c.lo, v);
+    spike(s, v, t);
+    if (!opened) return;
+    while (s.slots.front().at < t - BUCKETS * bucket_ns_ - LEVEL_NS) s.slots.pop_front();
+    const int64_t after = wait(s, STEP_NS);
+    give_back(s, t - after, after);
+}
+
+void PaceGroup::give_back(State& s, int64_t since, int64_t after) {
+    const int64_t was = target_;
+    if (was - window_target() < LEVEL_FALL_NS) return;
+    lower(after);
+    s.left_at = since;
+    s.left = target_ + (was - target_) / 2;
+}
+
+int64_t PaceGroup::wait(const State& s, int64_t least) const {
+    return s.patience && clock_ - s.patience_at < PATIENCE_NS ? std::max(least, s.patience) : least;
+}
+
+// Each slot's level: the most its needs stayed at or over for LEVEL_NS around it. What a slot
+// showed counts less the fall of the level since; the slot a step is in takes its neighbour's.
+int64_t PaceGroup::held(const State& s) const {
+    const int64_t peak = *std::max_element(s.peaks, s.peaks + BUCKETS);
+    const size_t n = s.slots.size(), w = LEVEL_NS / SLOT_NS;
+    if (peak == NONE || n < w) return peak;
+    std::vector<int64_t> level(n + 2, -LATENESS_LIMIT_NS);   // slot i's at i + 1
+    for (size_t j = 0; j + w <= n; j++) {
+        int64_t low = PACE_CEILING_NS;
+        for (size_t i = j; i < j + w; i++) {
+            const int64_t lo = s.slots[i].lo;   // at the ceiling: no need in it, so no level
+            low = std::min(low, lo < PACE_CEILING_NS ? lo : -LATENESS_LIMIT_NS);
+        }
+        for (size_t i = j; i < j + w; i++) level[i + 1] = std::max(level[i + 1], low);
+    }
+    // Now: the most over the wait, the slot it began in and this one beside it.
+    const size_t last = std::min<size_t>(n, wait(s, STEP_NS) / SLOT_NS + 2);
+    const int64_t now = *std::max_element(level.end() - 1 - last, level.end() - 1);
+    if (now == -LATENESS_LIMIT_NS) return peak;   // it stepped down to nothing it showed
+    int64_t h = NONE;
+    for (size_t i = 0; i < n; i++) {
+        if (s.slots[i].at + SLOT_NS + BUCKETS * bucket_ns_ <= clock_) continue;   // context only
+        const int64_t was = std::max({level[i], level[i + 1], level[i + 2]});
+        h = std::max(h, s.slots[i].hi - std::max<int64_t>(was - now, 0));
+    }
+    return std::min(peak, h);
+}
+
+void PaceGroup::forget_window(State& s) {
+    std::fill(s.peaks, s.peaks + BUCKETS, NONE);
+    s.slots.clear();
+    s.left_at = NONE;
+}
+
 int64_t PaceGroup::window_target() const {
     int64_t t = 0;
-    for (const auto& kv : members_)
-        for (const int64_t p : kv.second.peaks) t = std::max(t, p);
+    for (const auto& kv : members_) t = std::max(t, held(kv.second));
     return t;
 }
 
@@ -182,7 +282,10 @@ void PaceGroup::settle(int64_t t, int64_t cur, int64_t was, Event* ev, bool skip
                 base_ = std::max(target_, cur - FALL_MAX_NS);
                 base_at_ = t;
                 next_skip_ = t + FALL_SPACING_NS;
-                if (ev && !quiet_) ev->fell_ns = cur - base_;
+                if (ev && !quiet_) {
+                    ev->fell_ns = cur - base_;
+                    ev->after_ns = after_;
+                }
             }
         }
     }
@@ -196,7 +299,7 @@ void PaceGroup::join(Member m, int64_t seed_ns, int64_t now_ns) {
     State& s = members_[m];
     s = State();
     s.asleep = std::make_shared<std::atomic<int64_t>>(NONE);
-    if (seed_ns >= 0) enter(s, seed_ns);
+    if (seed_ns >= 0) spike(s, seed_ns, t);
     // A fall a rotation made due waits for the members' next tick: the joiner reports none.
     settle(t, cur, was, nullptr, false);
 }
@@ -207,10 +310,8 @@ void PaceGroup::leave(Member m, int64_t now_ns) {
     const int64_t t = advance(now_ns);
     const int64_t cur = pace_at(t), was = target_;
     rotate();
-    const int64_t kept = target_;
     members_.erase(it);
-    target_ = window_target();
-    if (target_ < kept) quiet_ = true;
+    lower(-1);
     settle(t, cur, was, nullptr);
 }
 
@@ -269,6 +370,8 @@ void PaceGroup::move_anchor(State& s, int64_t raw, int64_t a) {
     s.span = s.len = 0;
     s.has_last = false;
     s.has_need = false;
+    s.slots.clear();   // the level too (B-272)
+    s.left_at = NONE;
     s.level = std::clamp(raw - a, -LATENESS_LIMIT_NS, LATENESS_LIMIT_NS);
 }
 
@@ -345,16 +448,16 @@ void PaceGroup::observe(Member m, int64_t now_ns, int64_t lateness_ns, bool fres
             // (the owner's rule, B-205). Its peaks leave the window as on a leave (B-204).
             move_anchor(s, raw, anchor_for(m, raw, anchor_min));
             moved = true;
-            for (int64_t& p : s.peaks) p = NONE;
-            const int64_t kept = target_;
-            target_ = window_target();
-            if (target_ < kept) quiet_ = true;
+            forget_window(s);
+            lower(-1);
         } else {
             s.need = s.level;
             s.has_need = true;
-            enter(s, s.need);
+            follow(s, s.need, t);
             if (!gapped) floor = s.need;   // the aggregator waits on its data: a step stops nothing
         }
+    } else if (!held && same) {
+        follow(s, s.need, t);   // its level is told by time (B-272)
     }
     if (ev) {
         ev->anchor_ns = s.anchor;
@@ -369,7 +472,7 @@ void PaceGroup::raise(Member m, int64_t pace_ns, int64_t now_ns, Event* ev) {
     const int64_t t = advance(now_ns);
     const int64_t cur = pace_at(t), was = target_;
     rotate();
-    enter(it->second, pace_ns);
+    spike(it->second, pace_ns, t);
     if (ev) ev->anchor_ns = it->second.anchor;
     settle(t, cur, was, ev);
 }
@@ -453,9 +556,14 @@ std::shared_ptr<std::atomic<int64_t>> PaceGroup::sleeper(Member m) const {
     return it != members_.end() ? it->second.asleep : nullptr;
 }
 
-void PaceGroup::mute(Member m) {
+void PaceGroup::mute(Member m, int64_t now_ns) {
     auto it = members_.find(m);
-    if (it != members_.end()) it->second.heard = it->second.flow_from = NONE;
+    if (it == members_.end()) return;
+    State& s = it->second;
+    s.heard = s.flow_from = NONE;
+    const int64_t t = advance(now_ns);
+    if (s.gone_at == NONE && t >= 0) s.gone_at = t;
+    publish();
 }
 
 // Another member flowed while this one was silent: heard well after its last arrival (half its W:
@@ -535,9 +643,9 @@ void PaceRegistry::thaw(const Membership& m, int64_t now_ns) {
     if (m.member && m.group) m.group->thaw(now_ns);
 }
 
-void PaceRegistry::mute(const Membership& m) {
+void PaceRegistry::mute(const Membership& m, int64_t now_ns) {
     std::lock_guard<std::mutex> lk(mu_);
-    if (m.member && m.group) m.group->mute(m.member);
+    if (m.member && m.group) m.group->mute(m.member, now_ns);
 }
 
 PaceGroup::Quiet PaceRegistry::quiet(const Membership& m, int64_t last_ns, int64_t limit_ns,

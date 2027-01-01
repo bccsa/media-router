@@ -2208,10 +2208,23 @@ work items.
   Once every member has been steady 10 ms or more under the pace for
   fall-after, the pace falls to the target in one skip of at most 1 s, skips
   2 s apart; a leave falls the same way at once. A fall is a burst of
-  continuous content: nothing is lost or repeated. An absent input's last
-  level holds the pace for fall-after, a seeded member that never delivers
-  goes the same way, and a chain of n aligners recovers in about
-  n × fall-after. "Pace" and "Waiting for" show it (below).
+  continuous content: nothing is lost or repeated. A seeded member that never
+  delivers goes the same way, and a spike raised along a chain of n aligners
+  is given back in about n × fall-after. "Pace" and "Waiting for" show it
+  (below).
+- **A level that fell is given back sooner** (B-272). `fall-after` protects
+  against the next spike, and a member that stepped down for good has none
+  coming. A member's level is the most its lateness stays at or over for 6 s
+  (6 to 8 s, by where it falls); a peak held for less, a late cue's too, is a
+  spike over it, and keeps its window. Once the level is 25 ms or more under
+  what it was for 60 s (an ingest switched from trust to restamp or relocked
+  after a delay step, an aligner upstream fell), the pace gives back the
+  difference; an input absent for 60 s, gap markers aside, needs nothing. Each
+  aligner of a chain so follows the one before it by about a minute, not by
+  its own window. A pace that rises again is a pause in the output, so an
+  input that comes back up within its window after a give-back is waited for
+  twice as long as it was down, for 30 minutes: one that keeps leaving moves
+  the pace once or a few times, then no more.
 - **A rejoin.** When data returns after an absence, buffers ending before
   the emitted horizon are discarded and counted (`stale-buffers`,
   `stale-time`): the only discard after ingest (R21).
@@ -2516,8 +2529,8 @@ and no pace rise after a 7 s pause.
   queue, never of lateness. Log events: "Input <label> back after <ms> ms
   absent[; <ms> ms discarded as stale]" (only absent → present: a late
   joiner's trim, a flush or a runner respawn is no rejoin), the late cue
-  above, and "Pace fell by <ms> ms: every input steady for <fall-after>"
-  at each `pace-fell` (B-82).
+  above, and "Pace fell by <ms> ms: no input needed it for <time>"
+  at each `pace-fell` (B-82, B-272).
 - **Row rules** (B-93). An input keeps the number it got when first seen
   in a run, and one wired later takes the next, so no other input changes
   number. A watch whose edge left the router's list keeps its row while

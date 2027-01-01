@@ -240,7 +240,7 @@ struct Run {
     gint64 pace = 0, pace_target = 0, lateness = 0;
     mrts::PaceGroup::Snapshot snap;   // the group as the pace was last read
     gint64 fell = 0;                  // the last skip down this member's call applied (B-82)
-    guint64 fall_after = 0;           // the group's
+    guint64 fall_after = 0;           // ...and how long no input had needed more (B-272)
     guint64 absences = 0, stale_buffers = 0, stale_time = 0, gaps = 0, full_count = 0, passes = 0;
     guint64 fades = 0;              // fade-outs and fade-ins (B-83)
     gint64 unit_ns = 0;             // the last data buffer's duration, a gap piece's toward audio
@@ -519,6 +519,7 @@ static void aw_post_pending(GstMrAlignWatch* self, guint pending, const Snap& s)
 static void aw_fell(GstMrAlignWatch* self, const mrts::PaceGroup::Event& ev, guint* pending) {
     if (!ev.fell_ns) return;
     self->run->fell = ev.fell_ns;
+    self->run->fall_after = ev.after_ns;
     *pending |= MSG_FELL;
     GST_INFO_OBJECT(self, "pace fell by %" G_GINT64_FORMAT " ms", ev.fell_ns / GST_MSECOND);
 }
@@ -1602,7 +1603,7 @@ static void aw_release(GstMrAlignWatch* self, gint64 now, bool clocked, guint* p
                     r.eos_held = true;
                     r.catching_up = true;
                     r.pace_run = false;
-                    PaceRegistry::global().mute(r.member);
+                    PaceRegistry::global().mute(r.member, clocked ? now : -1);
                     if (r.state != AwState::absent) {
                         r.state = AwState::absent;
                         r.absences++;
@@ -1855,7 +1856,7 @@ static bool aw_watch(GstMrAlignWatch* self, gint64 now, guint* pending,
         }
         if (q == mrts::PaceGroup::Quiet::absent) {
             r.stall_hold = false;
-            PaceRegistry::global().mute(r.member);
+            PaceRegistry::global().mute(r.member, now);
             r.state = AwState::absent;
             r.catching_up = true;
             /* A video input that was in the pace, no window lately: a stall may follow (MR-065). */
@@ -2536,7 +2537,8 @@ static void gst_mralignwatch_class_init(GstMrAlignWatchClass* klass) {
         g_param_spec_uint64("fall-after", "Fall after (ns)",
                             "How long every input must stay 10 ms or more under the pace before "
                             "it falls to them, at most 1 s a step (window: 1 to 1.5 times this); "
-                            "the group's first input sets it.",
+                            "60 s after an input's level stepped down or it went absent; the "
+                            "group's first input sets it.",
                             GST_SECOND, 3600 * GST_SECOND, DEFAULT_FALL_AFTER, at_start));
 
     g_object_class_install_property(
@@ -2557,7 +2559,7 @@ static void gst_mralignwatch_class_init(GstMrAlignWatchClass* klass) {
     g_object_class_install_property(
         gobject_class, PROP_PACE_TARGET,
         g_param_spec_int64("pace-target", "Pace target (ns)",
-                           "The most any input showed over fall-after: the pace eases up to it "
+                           "The most any input needs, over fall-after: the pace eases up to it "
                            "and falls to it.",
                            0, G_MAXINT64, 0, ro));
     g_object_class_install_property(

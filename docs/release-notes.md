@@ -26,6 +26,19 @@ Draft: Phase 5 is being built. Lines are added as its parts land.
 - **A muxer with a large delay** no longer adds more after a stall that is
   short against that delay.
 
+**Delay that an input no longer needs goes in minutes, not a quarter of an hour**
+
+- **A mixer or muxer waits for its latest input.** When that input came back on
+  time (its receiver switched from trust to restamp, a delay step on its link
+  passed) or stopped for good, the wait stayed for 3 to 4.5 minutes, and each
+  mixer after it added its own: a quarter of an hour through five. It now goes
+  about a minute after an input is steady again or stopped, and about a minute
+  later at each stage after that: about five minutes through five. The log
+  says "Pace fell by … ms: no input needed it for 1 min".
+- **Short bursts** (under about 6 seconds) keep their 3 to 4.5 minutes, so an
+  input with regular bursts is not cut short. One that keeps dropping out or
+  stepping for longer lowers the delay once or a few times, then keeps it.
+
 **Mixer inputs behind an Audio Transcoder no longer resample twice**
 
 - **An Audio Mixer input** fed by an Audio Transcoder's PCM (302M) output of a
