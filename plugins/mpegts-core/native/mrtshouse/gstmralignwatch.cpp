@@ -88,12 +88,6 @@ static const gint64 FREEZE_NS = mrts::PaceGroup::FREEZE_NS;
 /* Toward an audio aggregator a wake no later than this makes an input silent for W absent, the
  * others quiet too or not; what a later one missed may be at the door: it looks again a tick on. */
 static const gint64 WAKE_LATE_NS = 20 * GST_MSECOND;
-/* A mixer's input that reported a hole (a GAP) in the last HOLED_NS is absent HOLED_SPARE_NS before
- * its W (two fifths of W at most). It comes from a lossy feed, no mixer between: the wait for it is
- * a pause in all that follows and must end well inside the W of each stage there, or that stage
- * drops the programme held up with it. */
-static const gint64 HOLED_NS = 3600 * GST_SECOND;
-static const gint64 HOLED_SPARE_NS = 40 * GST_MSECOND;
 /* A video input absent < REJOIN_SHORT_NS: for REJOIN_BACKLOG_NS of running time its stale arrivals
  * are a stall's in-flight backlog, no lateness of its own (MR-065, B-258); one window that kept
  * any out per REJOIN_REARM_NS, else B-81. */
@@ -220,7 +214,6 @@ struct Run {
     gint64 held_ns = 0;             // ...less the time we held the input since
     gint64 silence_limit = 0;       // W, as last taken...
     bool limit_stale = true;        // ...and an arrival or a setting since
-    gint64 holed_until = 0;         // it reported a hole within HOLED_NS: absent a little sooner
     bool upstream_blocked = false;  // the sink thread waits in us (full, or a query)
     gint64 blocked_since = 0;
     bool report_started = false;
@@ -435,11 +428,6 @@ static gint64 aw_limit_floor(GstMrAlignWatch* self) {
                             self->silence_ceiling.load(std::memory_order_relaxed));
 }
 
-/* What a silence is absent at, W = `w`: less for a mixer's input with holes. */
-static gint64 aw_wait(const Run& r, gint64 w, gint64 now) {
-    return aw_paced_gaps(r) && now < r.holed_until ? w - std::min(HOLED_SPARE_NS, 2 * w / 5) : w;
-}
-
 /* Under the lock. The group's pace, its target and this member's lateness as of now (the task
  * reads only the pace, lock-free); the last known once it left. */
 static Snap aw_snap(GstMrAlignWatch* self) {
@@ -634,7 +622,6 @@ static void aw_burst_check(Run& r, const Item& it, gint64 now) {
 static void aw_arrival(GstMrAlignWatch* self, gint64 now, guint* pending, const Item& it) {
     Run& r = *self->run;
     if (aw_gap_item(it)) {
-        if (it.end > it.start) r.holed_until = now + HOLED_NS;
         /* What an ingest reports while its feed is out (a hole every 250 ms) ends no absence and no
          * stall, and is no rhythm. */
         if (r.state == AwState::absent) {
@@ -1838,8 +1825,7 @@ static bool aw_watch(GstMrAlignWatch* self, gint64 now, guint* pending,
     if (r.eos_out) return false;
     if (aw_silence_counts(r)) {
         const gint64 silent = now - r.quiet_from - aw_held(r, now);
-        const gint64 w = silent >= aw_wait(r, aw_limit_floor(self), now)
-                             ? aw_wait(r, aw_limit(self), now) : G_MAXINT64;
+        const gint64 w = silent >= aw_limit_floor(self) ? aw_limit(self) : G_MAXINT64;
         /* Every other input quiet with it: a common stall, held up to the ceiling (Q-A). Not
          * toward an audio aggregator: its output has no holes, so it would send the hold on as
          * silence that late, for the stages after it to drop as stale or take into their pace. */
@@ -1929,7 +1915,7 @@ static gint64 aw_deadline(GstMrAlignWatch* self, gint64 now) {
     if (aw_silence_counts(r) && r.quiet_started && r.stall_hold) {
         at = std::min(at, now + (gint64)self->tick.load(std::memory_order_relaxed));
     } else if (aw_silence_counts(r) && r.quiet_started) {
-        const gint64 w = aw_wait(r, r.limit_stale ? aw_limit_floor(self) : r.silence_limit, now);
+        const gint64 w = r.limit_stale ? aw_limit_floor(self) : r.silence_limit;
         if (!r.upstream_blocked) {
             at = std::min(at, r.quiet_from + r.held_ns + w);
         } else {

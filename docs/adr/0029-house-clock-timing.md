@@ -4604,16 +4604,6 @@ itself never later than before, and the stages discarded programme audio.
 - **A reported hole is no rhythm.** The length of a GAP comes off the wait
   before it, so a flaky feed's losses do not raise its W (3 × p95, up to 2 s)
   and with it each stop of the mixer.
-- **A mixer's input with holes is absent 40 ms sooner.** One that reported a
-  hole in the last hour (`HOLED_NS`, `HOLED_SPARE_NS`) is absent at
-  W − 40 ms, 60 ms at the least W. The wait for it is a pause in the mixer's
-  output, so in every stage after it, the ducker's programme included. With
-  100 ms at every stage that pause came to within a millisecond of the next
-  stage's own W, and a run in which it ended 1 ms after it lost 96 ms of
-  programme. Only a feed's first mixer sees its holes (a mixer's output has
-  none), so the later stages keep their W, and an input with no holes too.
-  Measured over 111 holes: a pause of 60 ms at the later stages, 35 ms or
-  more short of their W. The first hole in an hour still makes one of 100 ms.
 - **Only data ends an absence.** While its feed is out, an ingest reports the
   hole every 250 ms (a GAP). Each was a return, absent again W later, which a
   mixer's only input would now have kept up for as long as its feed is out. The
@@ -4631,6 +4621,25 @@ against 0, 0 and 1616 ms and 47 before, there with 0.6 s more delay for good
 (the first two stops had raised the pace). The process itself stopped as long:
 nothing of the programme's sound lost. An input that comes back later for good
 is gapped until the pace reaches it (B-80), where a lone input was waited for.
-An input with holes in the last hour, the programme's own too, loses a delivery
-pause of over 60 ms whole (a 70 ms one: 80 ms), and with packets of 30 to 36 ms
-at times one good packet after a single lost one.
+
+**Known shortcoming, accepted.** A short stop of everything before a mixer costs
+programme, where p4-20 carried it. On the bench every process before one mixer
+was stopped for 60 to 300 ms, 16 times, with nothing lost by a network. With the
+programme in 10 ms deliveries each stop of 100 ms or more was lost whole,
+2367 ms in all, against 0 before; in 80 ms deliveries one stop of the 16 cost
+316 ms, against 0. Before, 150 ms more delay stayed instead. A stop of one stage
+alone (the N-1 mixer, the ducker, the mixer itself) costs about the same with
+either version. In 6 h of one x86 gateway's log none of its 95 to 99 audio
+inputs was absent; a Pi was not measured. A mixer that still holds while two or
+more flowing inputs stop together would carry such a stop and still not wait
+for a single feed; that is not designed.
+
+**Not done: absent sooner after a hole.** The mixer's wait for a silent input
+is a pause in every stage after it, and with a W of 100 ms at each of them it
+can end a millisecond after the next stage's own W, which then drops up to
+0.1 s of programme: seen once in about 165 holes on the bench, with the
+programme in 10 ms deliveries. An input absent 40 ms sooner for an hour after a
+hole kept a feed in 20 ms packets clear of that from its second hole on, but cut
+every delivery pause of 60 to 100 ms with nothing lost: audio that is only late.
+The race is left as it was for an input without a hole; #919 shortens the wait
+for an interpretation feed.

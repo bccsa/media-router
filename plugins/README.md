@@ -2784,13 +2784,11 @@ millisecond, so the output slows and never stops (B-80); once every input has
 stayed 10 ms or more under it for `fall-after` it falls, at most 1 s at a time
 (B-82), and it falls when an input leaves (its pad released). An input silent
 for W (3 × the p95 of its gaps between deliveries, a hole it reports taken out,
-100 ms to 2 s; 40 ms less into a mixer if it reported a hole in the last
-hour, so that the mixer's pause ends well inside the W of the stages after
-it) is absent: it is gapped at the pace and the aggregator goes on without it, a
-mixer also when it was the only one flowing (a muxer whose every input is silent
-waits up to 4 s, a common stall); when data comes from it again (a hole it
-reports meanwhile is no return), what it sends that ends before the gaps'
-horizon is discarded as stale and counted, and it rejoins at the current
+100 ms to 2 s) is absent: it is gapped at the pace and the aggregator goes on
+without it, a mixer also when it was the only one flowing (a muxer whose every
+input is silent waits up to 4 s, a common stall); when data comes from it again
+(a hole it reports meanwhile is no return), what it sends that ends before the
+gaps' horizon is discarded as stale and counted, and it rejoins at the current
 position. An input added to a
 running aggregator catches up the same way: gapped until its data reaches the
 gaps, it loses its first 2Δ + 0.5 s when Δ later than the pace, and one within

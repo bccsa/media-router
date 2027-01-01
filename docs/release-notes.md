@@ -17,12 +17,16 @@ Draft: Phase 5 is being built. Lines are added as its parts land.
   while another input was live.
 - **In exchange**, what such an input was only holding up (a stalled module
   before the mixer, nothing lost) is discarded when it comes, where the mixer
-  used to pass it on late: after 0.1 s, or 0.06 s for an input that lost
-  something in the last hour. When everything into a chain of mixers stops together
-  and comes back whole, the programme loses the part of that stop its delay does
-  not cover, once, and gains no delay. A stop of the mixer itself is still
-  carried whole, and a muxer whose every input stops still waits up to 4 s and
-  loses nothing.
+  used to pass it on late: after 0.1 s or more. A muxer whose every input stops
+  still waits up to 4 s and loses nothing.
+- **Known shortcoming: a short stop of everything before a mixer cuts the
+  programme.** When all modules that feed a mixer stop together for 0.1 s or
+  longer and then deliver everything late (a box too busy for a moment), the
+  programme loses the part of that stop its delay does not cover, once. Before,
+  nothing was lost, but the programme stayed later afterwards. In 6 hours on
+  one gateway it did not happen; it was not measured on a Raspberry Pi. If the
+  programme has short cuts while no link reports a loss, look at the box's CPU
+  load first.
 - **A muxer with a large delay** no longer adds more after a stall that is
   short against that delay.
 
